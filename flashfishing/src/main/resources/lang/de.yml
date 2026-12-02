@@ -130,10 +130,11 @@ sell:
 
 contest:
   date-format: "EEEE, dd.MM. 'um' HH:mm 'Uhr'"
+  time-format: 'HH:mm'
   announce-one: '<prefix><gray>Der Angelwettbewerb startet in <white>einer Minute</white>.'
   announce-many: '<prefix><gray>Der Angelwettbewerb startet in <white><minutes> Minuten</white>.'
-  start-points: '<prefix><green>Der Angelwettbewerb läuft! <gray>Ihr habt <white><minutes> Minuten</white>, seltene und große Fische bringen mehr Punkte.'
-  start-species: '<prefix><green>Der Angelwettbewerb läuft! <gray>Gesucht wird: <fish><gray>. Das größte Exemplar gewinnt, ihr habt <white><minutes> Minuten</white>.'
+  start-points: '<prefix><green>Der Angelwettbewerb läuft! <gray>Bis <white><end> Uhr</white> zählt jeder Fang, seltene und große Fische bringen mehr Punkte.'
+  start-species: '<prefix><green>Der Angelwettbewerb läuft! <gray>Gesucht wird: <fish><gray>. Wer bis <white><end> Uhr</white> das größte Exemplar fängt, gewinnt.'
   end-header: '<prefix><color:#FFFA35><bold>Der Angelwettbewerb ist vorbei!</bold>'
   line: '<prefix><gray><place>. <white><player></white> <dark_gray>· <white><score>'
   end-own: '<prefix><gray>Du bist auf Platz <white><place></white> gelandet.'

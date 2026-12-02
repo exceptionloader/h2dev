@@ -130,10 +130,11 @@ sell:
 
 contest:
   date-format: "EEEE, MMM d 'at' h:mm a"
+  time-format: 'h:mm a'
   announce-one: '<prefix><gray>The fishing contest starts in <white>one minute</white>.'
   announce-many: '<prefix><gray>The fishing contest starts in <white><minutes> minutes</white>.'
-  start-points: '<prefix><green>The fishing contest has started! <gray>You have <white><minutes> minutes</white>, rare and big fish give more points.'
-  start-species: '<prefix><green>The fishing contest has started! <gray>Wanted: <fish><gray>. The biggest one wins, you have <white><minutes> minutes</white>.'
+  start-points: '<prefix><green>The fishing contest has started! <gray>Every catch counts until <white><end></white>, rare and big fish give more points.'
+  start-species: '<prefix><green>The fishing contest has started! <gray>Wanted: <fish><gray>. Whoever catches the biggest one before <white><end></white> wins.'
   end-header: '<prefix><color:#FFFA35><bold>The fishing contest is over!</bold>'
   line: '<prefix><gray><place>. <white><player></white> <dark_gray>· <white><score>'
   end-own: '<prefix><gray>You finished in place <white><place></white>.'

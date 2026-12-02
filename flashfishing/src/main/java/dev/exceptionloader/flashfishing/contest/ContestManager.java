@@ -167,15 +167,15 @@ public final class ContestManager {
         announced.clear();
         store.create(contest);
 
-        long minutes = Math.max(1, Math.round((endsAt - System.currentTimeMillis()) / 60_000.0));
+        ZonedDateTime end = Instant.ofEpochMilli(endsAt).atZone(plugin.settings().contest().schedule().zone());
         FishType targetType = target != null ? plugin.fish().get(target) : null;
         if (targetType != null) {
             plugin.messages().broadcast("contest.start-species", lang -> TagResolver.resolver(
                     Placeholder.component("fish", plugin.items().name(targetType, lang)),
-                    Placeholder.unparsed("minutes", String.valueOf(minutes))));
+                    Placeholder.unparsed("end", clock(end, lang))));
         } else {
             plugin.messages().broadcast("contest.start-points",
-                    lang -> Placeholder.unparsed("minutes", String.valueOf(minutes)));
+                    lang -> Placeholder.unparsed("end", clock(end, lang)));
         }
     }
 
@@ -403,6 +403,10 @@ public final class ContestManager {
             }
         }
         return -1;
+    }
+
+    private String clock(ZonedDateTime time, Lang lang) {
+        return DateTimeFormatter.ofPattern(plugin.messages().raw(lang, "contest.time-format"), lang.locale()).format(time);
     }
 
     private TagResolver lineTags(Contest contest, Contest.Entry entry, int place, Lang lang) {
