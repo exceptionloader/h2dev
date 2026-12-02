@@ -46,6 +46,8 @@ export interface PlayerView {
   readonly id: number;
   readonly uid: string;
   readonly name: string;
+  /** Geprüfte Discord-Activity-Instanz (Grundlage für Partys ab M6), sonst null. */
+  readonly instanceId: string | null;
   readonly state: Readonly<CharacterState>;
   readonly yaw: number;
   readonly pitch: number;
@@ -93,6 +95,7 @@ class Player implements PlayerView {
     readonly id: number,
     readonly uid: string,
     readonly name: string,
+    readonly instanceId: string | null,
     readonly spawnIndex: number,
     state: CharacterState,
     yaw: number,
@@ -301,6 +304,7 @@ export class Shard {
       return;
     }
     const { uid, name } = result.claims;
+    const instanceId = result.claims.iid ?? null;
 
     // Ein Konto, eine Spielfigur: Eine neue Anmeldung ersetzt die alte Verbindung.
     const existing = this.playersByUid.get(uid);
@@ -317,6 +321,7 @@ export class Shard {
       id,
       uid,
       name,
+      instanceId,
       spawnIndex,
       this.world.spawnState(spawnIndex),
       this.world.spawnYaw(spawnIndex),

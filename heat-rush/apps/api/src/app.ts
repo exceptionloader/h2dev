@@ -1,6 +1,11 @@
 import { randomBytes } from 'node:crypto';
 import rateLimit from '@fastify/rate-limit';
-import { assertSecret, issueTicket, sanitizeDisplayName } from '@heatrush/session';
+import {
+  assertSecret,
+  INSTANCE_ID_PATTERN,
+  issueTicket,
+  sanitizeDisplayName,
+} from '@heatrush/session';
 import Fastify, { type FastifyBaseLogger, type FastifyInstance, type FastifyReply } from 'fastify';
 import type { ApiConfig } from './config';
 import { createDiscordGateway, DiscordError, type DiscordGateway } from './discord';
@@ -20,8 +25,15 @@ const TOKEN_BODY = {
   type: 'object',
   additionalProperties: false,
   required: ['code'],
-  properties: { code: { type: 'string', minLength: 1, maxLength: 512 } },
+  properties: {
+    code: { type: 'string', minLength: 1, maxLength: 512 },
+    // Activity-Instanz aus dem Embedded App SDK (discordSdk.instanceId)
+    instance_id: { type: 'string', pattern: INSTANCE_ID_PATTERN.source },
+  },
 } as const;
+
+/** Wartezeit vor der zweiten Instanzabfrage: Direkt nach dem Start fehlt der Spieler manchmal noch. */
+export const INSTANCE_RETRY_MS = 1000;
 
 const DEV_LOGIN_BODY = {
   type: 'object',
@@ -34,6 +46,8 @@ export interface AppDeps {
   now?: () => number;
   /** Ziel für Logzeilen. Tests fangen sie hierüber ab. Standard: stdout. */
   logStream?: { write(line: string): void };
+  /** Wartet die angegebene Zeit. Tests ersetzen das, um nicht wirklich zu warten. */
+  sleep?: (ms: number) => Promise<void>;
 }
 
 function setBaseHeaders(reply: FastifyReply): void {
@@ -75,6 +89,7 @@ function resolveDiscord(config: ApiConfig, deps: AppDeps): DiscordGateway {
   return createDiscordGateway({
     clientId: config.discordClientId,
     clientSecret: config.discordClientSecret,
+    botToken: config.discordBotToken,
   });
 }
 
@@ -87,6 +102,15 @@ export function buildApp(config: ApiConfig, deps: AppDeps = {}): FastifyInstance
   }
   const secret = config.sessionSecret;
   const now = deps.now ?? Date.now;
+  const sleep =
+    deps.sleep ?? ((ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms)));
+  if (
+    config.authMode === 'discord' &&
+    !config.instanceCheck &&
+    process.env.NODE_ENV === 'production'
+  ) {
+    throw new Error('Die Instanzprüfung darf in Produktion nicht abgeschaltet sein');
+  }
   const allowedOrigins = config.allowedOrigins === null ? null : new Set(config.allowedOrigins);
   const discord = config.authMode === 'discord' ? resolveDiscord(config, deps) : null;
 
@@ -152,17 +176,33 @@ export function buildApp(config: ApiConfig, deps: AppDeps = {}): FastifyInstance
     routes.get('/api/health', async () => ({ ok: true }));
 
     if (discord !== null) {
-      routes.post<{ Body: { code: string } }>(
+      routes.post<{ Body: { code: string; instance_id?: string } }>(
         '/api/token',
         { schema: { body: TOKEN_BODY } },
         async (request, reply) => {
+          const instanceId = request.body.instance_id;
+          if (config.instanceCheck && instanceId === undefined) {
+            return reply.code(400).send({ error: 'bad_request' });
+          }
           let accessToken: string;
           let uid: string;
+          let inInstance = !config.instanceCheck;
           try {
             accessToken = await discord.exchangeCode(request.body.code);
             // Die Identität stammt ausschließlich aus unserer eigenen Abfrage bei Discord,
             // nie aus Angaben des Clients.
             uid = await discord.fetchUserId(accessToken);
+            if (config.instanceCheck && instanceId !== undefined) {
+              // Discord warnt: Die Seite ist öffentlich erreichbar, und ein Client kann das
+              // SDK-Protokoll nachbauen. Nur die Discord-API sagt verlässlich, ob es diese
+              // Instanz gibt und wer darin sitzt.
+              let users = await discord.fetchInstanceUserIds(instanceId);
+              if (users !== null && !users.includes(uid)) {
+                await sleep(INSTANCE_RETRY_MS);
+                users = await discord.fetchInstanceUserIds(instanceId);
+              }
+              inInstance = users !== null && users.includes(uid);
+            }
           } catch (error) {
             // Nur Schritt und Fehlerart loggen: Fremde Meldungen könnten Code oder Token enthalten.
             const reason =
@@ -172,8 +212,18 @@ export function buildApp(config: ApiConfig, deps: AppDeps = {}): FastifyInstance
             request.log.warn(reason, 'Discord-Anmeldung fehlgeschlagen');
             return reply.code(401).send({ error: 'auth_failed' });
           }
+          if (!inInstance) {
+            request.log.warn('Anmeldung ohne passende Activity-Instanz abgelehnt');
+            return reply.code(403).send({ error: 'not_in_instance' });
+          }
           const name = gameNameFor(uid, secret);
-          const ticket = issueTicket({ uid, name, secret, now: now() });
+          const ticket = issueTicket({
+            uid,
+            name,
+            secret,
+            now: now(),
+            ...(config.instanceCheck && instanceId !== undefined ? { instanceId } : {}),
+          });
           return { access_token: accessToken, ticket, name };
         },
       );

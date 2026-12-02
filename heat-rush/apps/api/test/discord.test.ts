@@ -10,6 +10,8 @@ import { ACCESS_TOKEN, CODE, USER_ID } from './helpers';
 
 const CLIENT_ID = '112233445566778899';
 const CLIENT_SECRET = 'client-secret-GEHEIM';
+const BOT_TOKEN = 'bot-token-GEHEIM';
+const INSTANCE = 'i-1234567890-gc-912952092627435520-912954213460484116';
 
 interface Call {
   url: string;
@@ -30,6 +32,7 @@ function gatewayWith(reply: Reply, timeoutMs = 5_000): { gateway: DiscordGateway
   const gateway = createDiscordGateway({
     clientId: CLIENT_ID,
     clientSecret: CLIENT_SECRET,
+    botToken: BOT_TOKEN,
     timeoutMs,
     fetch: async (url, init) => {
       calls.push({ url, init });
@@ -49,7 +52,9 @@ async function failure(promise: Promise<unknown>): Promise<DiscordError> {
   const discordError = error as DiscordError;
   // Weder Meldung noch Stack noch zusätzliche Felder dürfen Geheimnisse enthalten.
   const text = `${discordError.message}\n${discordError.stack}\n${JSON.stringify(discordError)}`;
-  for (const secret of [CODE, ACCESS_TOKEN, CLIENT_SECRET]) expect(text).not.toContain(secret);
+  for (const secret of [CODE, ACCESS_TOKEN, CLIENT_SECRET, BOT_TOKEN]) {
+    expect(text).not.toContain(secret);
+  }
   expect(discordError.cause).toBeUndefined();
   return discordError;
 }
@@ -182,5 +187,62 @@ describe('fetchUserId', () => {
     const network = new TypeError(`fetch failed (Bearer ${ACCESS_TOKEN})`);
     const failed = await failure(gatewayWith(network).gateway.fetchUserId(ACCESS_TOKEN));
     expect(failed).toMatchObject({ step: 'user', failure: 'network' });
+  });
+});
+
+describe('fetchInstanceUserIds', () => {
+  it('fragt die Instanz mit dem Bot-Token ab und liefert die Teilnehmer', async () => {
+    const { gateway, calls } = gatewayWith(
+      json({
+        application_id: CLIENT_ID,
+        instance_id: INSTANCE,
+        users: [USER_ID, '222222222222222222'],
+      }),
+    );
+    await expect(gateway.fetchInstanceUserIds(INSTANCE)).resolves.toEqual([
+      USER_ID,
+      '222222222222222222',
+    ]);
+    expect(calls).toHaveLength(1);
+    expect(calls[0]!.url).toBe(
+      `https://discord.com/api/applications/${CLIENT_ID}/activity-instances/${INSTANCE}`,
+    );
+    expect(calls[0]!.init.method).toBe('GET');
+    expect(calls[0]!.init.headers.authorization).toBe(`Bot ${BOT_TOKEN}`);
+    expect(calls[0]!.init.redirect).toBe('error');
+  });
+
+  it('liefert null, wenn Discord die Instanz nicht kennt', async () => {
+    const { gateway } = gatewayWith(json({ message: 'Unknown Activity Instance' }, 404));
+    await expect(gateway.fetchInstanceUserIds(INSTANCE)).resolves.toBeNull();
+  });
+
+  it('setzt nur harmlose Instanz-IDs in die URL ein', async () => {
+    const { gateway, calls } = gatewayWith(json({ users: [USER_ID] }));
+    for (const bad of ['', '../../users/@me', 'a?b=c', 'a b', 'x'.repeat(129)]) {
+      const error = await failure(gateway.fetchInstanceUserIds(bad));
+      expect(error.step).toBe('instance');
+    }
+    expect(calls).toHaveLength(0);
+  });
+
+  it('lehnt unerwartete Antworten und andere Fehler ab', async () => {
+    for (const data of [{}, { users: 'x' }, { users: [5] }, { users: ['abc'] }]) {
+      const { gateway } = gatewayWith(json(data));
+      expect((await failure(gateway.fetchInstanceUserIds(INSTANCE))).failure).toBe('bad_response');
+    }
+    const { gateway } = gatewayWith(json({ message: 'nein' }, 401));
+    const error = await failure(gateway.fetchInstanceUserIds(INSTANCE));
+    expect(error.failure).toBe('http_status');
+    expect(error.status).toBe(401);
+  });
+
+  it('scheitert ohne Bot-Token, statt ohne Anmeldung zu fragen', async () => {
+    const gateway = createDiscordGateway({
+      clientId: CLIENT_ID,
+      clientSecret: CLIENT_SECRET,
+      fetch: async () => json({ users: [USER_ID] }),
+    });
+    await failure(gateway.fetchInstanceUserIds(INSTANCE));
   });
 });

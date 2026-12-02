@@ -60,7 +60,9 @@ async function discordLogin(): Promise<LoginResult> {
   }
 
   // Unser API-Server tauscht den Code bei Discord ein und stellt das Ticket aus.
-  const body = await postJson('/api/token', { code });
+  // Die Instanz-ID nennt die laufende Activity. Der Server prüft bei Discord, ob es sie gibt
+  // und ob dieser Spieler darin sitzt.
+  const body = await postJson('/api/token', { code, instance_id: discord.instanceId });
   const ticket = readString(body, 'ticket');
   const accessToken = readString(body, 'access_token');
 

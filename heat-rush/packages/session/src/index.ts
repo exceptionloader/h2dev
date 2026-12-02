@@ -11,6 +11,8 @@ export const TICKET_VERSION = 1;
 export const MIN_SECRET_LENGTH = 32;
 export const DEFAULT_TICKET_TTL_MS = 60_000;
 const MAX_NAME_LENGTH = 32;
+/** Erlaubte Form einer Activity-Instanz-ID. Sie wird in eine URL eingesetzt. */
+export const INSTANCE_ID_PATTERN = /^[A-Za-z0-9_-]{1,128}$/;
 
 export interface TicketClaims {
   /** Discord-User-ID (oder "dev:<name>" im lokalen Entwicklungsmodus). */
@@ -21,6 +23,11 @@ export interface TicketClaims {
   exp: number;
   /** Einmal-Kennung: Jedes Ticket kann genau einmal eingelöst werden. */
   jti: string;
+  /**
+   * Discord-Activity-Instanz, in der der Spieler sitzt. Vom API-Server bei Discord geprüft.
+   * Fehlt im Entwicklermodus und wenn die Instanzprüfung abgeschaltet ist.
+   */
+  iid?: string;
 }
 
 export type TicketError = 'malformed' | 'bad_signature' | 'expired' | 'bad_claims';
@@ -64,6 +71,8 @@ export interface IssueOptions {
   secret: string;
   now?: number;
   ttlMs?: number;
+  /** Geprüfte Activity-Instanz (optional). */
+  instanceId?: string;
 }
 
 export function issueTicket(options: IssueOptions): string {
@@ -75,6 +84,10 @@ export function issueTicket(options: IssueOptions): string {
     exp: now + (options.ttlMs ?? DEFAULT_TICKET_TTL_MS),
     jti: randomBytes(16).toString('hex'),
   };
+  if (options.instanceId !== undefined) {
+    if (!INSTANCE_ID_PATTERN.test(options.instanceId)) throw new Error('Ungültige Instanz-ID');
+    claims.iid = options.instanceId;
+  }
   const payload = Buffer.from(JSON.stringify(claims), 'utf8').toString('base64url');
   const signature = sign(payload, options.secret).toString('base64url');
   return `${payload}.${signature}`;
@@ -105,7 +118,7 @@ export function verifyTicket(
     return { ok: false, error: 'malformed' };
   }
   if (typeof parsed !== 'object' || parsed === null) return { ok: false, error: 'bad_claims' };
-  const { uid, name, exp, jti } = parsed as Record<string, unknown>;
+  const { uid, name, exp, jti, iid } = parsed as Record<string, unknown>;
   if (
     typeof uid !== 'string' ||
     uid.length === 0 ||
@@ -116,12 +129,13 @@ export function verifyTicket(
     typeof exp !== 'number' ||
     !Number.isFinite(exp) ||
     typeof jti !== 'string' ||
-    !/^[0-9a-f]{32}$/.test(jti)
+    !/^[0-9a-f]{32}$/.test(jti) ||
+    (iid !== undefined && (typeof iid !== 'string' || !INSTANCE_ID_PATTERN.test(iid)))
   ) {
     return { ok: false, error: 'bad_claims' };
   }
   if (now >= exp) return { ok: false, error: 'expired' };
-  return { ok: true, claims: { uid, name, exp, jti } };
+  return { ok: true, claims: { uid, name, exp, jti, ...(iid === undefined ? {} : { iid }) } };
 }
 
 /**

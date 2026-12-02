@@ -11,6 +11,13 @@ export interface ApiConfig {
   discordClientId: string | null;
   /** Nur bei authMode "discord" gesetzt. Geheim: nie loggen, nie an den Client senden. */
   discordClientSecret: string | null;
+  /**
+   * Prüft bei jeder Anmeldung über die Discord-API, dass die Activity-Instanz existiert und der
+   * Spieler darin sitzt. In Produktion immer an.
+   */
+  instanceCheck: boolean;
+  /** Bot-Token der Anwendung, nötig für die Instanzprüfung. Geheim. */
+  discordBotToken: string | null;
   /** Erlaubte Origin-Header für POST-Anfragen. null = keine Prüfung (nur Entwicklung). */
   allowedOrigins: string[] | null;
 }
@@ -105,6 +112,28 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): ApiConfig {
     }
   }
 
+  let instanceCheck = false;
+  let discordBotToken: string | null = null;
+  if (authMode === 'discord') {
+    const raw = env.DISCORD_INSTANCE_CHECK;
+    if (raw !== undefined && raw !== '' && raw !== 'on' && raw !== 'off') {
+      throw new Error('DISCORD_INSTANCE_CHECK muss "on" oder "off" sein');
+    }
+    instanceCheck = raw !== 'off';
+    if (!instanceCheck && production) {
+      // Ohne diese Prüfung könnte jemand außerhalb von Discord oder in einer fremden Instanz spielen.
+      throw new Error('DISCORD_INSTANCE_CHECK=off ist mit NODE_ENV=production nicht erlaubt');
+    }
+    if (instanceCheck) {
+      discordBotToken = (env.DISCORD_BOT_TOKEN ?? '').trim();
+      if (discordBotToken.length === 0) {
+        throw new Error(
+          'DISCORD_BOT_TOKEN fehlt. Nötig für die Instanzprüfung (oder lokal DISCORD_INSTANCE_CHECK=off setzen)',
+        );
+      }
+    }
+  }
+
   const host = env.API_HOST === undefined || env.API_HOST === '' ? '127.0.0.1' : env.API_HOST;
   if (authMode === 'dev' && !LOOPBACK_HOSTS.has(host)) {
     // Ohne diese Sperre würde ein Server ohne NODE_ENV im Netz jedem ein Ticket ausstellen.
@@ -120,6 +149,8 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): ApiConfig {
     authMode,
     discordClientId,
     discordClientSecret,
+    instanceCheck,
+    discordBotToken,
     allowedOrigins: originsFromEnv(env, production),
   };
 }

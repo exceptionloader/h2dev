@@ -5,6 +5,7 @@ import { buildApp, gameNameFor, RATE_LIMIT_MAX } from '../src/index';
 import {
   ACCESS_TOKEN,
   CODE,
+  INSTANCE_ID,
   SECRET,
   USER_ID,
   closeApps,
@@ -24,6 +25,76 @@ const postToken = (
   headers: Record<string, string> = {},
 ): Promise<LightMyRequestResponse> =>
   app.inject({ method: 'POST', url: '/api/token', payload: payload as object, headers });
+
+describe('POST /api/token mit Instanzprüfung', () => {
+  const withCheck = { instanceCheck: true, discordBotToken: 'bot-token-GEHEIM' };
+  const sleeps: number[] = [];
+  const sleep = async (ms: number): Promise<void> => void sleeps.push(ms);
+
+  it('stellt ein Ticket mit der geprüften Instanz aus, wenn der Spieler darin sitzt', async () => {
+    const test = startApp(withCheck, { sleep });
+    const response = await postToken(test, { code: CODE, instance_id: INSTANCE_ID });
+    expect(response.statusCode).toBe(200);
+    const result = verifyTicket(response.json<{ ticket: string }>().ticket, SECRET);
+    expect(result.ok && result.claims.iid).toBe(INSTANCE_ID);
+    expect(result.ok && result.claims.uid).toBe(USER_ID);
+    expect(test.discord.instanceIds).toEqual([INSTANCE_ID]);
+  });
+
+  it('verlangt die Instanz-ID und lehnt ungültige Formen ab, bevor Discord gefragt wird', async () => {
+    const test = startApp(withCheck, { sleep });
+    expect((await postToken(test, { code: CODE })).statusCode).toBe(400);
+    for (const bad of ['', '../users/@me', 'a/b', 'x'.repeat(129), 5]) {
+      expect(
+        (await postToken(test, { code: CODE, instance_id: bad })).statusCode,
+        String(bad),
+      ).toBe(400);
+    }
+    expect(test.discord.codes).toEqual([]);
+    expect(test.discord.instanceIds).toEqual([]);
+  });
+
+  it('lehnt ab, wenn es die Instanz nicht gibt (z. B. Aufruf außerhalb von Discord)', async () => {
+    const test = startApp(withCheck, { sleep });
+    test.discord.instanceAnswers = [null];
+    const response = await postToken(test, { code: CODE, instance_id: INSTANCE_ID });
+    expect(response.statusCode).toBe(403);
+    expect(response.json()).toEqual({ error: 'not_in_instance' });
+  });
+
+  it('lehnt ab, wenn der Spieler nicht in der Instanz sitzt (fremde Party)', async () => {
+    sleeps.length = 0;
+    const test = startApp(withCheck, { sleep });
+    test.discord.instanceAnswers = [['999999999999999999']];
+    const response = await postToken(test, { code: CODE, instance_id: INSTANCE_ID });
+    expect(response.statusCode).toBe(403);
+    expect(response.body).not.toContain('ticket');
+    // Genau eine Wiederholung nach kurzer Wartezeit
+    expect(test.discord.instanceIds).toHaveLength(2);
+    expect(sleeps).toEqual([1000]);
+  });
+
+  it('wartet einmal kurz, wenn der Spieler direkt nach dem Start noch fehlt', async () => {
+    const test = startApp(withCheck, { sleep });
+    test.discord.instanceAnswers = [[], [USER_ID]];
+    const response = await postToken(test, { code: CODE, instance_id: INSTANCE_ID });
+    expect(response.statusCode).toBe(200);
+    expect(test.discord.instanceIds).toHaveLength(2);
+  });
+
+  it('antwortet mit 401, wenn die Instanzabfrage bei Discord scheitert', async () => {
+    const test = startApp(withCheck, { sleep });
+    test.discord.instanceAnswers = [new Error('kaputt')];
+    const response = await postToken(test, { code: CODE, instance_id: INSTANCE_ID });
+    expect(response.statusCode).toBe(401);
+    expect(response.json()).toEqual({ error: 'auth_failed' });
+  });
+
+  it('lässt sich in Produktion nicht ohne Instanzprüfung bauen', () => {
+    vi.stubEnv('NODE_ENV', 'production');
+    expect(() => buildApp(configFor({ instanceCheck: false }))).toThrow(/Instanzprüfung/);
+  });
+});
 
 describe('POST /api/token', () => {
   it('stellt nach erfolgreicher Discord-Anmeldung ein gültiges Ticket aus', async () => {

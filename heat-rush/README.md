@@ -41,6 +41,8 @@ Wie du das Spiel in Discord startest, steht in [`docs/M1.md`](docs/M1.md).
 | `pnpm lint`         | ESLint                                               |
 | `pnpm build`        | Produktions-Builds (Client, API, Game-Server)        |
 | `pnpm check:bundle` | Prüft, dass kein Server-Code im Client-Bundle steckt |
+| `pnpm smoke` | Rauchtest im echten Browser (braucht Playwright mit Chromium) |
+| `pnpm determinism` | Vergleicht die Simulation in Node und in Browsern (braucht Playwright) |
 | `pnpm ci`           | Alles zusammen, wie in der CI                        |
 
 ## Aufbau
@@ -58,6 +60,8 @@ packages/
   client-core/   Netzwerk-Client: Vorhersage, Abgleich, Interpolation (ohne Grafik)
 tools/
   redteam/       Feindliche Test-Clients, nur für die Testumgebung
+  smoke/         Rauchtest im echten Browser
+  determinism/   Vergleich der Simulation zwischen Node und Browsern
 docs/            Anleitungen und Anti-Cheat-Dokumentation
 ```
 

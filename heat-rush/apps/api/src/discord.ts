@@ -1,10 +1,13 @@
+import { INSTANCE_ID_PATTERN } from '@heatrush/session';
+
 const TOKEN_URL = 'https://discord.com/api/oauth2/token';
 const USER_URL = 'https://discord.com/api/users/@me';
+const APPLICATIONS_URL = 'https://discord.com/api/applications';
 /**
- * Pro Aufruf. Zwei Aufrufe hintereinander (Token, Benutzer) bleiben damit unter den 10 Sekunden,
- * nach denen der Client seine Anfrage abbricht.
+ * Pro Aufruf. Bis zu vier Aufrufe hintereinander (Token, Benutzer, Instanz, eine Wiederholung)
+ * bleiben damit unter den 15 Sekunden, nach denen der Client seine Anfrage abbricht.
  */
-export const DISCORD_TIMEOUT_MS = 4_000;
+export const DISCORD_TIMEOUT_MS = 3_000;
 
 /** Zeichenvorrat für Bearer-Tokens nach RFC 6750. Alles andere gehört nicht in einen Header. */
 const ACCESS_TOKEN_PATTERN = /^[A-Za-z0-9._~+/-]+=*$/;
@@ -16,9 +19,14 @@ export interface DiscordGateway {
   exchangeCode(code: string): Promise<string>;
   /** Fragt Discord, wem das Access-Token gehört, und liefert die User-ID. */
   fetchUserId(accessToken: string): Promise<string>;
+  /**
+   * Fragt Discord nach einer Activity-Instanz unserer Anwendung. Liefert die User-IDs der
+   * Teilnehmer oder null, wenn es die Instanz nicht gibt.
+   */
+  fetchInstanceUserIds(instanceId: string): Promise<string[] | null>;
 }
 
-export type DiscordStep = 'token' | 'user';
+export type DiscordStep = 'token' | 'user' | 'instance';
 export type DiscordFailure = 'network' | 'http_status' | 'bad_response';
 
 /**
@@ -60,6 +68,8 @@ export type FetchLike = (url: string, init: FetchInitLike) => Promise<FetchRespo
 export interface DiscordGatewayOptions {
   clientId: string;
   clientSecret: string;
+  /** Bot-Token für die Instanzprüfung. Ohne Token schlägt fetchInstanceUserIds fehl. */
+  botToken?: string | null;
   fetch?: FetchLike;
   timeoutMs?: number;
 }
@@ -137,6 +147,34 @@ export function createDiscordGateway(options: DiscordGatewayOptions): DiscordGat
         throw new DiscordError('user', 'bad_response');
       }
       return id;
+    },
+
+    async fetchInstanceUserIds(instanceId) {
+      // Die ID landet im Pfad der URL und kommt vom Client: nur harmlose Zeichen zulassen.
+      if (!INSTANCE_ID_PATTERN.test(instanceId) || !options.botToken) {
+        throw new DiscordError('instance', 'bad_response');
+      }
+      const url = `${APPLICATIONS_URL}/${options.clientId}/activity-instances/${instanceId}`;
+      let data: Record<string, unknown>;
+      try {
+        data = await requestJson('instance', url, {
+          method: 'GET',
+          headers: { accept: 'application/json', authorization: `Bot ${options.botToken}` },
+        });
+      } catch (error) {
+        // 404 heißt: Diese Instanz gibt es nicht (mehr). Das ist eine Antwort, kein Fehler.
+        if (error instanceof DiscordError && error.status === 404) return null;
+        throw error;
+      }
+      const users = data.users;
+      if (
+        !Array.isArray(users) ||
+        users.length > 1000 ||
+        !users.every((id): id is string => typeof id === 'string' && USER_ID_PATTERN.test(id))
+      ) {
+        throw new DiscordError('instance', 'bad_response');
+      }
+      return users;
     },
   };
 }

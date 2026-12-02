@@ -39,6 +39,22 @@ describe('Anmeldung', () => {
     expect(h.telemetry.count('join')).toBe(1);
   });
 
+  it('übernimmt die geprüfte Activity-Instanz aus dem Ticket', () => {
+    const iid = 'i-123-gc-456-789';
+    const conn = h.connect();
+    const ticket = issueTicket({
+      uid: '5',
+      name: 'A',
+      secret: SECRET,
+      now: h.clock.now,
+      instanceId: iid,
+    });
+    h.shard.onMessage(conn, hello(ticket), true);
+    expect(h.shard.getPlayerByUid('5')!.instanceId).toBe(iid);
+    h.join('6');
+    expect(h.shard.getPlayerByUid('6')!.instanceId).toBeNull();
+  });
+
   it('lehnt gefälschte, abgelaufene und fremd signierte Tickets ab', () => {
     const cases = [
       'kein-ticket',

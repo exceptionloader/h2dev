@@ -6,6 +6,7 @@ const DISCORD_ENV = {
   SESSION_SECRET: SECRET,
   DISCORD_CLIENT_ID: '112233445566778899',
   DISCORD_CLIENT_SECRET: 'client-secret-GEHEIM',
+  DISCORD_BOT_TOKEN: 'bot-token-GEHEIM',
 };
 const DEV_ENV = { SESSION_SECRET: SECRET, AUTH_MODE: 'dev' };
 const ORIGIN = 'https://112233445566778899.discordsays.com';
@@ -19,6 +20,8 @@ describe('loadConfig', () => {
       authMode: 'discord',
       discordClientId: '112233445566778899',
       discordClientSecret: 'client-secret-GEHEIM',
+      instanceCheck: true,
+      discordBotToken: 'bot-token-GEHEIM',
       allowedOrigins: null,
     });
     // Leere Einträge aus der .env zählen wie fehlende.
@@ -32,6 +35,7 @@ describe('loadConfig', () => {
       AUTH_MODE: 'discord',
       DISCORD_CLIENT_ID: '123456789012345678',
       DISCORD_CLIENT_SECRET: 'geheim',
+      DISCORD_BOT_TOKEN: 'geheim',
       API_HOST: '0.0.0.0',
       API_PORT: '8080',
     });
@@ -89,6 +93,28 @@ describe('loadConfig', () => {
     // Auch vollständige Discord-Zugangsdaten ändern daran nichts.
     expect(() => loadConfig({ ...DISCORD_ENV, ...env })).toThrow(/nie in Produktion/);
     expect(loadConfig({ ...DEV_ENV, NODE_ENV: 'development' }).authMode).toBe('dev');
+  });
+
+  it('verlangt für die Instanzprüfung ein Bot-Token und lässt sie nur lokal abschalten', () => {
+    const withoutToken: Record<string, string> = { ...DISCORD_ENV };
+    delete withoutToken.DISCORD_BOT_TOKEN;
+    expect(() => loadConfig(withoutToken)).toThrow(/DISCORD_BOT_TOKEN/);
+    const off = loadConfig({ ...withoutToken, DISCORD_INSTANCE_CHECK: 'off' });
+    expect(off.instanceCheck).toBe(false);
+    expect(off.discordBotToken).toBeNull();
+    expect(() => loadConfig({ ...DISCORD_ENV, DISCORD_INSTANCE_CHECK: 'vielleicht' })).toThrow(
+      /DISCORD_INSTANCE_CHECK/,
+    );
+    expect(() =>
+      loadConfig({
+        ...DISCORD_ENV,
+        DISCORD_INSTANCE_CHECK: 'off',
+        NODE_ENV: 'production',
+        ALLOWED_ORIGINS: ORIGIN,
+      }),
+    ).toThrow(/DISCORD_INSTANCE_CHECK=off/);
+    // Im Entwicklermodus gibt es keine Instanzen.
+    expect(loadConfig(DEV_ENV).instanceCheck).toBe(false);
   });
 
   it('erlaubt die Entwickler-Anmeldung nur auf der lokalen Schnittstelle', () => {

@@ -1,0 +1,110 @@
+#!/usr/bin/env node
+/**
+ * Determinismus-Test über Laufzeitumgebungen hinweg: Dieselbe Eingabefolge läuft in Node und in
+ * jedem verfügbaren Browser (Chromium, Firefox, WebKit). Die Hash-Ketten müssen gleich sein.
+ *
+ * Braucht Playwright mit den gewünschten Browsern (nicht Teil der Projekt-Abhängigkeiten).
+ * Aufruf: node tools/determinism/run.mjs [ticks]
+ * Fehlt ein Browser, wird er übersprungen und das im Ergebnis genannt. Nur Chromium zu prüfen
+ * sagt wenig (gleiche JavaScript-Engine wie Node). In der CI gehören Firefox und WebKit dazu.
+ */
+import { spawnSync } from 'node:child_process';
+import { mkdtempSync, readFileSync, readdirSync, rmSync } from 'node:fs';
+import { createRequire } from 'node:module';
+import { tmpdir } from 'node:os';
+import { dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const here = dirname(fileURLToPath(import.meta.url));
+const require = createRequire(import.meta.url);
+const ticks = Number(process.argv[2] ?? 10_000);
+
+let playwright;
+try {
+  playwright = require('playwright');
+} catch {
+  console.error('Playwright ist nicht installiert.');
+  process.exit(2);
+}
+
+// --- Node
+const node = spawnSync('pnpm', ['exec', 'tsx', 'src/node-entry.ts', String(ticks)], {
+  cwd: here,
+  encoding: 'utf8',
+  maxBuffer: 16 * 1024 * 1024,
+});
+if (node.status !== 0) {
+  console.error(node.stderr);
+  process.exit(1);
+}
+const reference = JSON.parse(node.stdout);
+console.log(`Node ${process.version}: ${reference.length - 1} Hashes, ${reference.at(-1)}`);
+if (reference.at(-1) !== 'rejected:0') {
+  console.error('Die Simulation musste Bewegungen verwerfen. Das sollte nie passieren.');
+  process.exit(1);
+}
+
+// --- Bundle für die Browser
+const { build } = await import('vite');
+const outDir = mkdtempSync(join(tmpdir(), 'heatrush-determinism-'));
+await build({
+  root: here,
+  logLevel: 'error',
+  configFile: false,
+  build: {
+    outDir,
+    emptyOutDir: true,
+    target: 'es2022',
+    lib: {
+      entry: join(here, 'src', 'browser-entry.ts'),
+      formats: ['iife'],
+      name: 'heatrushDeterminismBundle',
+    },
+  },
+});
+const bundleFile = readdirSync(outDir).find((file) => file.endsWith('.js'));
+const bundle = readFileSync(join(outDir, bundleFile), 'utf8');
+rmSync(outDir, { recursive: true, force: true });
+
+// --- Browser
+let failed = false;
+let compared = 0;
+for (const name of ['chromium', 'firefox', 'webkit']) {
+  let browser;
+  try {
+    browser = await playwright[name].launch();
+  } catch {
+    console.log(`${name}: nicht installiert, übersprungen`);
+    continue;
+  }
+  try {
+    const page = await browser.newPage();
+    await page.setContent('<!doctype html><title>Determinismus</title>');
+    await page.addScriptTag({ content: bundle });
+    const hashes = await page.evaluate((count) => window.heatrushDeterminism(count), ticks);
+    compared++;
+    const firstDiff = hashes.findIndex((hash, index) => hash !== reference[index]);
+    if (firstDiff === -1 && hashes.length === reference.length) {
+      console.log(`${name} ${browser.version()}: identisch`);
+    } else {
+      failed = true;
+      console.error(
+        `${name} ${browser.version()}: ABWEICHUNG ab Tick ${(firstDiff + 1) * 100} ` +
+          `(${hashes[firstDiff]} statt ${reference[firstDiff]})`,
+      );
+    }
+  } finally {
+    await browser.close();
+  }
+}
+
+if (compared === 0) {
+  console.error('Kein Browser verfügbar: nichts verglichen.');
+  process.exit(2);
+}
+console.log(
+  failed
+    ? 'Determinismus-Test FEHLGESCHLAGEN.'
+    : `Determinismus-Test bestanden (${compared} Browser).`,
+);
+process.exit(failed ? 1 : 0);

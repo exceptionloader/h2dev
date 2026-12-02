@@ -20,7 +20,9 @@
     "test": "vitest run",
     "test:watch": "vitest",
     "check:bundle": "node tools/check-client-bundle.mjs",
-    "ci": "pnpm typecheck && pnpm lint && pnpm test && pnpm --filter @heatrush/client build && pnpm check:bundle"
+    "ci": "pnpm typecheck && pnpm lint && pnpm test && pnpm --filter @heatrush/client build && pnpm check:bundle",
+    "smoke": "node tools/smoke/smoke.mjs",
+    "determinism": "node tools/determinism/run.mjs"
   },
   "devDependencies": {
     "@eslint/js": "^9.17.0",

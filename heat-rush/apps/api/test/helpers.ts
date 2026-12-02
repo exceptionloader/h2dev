@@ -14,6 +14,8 @@ export function configFor(overrides: Partial<ApiConfig> = {}): ApiConfig {
     authMode: 'discord',
     discordClientId: '112233445566778899',
     discordClientSecret: 'client-secret-GEHEIM',
+    instanceCheck: false,
+    discordBotToken: null,
     allowedOrigins: null,
     ...overrides,
   };
@@ -26,6 +28,9 @@ export class FakeDiscord implements DiscordGateway {
   exchangeError: Error | null = null;
   userError: Error | null = null;
   userId = USER_ID;
+  /** Antworten auf Instanzabfragen, der Reihe nach. Die letzte gilt für alle weiteren. */
+  instanceAnswers: (string[] | null | Error)[] = [[USER_ID]];
+  readonly instanceIds: string[] = [];
 
   async exchangeCode(code: string): Promise<string> {
     this.codes.push(code);
@@ -38,7 +43,17 @@ export class FakeDiscord implements DiscordGateway {
     if (this.userError) throw this.userError;
     return this.userId;
   }
+
+  async fetchInstanceUserIds(instanceId: string): Promise<string[] | null> {
+    this.instanceIds.push(instanceId);
+    const index = Math.min(this.instanceIds.length, this.instanceAnswers.length) - 1;
+    const answer = this.instanceAnswers[index];
+    if (answer instanceof Error) throw answer;
+    return answer ?? null;
+  }
 }
+
+export const INSTANCE_ID = 'i-1234567890-gc-912952092627435520-912954213460484116';
 
 export interface TestApp {
   app: FastifyInstance;

@@ -1,7 +1,7 @@
 /** Fehler mit einem deutschen Text, der dem Spieler direkt angezeigt werden darf. */
 export class UserError extends Error {}
 
-const REQUEST_TIMEOUT_MS = 10_000;
+const REQUEST_TIMEOUT_MS = 15_000;
 
 /** Discord hängt beim Start einer Activity immer "frame_id" an die URL des iframes. */
 export function inDiscord(): boolean {
@@ -39,6 +39,9 @@ export async function postJson(path: string, body: unknown): Promise<unknown> {
     });
   } catch {
     throw new UserError('Der Server ist nicht erreichbar.');
+  }
+  if (response.status === 403) {
+    throw new UserError('Bitte starte HEAT RUSH über den App Launcher in Discord.');
   }
   if (response.status === 429) {
     throw new UserError('Zu viele Anmeldeversuche. Bitte warte einen Moment.');

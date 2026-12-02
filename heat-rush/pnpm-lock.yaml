@@ -138,6 +138,22 @@ importers:
         specifier: workspace:*
         version: link:../protocol
 
+  tools/determinism:
+    dependencies:
+      '@heatrush/content':
+        specifier: workspace:*
+        version: link:../../packages/content
+      '@heatrush/protocol':
+        specifier: workspace:*
+        version: link:../../packages/protocol
+      '@heatrush/sim':
+        specifier: workspace:*
+        version: link:../../packages/sim
+    devDependencies:
+      vite:
+        specifier: ^7.0.0
+        version: 7.3.8(@types/node@22.20.7)(tsx@4.23.15)
+
   tools/redteam:
     dependencies:
       '@heatrush/protocol':

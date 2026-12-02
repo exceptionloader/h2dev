@@ -47,6 +47,19 @@ describe('Sitzungs-Tickets', () => {
     expect(() => verifyTicket('a.b', 'kurz')).toThrow(/SESSION_SECRET/);
   });
 
+  it('trägt eine geprüfte Activity-Instanz und lehnt ungültige IDs ab', () => {
+    const iid = 'i-1234567890-gc-912952092627435520-912954213460484116';
+    const ticket = issueTicket({ uid: '1', name: 'A', secret, instanceId: iid });
+    const result = verifyTicket(ticket, secret);
+    expect(result.ok && result.claims.iid).toBe(iid);
+    const plain = verifyTicket(issueTicket({ uid: '1', name: 'A', secret }), secret);
+    expect(plain.ok && 'iid' in plain.claims).toBe(false);
+    expect(() =>
+      issueTicket({ uid: '1', name: 'A', secret, instanceId: '../users/@me' }),
+    ).toThrow();
+    expect(() => issueTicket({ uid: '1', name: 'A', secret, instanceId: '' })).toThrow();
+  });
+
   it('bereinigt Anzeigenamen', () => {
     expect(sanitizeDisplayName('  Mara\n\u0000 ')).toBe('Mara');
     expect(sanitizeDisplayName('‮evil​')).toBe('evil');
