@@ -161,6 +161,7 @@ admin:
   reloaded: '<prefix><green>Config, Fische und Texte neu geladen.'
   reload-failed: '<prefix><red>Neu laden fehlgeschlagen: <white><error>'
   given: '<prefix><green><white><player></white> hat <article> <fish> <green>(<white><size> cm</white>) bekommen.'
+  give-failed: '<prefix><red>Der Fisch konnte nicht eingetragen werden: <white><error>'
   unknown-fish: '<prefix><red>Einen Fisch namens <white><id></white> gibt es nicht.'
   contest-started: '<prefix><green>Wettbewerb gestartet.'
   contest-running: '<prefix><red>Es läuft schon ein Wettbewerb.'

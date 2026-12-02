@@ -15,7 +15,6 @@ database:
   user: flash
   password: ''
   table-prefix: 'ff_'
-  pool-size: 4
   # Zusätzliche Parameter für den Treiber (MariaDB Connector/J, klappt auch mit MySQL).
   # Bei MySQL 8 ohne SSL braucht man meistens allowPublicKeyRetrieval: 'true'
   properties: {}
@@ -92,10 +91,12 @@ baits:
 favorite-bait-factor: 4.0
 
 # Seltene Funde statt Fisch. Vanilla-Items heißen im Spiel automatisch richtig.
+# note: true = Flaschenpost mit einem zufälligen Zettel aus der Sprachdatei
 finds:
   message-bottle:
     material: PAPER
     weight: 40
+    note: true
   nautilus-shell:
     material: NAUTILUS_SHELL
     weight: 30

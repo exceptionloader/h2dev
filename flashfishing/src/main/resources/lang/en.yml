@@ -161,6 +161,7 @@ admin:
   reloaded: '<prefix><green>Reloaded config, fish and texts.'
   reload-failed: '<prefix><red>Reload failed: <white><error>'
   given: '<prefix><green><white><player></white> received <article> <fish> <green>(<white><size> cm</white>).'
+  give-failed: "<prefix><red>Couldn't register the fish: <white><error>"
   unknown-fish: "<prefix><red>There's no fish called <white><id></white>."
   contest-started: '<prefix><green>Contest started.'
   contest-running: '<prefix><red>A contest is already running.'
