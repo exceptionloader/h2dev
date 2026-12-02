@@ -23,6 +23,9 @@ const shot = (fields: Partial<ShotRecord> = {}): ShotRecord => ({
   })),
   viewTick: 1195.5,
   reportedViewTick: 1195.25,
+  ackTick: 1198,
+  rttMs: 48,
+  ackRegressions: 0,
   zone: 1,
   distance: 23.75,
   device: 1,
@@ -51,6 +54,13 @@ describe('ShotRecord', () => {
       { previousAngles: [{ yaw: -1, pitch: 0 }] },
       { viewTick: Number.NaN },
       { reportedViewTick: Number.POSITIVE_INFINITY },
+      { ackTick: -1 },
+      { ackTick: 1198.5 },
+      { rttMs: -1 },
+      { rttMs: 48.5 },
+      { rttMs: 65536 },
+      { ackRegressions: -1 },
+      { ackRegressions: 0.5 },
       { zone: 4 },
       { distance: -1 },
       { device: 0 },
@@ -58,6 +68,12 @@ describe('ShotRecord', () => {
     ];
     for (const fields of broken) {
       expect(isValidShotRecord({ ...shot(), ...fields }), JSON.stringify(fields)).toBe(false);
+    }
+    // Die Bezugswerte für das Alter der Bestätigung gehören zu jedem Datensatz.
+    for (const field of ['ackTick', 'rttMs', 'ackRegressions'] as const) {
+      const incomplete: Partial<ShotRecord> = shot();
+      delete incomplete[field];
+      expect(isValidShotRecord(incomplete), field).toBe(false);
     }
     expect(isValidShotRecord(null)).toBe(false);
   });

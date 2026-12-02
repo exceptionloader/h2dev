@@ -120,8 +120,8 @@ export function backtrack(viewDelay = 255, slot = 0): CombatAttack {
 }
 
 /**
- * Vorgetäuschte Latenz: bestätigt einen älteren Snapshot, als er hat, und meldet dazu passend
- * 3 Ticks Verzögerung. Für den Server sieht das aus wie eine sehr langsame Leitung.
+ * Vorgetäuschte Latenz: bestätigt in jedem Frame einen älteren Snapshot, als er hat, und meldet
+ * dazu passend 3 Ticks Verzögerung. Für den Server sieht das aus wie eine sehr langsame Leitung.
  */
 export function fakeLatency(extraTicks: number, slot = 0): CombatAttack {
   return {
@@ -130,6 +130,25 @@ export function fakeLatency(extraTicks: number, slot = 0): CombatAttack {
       ...aimed(context, Button.Fire, slot),
       ackTick: Math.max(0, context.ackTick - extraTicks),
     }),
+  };
+}
+
+/**
+ * Rückwärts laufende Bestätigung (Backtracking pro Schuss): bestätigt in jedem Frame ehrlich
+ * und nur im Frame des Schusses (Frame 0) einen um extraTicks älteren Snapshot. Die gemessene
+ * Latenz bleibt dabei unauffällig. Der Cheat will sich so für jeden Schuss einzeln aussuchen,
+ * auf welche alte Position er schießt.
+ */
+export function ackRegression(extraTicks: number, slot = 0): CombatAttack {
+  return {
+    name: `Bestätigung nur im Schuss-Frame ${extraTicks} Ticks älter`,
+    frame: (context) =>
+      context.frame === 0
+        ? {
+            ...aimed(context, Button.Fire, slot),
+            ackTick: Math.max(0, context.ackTick - extraTicks),
+          }
+        : aimed(context, 0, slot),
   };
 }
 

@@ -444,6 +444,11 @@ describe('Treffer und Ereignisse', () => {
     // Ehrlicher Client: gemeldeter und benutzter Sicht-Tick stimmen überein.
     expect(record.viewTick).toBe(record.reportedViewTick);
     expect(record.tick - record.viewTick).toBe(6);
+    // Bezugswerte für die Auswertung in M7: die Bestätigung, mit der der Server gerechnet hat,
+    // die von ihm gemessene Umlaufzeit und die Zahl rückwärts laufender Bestätigungen.
+    expect(record.ackTick).toBe(record.viewTick + 3);
+    expect(record.rttMs).toBe(Math.round(shooter.player.rttMs));
+    expect(record.ackRegressions).toBe(0);
   });
 
   it('würfelt die Streuung mit dem Server-Zufall: gleicher Zufall, gleiche Einschläge', async () => {
@@ -680,6 +685,199 @@ describe('Feindliche Kampf-Clients (M2.md 6.4)', () => {
     expect(eventsOf(partner.conn, EventType.Damage)).toHaveLength(1);
   });
 
+  /**
+   * Polizist bei (40, 15) mit Blick nach Norden, ein Gesuchter (Heat 5) davor und ein zweiter
+   * Räuber als Schild auf der Schusslinie. shieldFirst ändert nur die Reihenfolge der Figuren
+   * im Speicher des Servers.
+   */
+  async function shieldScene(options: {
+    slot: number;
+    /** Meter vor dem Polizisten. */
+    wantedAt: number;
+    shieldAt: number;
+    shieldX?: number;
+    shieldFirst?: boolean;
+    shieldSide?: Side;
+  }) {
+    const a = await arena();
+    const police = a.join('police', 'police', 40, 15, NORTH, options.slot);
+    const joinShield = () =>
+      a.join(
+        'shield',
+        options.shieldSide ?? 'crew',
+        options.shieldX ?? 40,
+        15 + options.shieldAt,
+        SOUTH,
+      );
+    const early = options.shieldFirst ? joinShield() : null;
+    const wanted = a.join('wanted', 'crew', 40, 15 + options.wantedAt, SOUTH);
+    const shield = early ?? joinShield();
+    a.settle();
+    a.life.breakProtection(wanted.player);
+    a.life.breakProtection(shield.player);
+    a.wanted.setHeat(wanted.player, 5);
+    const aim = aimAt(a.h.sim, police.player.state, at(wanted.player.state, CHEST));
+    return { a, police, wanted, shield, aim };
+  }
+
+  it('lässt einen Heat-0-Räuber nicht als Kugelschild für einen Gesuchten dienen (Pistole und Taser, auch überlappend und unabhängig von der Beitrittsreihenfolge)', async () => {
+    // Die Polizei darf einem Räuber mit Heat 0 nichts tun. Fängt er trotzdem ihre Kugeln ab, ist
+    // der Gesuchte hinter ihm unangreifbar. Figuren kollidieren nicht: Der Schild kann sogar
+    // genau im Gesuchten stehen.
+    const pistol = WEAPONS[WeaponId.Pistol];
+    for (const slot of [0, 1]) {
+      for (const [gap, shieldFirst] of [
+        [0.8, true],
+        [0.8, false],
+        [0, true],
+        [0, false],
+      ] as const) {
+        const label = `Slot ${slot}, Schild ${gap} m davor, ${shieldFirst ? 'zuerst' : 'zuletzt'} beigetreten`;
+        // Der Taser reicht 8 m: Der Gesuchte steht 6 m vor dem Polizisten.
+        const { a, police, wanted, shield, aim } = await shieldScene({
+          slot,
+          wantedAt: 6,
+          shieldAt: 6 - gap,
+          shieldFirst,
+        });
+        a.fireOnce(police.conn, aim, { slot });
+        expect(a.shots.shots, label).toHaveLength(1);
+        expect(a.shots.shots[0]!.zone, label).toBe(HitZone.Torso);
+        if (slot === 1) {
+          expect(wanted.player.comp.life.status, label).toBe(PlayerStatus.Stunned);
+        } else {
+          expect(wanted.player.comp.life.health, label).toBe(100 - pistol.damage.torso);
+        }
+        expect(eventsOf(police.conn, EventType.HitConfirm), label).toHaveLength(1);
+        expect(eventsOf(wanted.conn, EventType.Damage), label).toHaveLength(1);
+        // Der Schild bleibt, was er war: unverletzt, handlungsfähig, Heat 0, ohne Ereignis.
+        expect(shield.player.comp.life, label).toMatchObject({
+          health: 100,
+          status: PlayerStatus.Alive,
+        });
+        expect(a.wanted.heatOf(shield.player), label).toBe(0);
+        expect(eventsOf(shield.conn, EventType.Damage), label).toHaveLength(0);
+        a.h.dispose();
+        h = undefined;
+      }
+    }
+  });
+
+  it('lässt keinen Heat-0-Räuber direkt vor der Kamera des Polizisten jeden Schuss abfangen', async () => {
+    // Schild 1,8 m vor dem Polizisten, der Gesuchte in 12 m. Zielstrahl der Kamera und Kugel
+    // von der Mündung laufen beide durch den Schild. Zählte er nur für die Kugel nicht, bliebe
+    // der Zielpunkt auf ihm liegen, und die Kugel flöge am Gesuchten vorbei.
+    const { a, police, wanted, shield, aim } = await shieldScene({
+      slot: 0,
+      wantedAt: 12,
+      shieldAt: 1.8,
+      shieldX: 40.3,
+    });
+    // Vorbedingung: Ohne die Regel träfen Zielstrahl und Kugel zuerst den Schild.
+    const feet = police.player.state;
+    const camera = cameraPosition(a.h.sim, feet, aim.yaw, aim.pitch, false);
+    const look = viewDirection(aim.yaw, aim.pitch);
+    expect(rayVsCharacter(camera, look, shield.player.state, shield.player.yaw, 8)).not.toBeNull();
+    const muzzle = muzzlePosition(feet, aim.yaw);
+    const chest = at(wanted.player.state, CHEST);
+    const length = Math.hypot(chest.x - muzzle.x, chest.y - muzzle.y, chest.z - muzzle.z);
+    const flight = {
+      x: (chest.x - muzzle.x) / length,
+      y: (chest.y - muzzle.y) / length,
+      z: (chest.z - muzzle.z) / length,
+    };
+    expect(
+      rayVsCharacter(muzzle, flight, shield.player.state, shield.player.yaw, 8),
+    ).not.toBeNull();
+
+    a.fireOnce(police.conn, aim);
+    expect(a.shots.shots).toHaveLength(1);
+    expect(a.shots.shots[0]!.zone).toBe(HitZone.Torso);
+    expect(a.shots.shots[0]!.distance).toBeGreaterThan(11);
+    expect(wanted.player.comp.life.health).toBe(100 - WEAPONS[WeaponId.Pistol].damage.torso);
+    expect(shield.player.comp.life.health).toBe(100);
+    expect(a.wanted.heatOf(shield.player)).toBe(0);
+  });
+
+  it('lässt die Pistole der Polizei auch durch einen Räuber mit Heat 2 fliegen, der nicht geschossen hat (der Taser wirkt auf ihn und bleibt hängen)', async () => {
+    // Durchlässig ist genau, wem der Schuss nach den Einsatzregeln nichts tun darf: Die Pistole
+    // wirkt erst ab Heat 3 oder gegen jemanden, der geschossen hat.
+    const lethal = await shieldScene({ slot: 0, wantedAt: 6, shieldAt: 5.2 });
+    lethal.a.wanted.setHeat(lethal.wanted.player, 3);
+    lethal.a.wanted.setHeat(lethal.shield.player, 2);
+    expect(lethal.a.wanted.shotRecently(lethal.shield.player)).toBe(false);
+    lethal.a.fireOnce(lethal.police.conn, lethal.aim);
+    expect(lethal.wanted.player.comp.life.health).toBe(100 - WEAPONS[WeaponId.Pistol].damage.torso);
+    expect(lethal.shield.player.comp.life.health).toBe(100);
+    lethal.a.h.dispose();
+    h = undefined;
+
+    // Der Taser wirkt ab Heat 1: Er trifft den vorderen Räuber und fliegt nicht durch.
+    const taser = await shieldScene({ slot: 1, wantedAt: 6, shieldAt: 5.2 });
+    taser.a.wanted.setHeat(taser.shield.player, 2);
+    taser.a.fireOnce(taser.police.conn, taser.aim, { slot: 1 });
+    expect(taser.shield.player.comp.life.status).toBe(PlayerStatus.Stunned);
+    expect(taser.wanted.player.comp.life.status).toBe(PlayerStatus.Alive);
+    expect(eventsOf(taser.police.conn, EventType.HitConfirm)).toHaveLength(1);
+  });
+
+  it('lässt einen Kollegen weiter Polizeikugeln abfangen: Durchlässig sind nur Räuber, denen der Schuss nichts tun darf', async () => {
+    const { a, police, wanted, shield, aim } = await shieldScene({
+      slot: 0,
+      wantedAt: 6,
+      shieldAt: 5.2,
+      shieldSide: 'police',
+    });
+    a.fireOnce(police.conn, aim);
+    expect(a.shots.shots).toHaveLength(1);
+    expect(a.shots.shots[0]!.zone).not.toBe(0);
+    expect(a.shots.shots[0]!.distance).toBeLessThan(5.2);
+    expect(eventsOf(police.conn, EventType.Shot)[0]!.impact).toBe(ShotImpact.Character);
+    expect(wanted.player.comp.life.health).toBe(100);
+    expect(shield.player.comp.life.health).toBe(100);
+    expect(eventsOf(police.conn, EventType.HitConfirm)).toHaveLength(0);
+  });
+
+  it('behandelt einen Räuber, der im selben Tick zum ersten Mal schießt, für jede Reihenfolge der Spieler gleich', async () => {
+    // Bis zu seinem ersten Schuss hat der Räuber Heat 0 und ist für Polizeikugeln durchlässig.
+    // Schießen beide im selben Tick, darf nicht die Reihenfolge der Figuren im Speicher
+    // entscheiden, ob die Kugel des Polizisten ihn schon trifft.
+    const pistol = WEAPONS[WeaponId.Pistol];
+    for (const robberFirst of [true, false]) {
+      const label = robberFirst ? 'Räuber zuerst beigetreten' : 'Polizist zuerst beigetreten';
+      const a = await arena();
+      const early = robberFirst ? a.join('robber', 'crew', 40, 21, SOUTH) : null;
+      const police = a.join('police', 'police', 40, 15, NORTH);
+      const robber = early ?? a.join('robber', 'crew', 40, 21, SOUTH);
+      a.settle();
+      a.life.breakProtection(robber.player);
+      const aim = aimAt(a.h.sim, police.player.state, at(robber.player.state, CHEST));
+      // Der Räuber schießt in die Luft, der Polizist im selben Tick und 8 Ticks später noch einmal.
+      a.script(robber.conn, (frame) => ({
+        yaw: SOUTH,
+        pitch: 8000,
+        buttons: frame === 0 ? Button.Fire : 0,
+      }));
+      a.script(police.conn, (frame) => ({
+        ...aim,
+        buttons: frame === 0 || frame === 8 ? Button.Fire : 0,
+      }));
+      a.run(14);
+      const byPolice = a.shots.shots.filter((shot) => shot.shooter === 'police');
+      const byRobber = a.shots.shots.filter((shot) => shot.shooter === 'robber');
+      expect(byRobber, label).toHaveLength(1);
+      expect(byPolice, label).toHaveLength(2);
+      expect(byPolice[0]!.tick, label).toBe(byRobber[0]!.tick);
+      // Erster Schuss: Zu Beginn des Ticks hatte der Räuber Heat 0, die Kugel fliegt durch.
+      expect(byPolice[0]!.zone, label).toBe(0);
+      // Zweiter Schuss: Jetzt ist er gesucht und wird getroffen.
+      expect(byPolice[1]!.zone, label).toBe(HitZone.Torso);
+      expect(robber.player.comp.life.health, label).toBe(100 - pistol.damage.torso);
+      a.h.dispose();
+      h = undefined;
+    }
+  });
+
   it('macht keinen Schaden an der eigenen Seite', async () => {
     for (const side of ['crew', 'police'] as const) {
       const { a, shooter, target, aim } = await duel(side, side);
@@ -704,9 +902,17 @@ describe('Feindliche Kampf-Clients (M2.md 6.4)', () => {
       a.attack(shooter.conn, rapidFire(slot), () => aim(CHEST));
       a.run(60);
       expect(a.shots.shots.length).toBeGreaterThan(0);
-      expect(a.shots.shots.some((shot) => shot.zone !== 0)).toBe(true);
+      // Die Kugel bleibt an ihm nicht hängen, sie fliegt durch: Sonst wäre er ein Schild für
+      // Gesuchte hinter ihm. Kein Einschlag an einer Figur, weder im Datensatz noch im Ereignis.
+      expect(a.shots.shots.every((shot) => shot.zone === 0)).toBe(true);
+      expect(
+        eventsOf(shooter.conn, EventType.Shot).every(
+          (event) => event.impact !== ShotImpact.Character,
+        ),
+      ).toBe(true);
       expect(target.player.comp.life).toMatchObject({ health: 100, status: PlayerStatus.Alive });
       expect(eventsOf(shooter.conn, EventType.HitConfirm)).toHaveLength(0);
+      expect(eventsOf(target.conn, EventType.Damage)).toHaveLength(0);
       a.h.dispose();
       h = undefined;
     }
@@ -718,7 +924,9 @@ describe('Feindliche Kampf-Clients (M2.md 6.4)', () => {
       a.wanted.setHeat(target.player, heat);
       a.attack(shooter.conn, rapidFire(0), () => aim(CHEST));
       a.run(30);
-      expect(a.shots.shots.some((shot) => shot.zone !== 0)).toBe(true);
+      // Ohne Wirkung fliegt die Kugel durch (kein Kugelschild), statt an ihm hängen zu bleiben.
+      expect(a.shots.shots.length).toBeGreaterThan(3);
+      expect(a.shots.shots.every((shot) => shot.zone === 0)).toBe(true);
       expect(target.player.comp.life.health).toBe(100);
       expect(eventsOf(shooter.conn, EventType.HitConfirm)).toHaveLength(0);
       // Das Ziel schießt selbst (in die Luft). Danach darf die Polizei tödlich wirken, auch wenn
@@ -729,6 +937,7 @@ describe('Feindliche Kampf-Clients (M2.md 6.4)', () => {
       a.wanted.setHeat(target.player, heat);
       expect(a.wanted.shotRecently(target.player)).toBe(true);
       a.fireOnce(shooter.conn, aim(CHEST));
+      expect(a.shots.shots.at(-1)!.zone).toBe(HitZone.Torso);
       expect(target.player.comp.life.health).toBe(100 - WEAPONS[WeaponId.Pistol].damage.torso);
       a.h.dispose();
       h = undefined;
@@ -804,6 +1013,102 @@ describe('Feindliche Kampf-Clients (M2.md 6.4)', () => {
       ammo: 7,
       reserve: WEAPONS[WeaponId.Pistol].reserve,
     });
+  });
+
+  /**
+   * Polizist feuert, so schnell die Tasten es hergeben (Abzug in jedem zweiten Tick). kick: Nach
+   * jedem Schuss provoziert er mit einem Byte Müll einen Rauswurf und meldet sich sofort mit
+   * einem vorab geholten Ticket neu an.
+   */
+  async function fireWithRejoins(slot: number, ticks: number, kick: boolean) {
+    const a = await arena();
+    let police = a.join('cop', 'police', 40, 15, NORTH, slot);
+    a.join('target', 'crew', 40, 40, SOUTH);
+    a.settle();
+    const fire = (frame: number): Fields => ({
+      yaw: NORTH,
+      slot,
+      buttons: frame % 2 === 0 ? Button.Fire : 0,
+    });
+    a.script(police.conn, fire);
+    let rejoins = 0;
+    for (let i = 0; i < ticks; i++) {
+      const before = a.shots.shots.length;
+      a.run(1);
+      if (!kick || a.shots.shots.length === before) continue;
+      a.h.shard.onMessage(police.conn, new Uint8Array([0x7f]), true);
+      expect(police.conn.closed).toBe(true);
+      const conn = a.h.join('cop', 'cop', { side: 'police' });
+      expect(conn.welcome()!.resumed).toBe(false);
+      police = { conn, player: a.h.player('cop') };
+      a.script(conn, fire);
+      rejoins++;
+    }
+    const records = [...a.shots.shots];
+    const gaps = records.slice(1).map((shot, i) => shot.tick - records[i]!.tick);
+    a.h.dispose();
+    h = undefined;
+    return { records, gaps, rejoins };
+  }
+
+  it('verkürzt die Abklingzeit des Gewehrs nicht durch einen provozierten Rauswurf mit Neuanmeldung', async () => {
+    const rifle = WEAPONS[WeaponId.Rifle];
+    const honest = await fireWithRejoins(2, 200, false);
+    expect(honest.gaps.length).toBeGreaterThanOrEqual(3);
+    expect(Math.min(...honest.gaps)).toBe(rifle.fireIntervalTicks);
+    const cheat = await fireWithRejoins(2, 200, true);
+    expect(cheat.rejoins).toBeGreaterThanOrEqual(3);
+    expect(cheat.gaps.length).toBeGreaterThanOrEqual(3);
+    expect(Math.min(...cheat.gaps)).toBeGreaterThanOrEqual(rifle.fireIntervalTicks);
+    // Der Rauswurf bringt keinen einzigen Schuss mehr.
+    expect(cheat.records.length).toBeLessThanOrEqual(honest.records.length);
+  });
+
+  it('setzt den Feuerstoß der Pistole nicht durch Rauswurf und Neuanmeldung zurück', async () => {
+    // Slot 0 bleibt Slot 0: Nach der Neuanmeldung gibt es keinen Waffenwechsel, also auch keine
+    // Zeit zum Ziehen. Ohne die gemerkte Abklingzeit fiele jeder Schuss als erster eines
+    // Feuerstoßes (kein Rückstoß, kleinste Streuung) und schneller, als die Pistole schießt.
+    const pistol = WEAPONS[WeaponId.Pistol];
+    const ticks = 55;
+    const honest = await fireWithRejoins(0, ticks, false);
+    expect(honest.records.length).toBeGreaterThanOrEqual(8);
+    expect(honest.records.map((shot) => shot.burst)).toEqual(honest.records.map((_, i) => i));
+    const cheat = await fireWithRejoins(0, ticks, true);
+    expect(cheat.rejoins).toBeGreaterThanOrEqual(8);
+    // Nie schneller als die Waffe (ein Abzug im richtigen Takt schafft das auch ohne Rauswurf).
+    expect(Math.min(...cheat.gaps)).toBeGreaterThanOrEqual(pistol.fireIntervalTicks);
+    expect(cheat.records.length).toBeLessThanOrEqual(Math.ceil(ticks / pistol.fireIntervalTicks));
+    // Der Feuerstoß steigt wie ohne Rauswurf: Jeder Schuss zählt eins weiter.
+    expect(cheat.records.map((shot) => shot.burst)).toEqual(cheat.records.map((_, i) => i));
+  });
+
+  it('lässt ein laufendes Nachladen über Rauswurf und Neuanmeldung weiterlaufen, statt es zu überspringen', async () => {
+    const { a, shooter } = await duel('police', 'crew', 0);
+    const pistol = WEAPONS[WeaponId.Pistol];
+    a.fireOnce(shooter.conn, { yaw: NORTH });
+    a.script(shooter.conn, (frame) => ({ buttons: frame === 0 ? Button.Reload : 0 }));
+    a.run(10);
+    expect(a.combat.isReloading(shooter.player)).toBe(true);
+    const remaining = shooter.player.comp.combat.reloadTicks;
+    a.h.shard.onMessage(shooter.conn, new Uint8Array([0x7f]), true);
+    const again = a.h.join('shooter', 'shooter', { side: 'police' });
+    const player = a.h.player('shooter');
+    expect(player.comp.combat.reloadTicks).toBe(remaining);
+    expect(player.comp.combat.slots[0]!.ammo).toBe(pistol.magazine - 1);
+    // Abdrücken während des Nachladens bleibt wirkungslos. Es endet genau dann, wenn es ohne
+    // Rauswurf geendet hätte, und erst dann ist das Magazin voll.
+    a.shots.clear();
+    a.script(again, (frame) => ({ buttons: frame % 2 === 0 ? Button.Fire : 0 }));
+    a.run(remaining - 6);
+    a.script(again, () => ({}));
+    a.run(5);
+    expect(a.shots.shots).toHaveLength(0);
+    expect(a.combat.isReloading(player)).toBe(true);
+    expect(player.comp.combat.slots[0]!.ammo).toBe(pistol.magazine - 1);
+    a.run(1);
+    expect(a.combat.isReloading(player)).toBe(false);
+    expect(player.comp.combat.slots[0]!.ammo).toBe(pistol.magazine);
+    expect(a.shots.shots).toHaveLength(0);
   });
 });
 

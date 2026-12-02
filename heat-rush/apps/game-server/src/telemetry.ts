@@ -30,8 +30,11 @@ export type TelemetryEvent =
   | { type: 'jail'; tick: number; uid: string; playerId: number; kind: number; ticks: number }
   /** Aktion im falschen Zustand: kein Verstoß, aber ein Signal (Prompt 8.5). */
   | { type: 'action_rejected'; tick: number; uid: string; kind: number; code: number }
-  /** Mehr Ereignisse in einem Tick, als in ein Paket passen. */
-  | { type: 'events_dropped'; tick: number; uid: string; count: number }
+  /**
+   * Mehr Ereignisse in einem Tick, als in ein Paket passen. Höchstens eine Zeile pro Tick für
+   * den ganzen Shard. clients: betroffene Clients, count: verworfene Ereignisse zusammen.
+   */
+  | { type: 'events_dropped'; tick: number; clients: number; count: number }
   | { type: 'kick'; tick: number; uid: string | null; reason: number; detail: string }
   | {
       type: 'violation';

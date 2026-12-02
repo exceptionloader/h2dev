@@ -114,10 +114,18 @@ describe('Last mit Kampf', () => {
     expect(h.telemetry.violations()).toHaveLength(0);
     expect(h.telemetry.count('audit_fail')).toBe(0);
     expect(h.sim.invalidQueries).toBe(0);
-    expect(combat.viewTickRejections).toBe(0);
+    expect(combat.viewTickBacktracks).toBe(0);
+    expect(combat.viewTickAhead).toBe(0);
     // Mehr als 32 Ereignisse pro Client und Tick: Es verfallen nur fremde Schuss-Spuren, nie ein
     // eigener Treffer oder eigener Schaden (je Wirkung genau ein HitConfirm und ein Damage).
     expect(dropped).toBeGreaterThan(0);
+    // Dafür steht höchstens eine Telemetrie-Zeile pro Tick im Protokoll, für den ganzen Shard.
+    const dropLines = h.telemetry.events.filter((event) => event.type === 'events_dropped');
+    expect(dropLines.length).toBeGreaterThan(0);
+    expect(dropLines.length).toBeLessThanOrEqual(ticks);
+    expect(new Set(dropLines.map((line) => line.tick)).size).toBe(dropLines.length);
+    expect(dropLines.reduce((sum, line) => sum + line.count, 0)).toBe(dropped);
+    expect(Math.max(...dropLines.map((line) => line.clients))).toBe(80);
     // Wenige Treffer: Ohne Nachladen reißt der Rückstoß im Dauerfeuer die Waffen nach oben.
     expect(hitConfirms).toBeGreaterThan(0);
     expect(count(EventType.Damage)).toBe(hitConfirms);

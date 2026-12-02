@@ -224,11 +224,39 @@ describe('Ereignisse (ARCHITECTURE.md 2.4)', () => {
     );
     expect(h.player('a').droppedEvents).toBe(40 - MAX_EVENTS_PER_MESSAGE);
     expect(h.telemetry.events).toContainEqual(
-      expect.objectContaining({ type: 'events_dropped', count: 8 }),
+      expect.objectContaining({ type: 'events_dropped', clients: 1, count: 8 }),
     );
     // Der Rest kommt auch im nächsten Tick nicht nach.
     h.ticks(1, () => h.input(conn));
     expect(conn.events()).toHaveLength(1);
+  });
+
+  it('schreibt für verworfene Ereignisse eine Telemetrie-Zeile pro Tick für den ganzen Shard, nicht eine pro Client', async () => {
+    // Sonst flutet ein großes Gefecht (oder ein Griefer, der eines anzettelt) das Protokoll:
+    // 80 Zeugen ergäben 80 Zeilen pro Tick.
+    h = await createHarness();
+    const conns = Array.from({ length: 12 }, (_, i) => h.join(`w-${i}`));
+    h.ticks(2, () => conns.forEach((conn) => h.input(conn)));
+    const lines = () => h.telemetry.events.filter((event) => event.type === 'events_dropped');
+    for (let round = 0; round < 3; round++) {
+      for (let i = 0; i < 40; i++) h.world.emit({ event: died(i), to: { kind: 'all' } });
+      h.ticks(1, () => conns.forEach((conn) => h.input(conn)));
+      expect(lines()).toHaveLength(round + 1);
+      expect(lines().at(-1)).toEqual({
+        type: 'events_dropped',
+        tick: h.world.tick,
+        clients: 12,
+        count: 12 * (40 - MAX_EVENTS_PER_MESSAGE),
+      });
+    }
+    // Pro Spieler wird weiter gezählt.
+    for (let i = 0; i < 12; i++) {
+      expect(h.player(`w-${i}`).droppedEvents).toBe(3 * (40 - MAX_EVENTS_PER_MESSAGE));
+    }
+    // Ein Tick ohne Verluste schreibt nichts, und nichts wird in den nächsten Tick mitgezählt.
+    h.world.emit({ event: died(1), to: { kind: 'all' } });
+    h.ticks(2, () => conns.forEach((conn) => h.input(conn)));
+    expect(lines()).toHaveLength(3);
   });
 
   it('begrenzt den Ereignis-Ausgang der Welt gegen ein System, das in einer Schleife sendet', async () => {

@@ -286,6 +286,24 @@ describe('Ergeben (Prompt Kapitel 6)', () => {
     expect(arrestedEvents(cop)).toEqual([
       { type: EventType.Arrested, suspect: robber.player.id, kind: ArrestKind.Surrender },
     ]);
+    // Auch die Verhaftung durch den Server und ihr Teleport in die Zelle stehen in der
+    // Telemetrie (Prompt 8.4), mit dem Polizisten, dem sie zählt.
+    expect(h.telemetry.events.filter((e) => e.type === 'arrest' || e.type === 'jail')).toEqual([
+      expect.objectContaining({
+        type: 'arrest',
+        uid: 'robber',
+        playerId: robber.player.id,
+        by: cop.player.id,
+        kind: ArrestKind.Surrender,
+      }),
+      expect.objectContaining({
+        type: 'jail',
+        uid: 'robber',
+        playerId: robber.player.id,
+        kind: ArrestKind.Surrender,
+        ticks: JAIL_TICKS[ArrestKind.Surrender],
+      }),
+    ]);
     // Eine Figur ist nie Zeuge ihrer selbst: Ihr Status steht im eigenen Snapshot.
     expect(arrestedEvents(robber)).toHaveLength(0);
     run(JAIL_TICKS[ArrestKind.Surrender] - 1, [robber, IDLE], [cop, IDLE]);
@@ -507,6 +525,44 @@ describe('Zelle', () => {
     expect(statusOf(again)).toBe(PlayerStatus.Jailed);
     expect(isNearSpawnOf(again, 'police')).toBe(true);
     expect(again.player.frozen).toBe(true);
+  });
+
+  it('stellt nach einem Rauswurf in der Sekunde mit Handschellen die Zelle der Verhaftungsart wieder her: 20 Sekunden nach Ergeben, 45 nach Taser', async () => {
+    for (const kind of [ArrestKind.Surrender, ArrestKind.Taser]) {
+      await setup();
+      const robber = join('robber', 'crew');
+      const cop = join('cop', 'police');
+      place(robber, -30, -30);
+      place(cop, -30, -28.5);
+      wanted.setHeat(robber.player, 1);
+      run(5, [robber, IDLE], [cop, IDLE]);
+      if (kind === ArrestKind.Surrender) surrender(robber, cop);
+      else expect(life.stun(robber.player, 600)).toBe(true);
+      run(CUFF_HOLD_TICKS, [robber, IDLE], [cop, cuff(robber)]);
+      expect(statusOf(robber)).toBe(PlayerStatus.Cuffed);
+      expect(robber.player.comp.arrest.arrestKind).toBe(kind);
+      // Mitten in der Sekunde mit Handschellen: Rauswurf wegen Protokollfehler, sofort zurück.
+      run(CUFFED_TICKS / 2, [robber, IDLE], [cop, IDLE]);
+      h.shard.onMessage(robber.conn, new TextEncoder().encode('{}'), false);
+      expect(robber.conn.closed).toBe(true);
+      const again = join('robber', 'crew');
+      expect(again.player.comp.life).toMatchObject({
+        status: PlayerStatus.Jailed,
+        statusTicks: JAIL_TICKS[kind],
+        jailReason: kind,
+      });
+      expect(isNearSpawnOf(again, 'police')).toBe(true);
+      // Auch dieser Teleport in die Zelle steht in der Telemetrie.
+      expect(h.telemetry.events.filter((e) => e.type === 'jail')).toEqual([
+        expect.objectContaining({ uid: 'robber', kind, ticks: JAIL_TICKS[kind] }),
+      ]);
+      // Die Strafe läuft ab wie jede andere Zelle.
+      run(JAIL_TICKS[kind], [again, IDLE], [cop, IDLE]);
+      expect(statusOf(again)).toBe(PlayerStatus.Alive);
+      h.dispose();
+    }
+    // afterEach räumt die letzte Welt noch einmal ab: dafür eine frische.
+    await setup();
   });
 });
 

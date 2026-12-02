@@ -168,7 +168,7 @@ SHARD:
 - ShardOptions.world was renamed to ShardOptions.sim (a SimWorld). New options: random and extraSystems.
 - Shard exposes world, playerCount (figures in the world), connectedCount, and getPlayerByUid(uid): Player | undefined (a live object).
 - New Limits: actionBucketCapacity = 10, actionBucketRefillPerTick = 5/30, reconnectHoldTicks = 1800.
-- New telemetry: 'join' has resumed: boolean; new events 'disconnect', 'death', 'respawn', 'action_rejected', 'events_dropped'.
+- New telemetry: 'join' has resumed: boolean; new events 'disconnect', 'death', 'respawn', 'action_rejected', 'events_dropped'. Since the M2 review 'events_dropped' is { tick, clients, count }: at most one line per tick for the whole shard, written by SnapshotWriter.endTick() after all clients were served.
 - /healthz returns { ok, players: connected, figures, tick }.
 
 HARNESS (test/helpers.ts): createHarness(options?: Partial<ShardOptions>), with SeededRandom(0x5eed) by default, returns:
@@ -178,7 +178,7 @@ HARNESS (test/helpers.ts): createHarness(options?: Partial<ShardOptions>), with 
 - input(conn, fields), action(conn, fields), ticks(n, perTick?), dispose()
 
 ANTICHEAT (@heatrush/anticheat, no dependencies):
-- ShotRecord { tick, shooter: string (account uid), weapon, burst, yaw, pitch, previousAngles: ViewAngles[] (at most 8, oldest first), viewTick, reportedViewTick, zone (0 = no figure hit, else 1..3), distance (m, 0 = no impact), device }.
+- ShotRecord { tick, shooter: string (account uid), weapon, burst, yaw, pitch, previousAngles: ViewAngles[] (at most 8, oldest first), viewTick, reportedViewTick, ackTick (highest ack of the connection up to the shot's input frame), rttMs (server-measured, integer, 0 = no sample yet), ackRegressions (counter of the figure at the shot), zone (0 = no figure hit, else 1..3), distance (m, 0 = no impact), device }. ackTick, rttMs and ackRegressions were added after the M2 review.
 - ShotSink { record(shot) }. MemoryShotSink(capacity = 100000) exposes shots, evicted and invalid. JsonLinesShotSink(write, maxPending = 10000) has record() and flush(); the server must call flush() outside the tick.
 - Also exported: isValidShotRecord, toJsonLine, parseJsonLine, SHOT_RECORD_TYPE, SHOT_ANGLE_HISTORY.
 
@@ -191,7 +191,8 @@ apps/game-server/src/systems/combat.ts exports:
   - isReloading(player): boolean
   - refill(player): full ammo in every slot
   - readonly history: PoseHistory
-  - viewTickRejections: number (all players)
+  - viewTickBacktracks: number (all players; reported view tick more than 1 tick older than the server value, the M7 signal)
+  - viewTickAhead: number (all players; more than 1 tick newer, happens to honest clients with jitter)
 - Types: CombatState, SlotAmmo { ammo, reserve }, HitEffect.
 - hitEffect(weapon, shooterFaction, targetFaction, targetHeat, targetShotRecently): 'none' | 'damage' | 'stun'
 - Constants: VIEW_INTERPOLATION_TICKS = 3, VIEW_TOLERANCE_TICKS = 1, MAX_REWIND_TICKS = 12, DRAW_TICKS = 12, ANGLE_HISTORY = 8.
@@ -202,7 +203,15 @@ player.comp.combat (CombatState):
 - cooldownTicks, reloadTicks, burst, ticksSinceShot
 - fireHeld: true while Fire has been held since the last shot
 - recentYaw, recentPitch, recentCount, recentNext: ring of the last 8 input angles
-- shotsFired, viewTickRejections
+- shotsFired, viewTickBacktracks, viewTickAhead
+- heatAtTickStart, shotRecentlyAtTickStart: wanted state before any shot of the current tick, used by the pass-through filter
+
+Since the M2 review:
+- The used view tick is clamp(reported, serverView - 1, serverView + 1), then limited to [tick - 12, tick].
+- Police shots (aim ray and every pellet) skip crew bodies on which hitEffect(...) is 'none'. Same-side bodies still block.
+- After a 'kicked' leave, combat carries slot, cooldown, reload, burst and last shot (absolute ticks) to the next figure of the account, not only ammo.
+- TickInput.ackTick is the highest ack of the connection, clamped in Shard.handleInput. Player.ackRegressions counts frames whose ack fell behind Player.highestReportedAck (reset to 0 on attach).
+- lifecycle keeps LifeState.jailReason from Cuffed on (setStatus(target, Cuffed, ticks, kind)).
 
 Other systems should read this component only. Arrest gets taser stuns through lifecycle.stun, so status becomes Stunned and lifecycle emits the Stunned event.
 
@@ -234,7 +243,7 @@ ShotRecord: zone and distance refer to the same representative pellet as the wit
 tools/redteam/src/combat.ts exports:
 - types: CombatFrame, Point, Angles, AttackContext { frame, ackTick, aim }, CombatAttack { name, frame(ctx) }
 - anglesTo(from, to)
-- attacks: rapidFire(slot), holdFire(slot, aiming), slotOutsideLoadout(slot = 3), backtrack(viewDelay = 255), fakeLatency(extraTicks)
+- attacks: rapidFire(slot), holdFire(slot, aiming), slotOutsideLoadout(slot = 3), backtrack(viewDelay = 255), fakeLatency(extraTicks) (older ack in every frame), ackRegression(extraTicks) (older ack only in frame 0, the shot frame)
 - sendAttackFrame(RawClient, attack, frame, aim)
 
 Tests import it by relative path until index.ts re-exports it.

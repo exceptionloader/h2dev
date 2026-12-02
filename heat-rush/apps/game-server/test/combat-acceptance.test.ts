@@ -12,6 +12,7 @@ import {
 } from '@heatrush/sim';
 import { afterEach, describe, expect, it } from 'vitest';
 import {
+  ackRegression,
   anglesTo,
   backtrack,
   fakeLatency,
@@ -173,6 +174,8 @@ describe('Abnahme M2 (2): Lag Compensation', () => {
     rttMs: number;
     viewDelay?: number;
     attack?: CombatAttack;
+    /** Der Angriff verfälscht die Bestätigung in jedem Frame, nicht nur im Frame des Schusses. */
+    steady?: boolean;
     /** Worauf der Schütze zielt, in Ticks vor dem Schuss-Tick (Standard: was er sieht). */
     aimTick?: (shotTick: number, ackTick: number) => number;
   }) {
@@ -190,7 +193,12 @@ describe('Abnahme M2 (2): Lag Compensation', () => {
     const step = (fields: Fields) => {
       s.h.ticks(1, () => {
         s.h.input(s.targetConn, { yaw: SOUTH, moveX: 127 });
-        const ackTick = Math.max(0, s.h.world.tick - lag);
+        const honestAck = Math.max(0, s.h.world.tick - lag);
+        const ackTick =
+          options.steady && options.attack
+            ? (options.attack.frame({ frame: 0, ackTick: honestAck, aim: { yaw: NORTH, pitch: 0 } })
+                .ackTick ?? honestAck)
+            : honestAck;
         s.h.input(s.shooterConn, { yaw: NORTH, viewDelay, ackTick, ...fields });
       });
       positions.set(s.h.world.tick, { ...s.target.state });
@@ -221,8 +229,13 @@ describe('Abnahme M2 (2): Lag Compensation', () => {
       shot,
       shotTick,
       ackTick,
-      rejections: s.combat.viewTickRejections,
-      own: s.shooter.comp.combat.viewTickRejections,
+      // Nur die Richtung "älter als erlaubt" ist das Signal für M7 (Backtracking).
+      backtracks: s.combat.viewTickBacktracks,
+      own: s.shooter.comp.combat.viewTickBacktracks,
+      ahead: s.combat.viewTickAhead,
+      regressions: s.shooter.ackRegressions,
+      violations: s.h.telemetry.violations().length,
+      kicked: s.shooterConn.closed,
     };
     s.h.dispose();
     h = undefined;
@@ -236,7 +249,12 @@ describe('Abnahme M2 (2): Lag Compensation', () => {
       // Sicht-Tick = Bestätigung − 3: genau, was der Client dargestellt hat.
       expect(result.shot.viewTick).toBe(result.ackTick - 3);
       expect(result.shot.tick - result.shot.viewTick).toBeLessThanOrEqual(MAX_REWIND_TICKS);
-      expect(result.rejections).toBe(0);
+      expect(result.backtracks).toBe(0);
+      expect(result.ahead).toBe(0);
+      expect(result.regressions).toBe(0);
+      // Der Datensatz nennt die Bestätigung, mit der der Server gerechnet hat.
+      expect(result.shot.ackTick).toBe(result.ackTick);
+      expect(result.shot.ackRegressions).toBe(0);
     }
   });
 
@@ -244,8 +262,8 @@ describe('Abnahme M2 (2): Lag Compensation', () => {
     const result = await strafeShot({ rttMs: 400 });
     expect(result.hit).toBe(false);
     expect(result.shot.viewTick).toBe(result.shotTick - MAX_REWIND_TICKS);
-    // Ehrliche Meldung, nur zu alt: Das ist kein verworfener Sicht-Tick.
-    expect(result.rejections).toBe(0);
+    // Ehrliche Meldung, nur zu alt: Das ist kein Backtracking-Signal.
+    expect(result.backtracks).toBe(0);
     // Wer auf die Position vor 12 Ticks zielt (vorhält), trifft auch mit 400 ms.
     const leading = await strafeShot({
       rttMs: 400,
@@ -259,28 +277,74 @@ describe('Abnahme M2 (2): Lag Compensation', () => {
     expect(result.hit).toBe(true);
     expect(result.shot.viewTick).toBe(result.ackTick - 2.5);
     expect(result.shot.reportedViewTick).toBe(result.ackTick - 2.5);
-    expect(result.rejections).toBe(0);
+    expect(result.backtracks).toBe(0);
+    expect(result.ahead).toBe(0);
   });
 
-  it('gibt einem Backtracking-Client den Server-Wert und zählt die Abweichung', async () => {
+  it('klemmt einen zu neu gemeldeten Sicht-Tick auf 1 Tick neben dem Server-Wert, trifft und zählt ihn nicht als Backtracking', async () => {
+    // Auf einer unruhigen Leitung stellt ein ehrlicher Client andere kurz mit weniger als
+    // 2 Ticks Verzögerung dar. Der Server-Wert läge dann bis zu 2,5 Ticks hinter dem Bild des
+    // Spielers (0,38 m bei einem quer laufenden Ziel): Der Schuss ginge vorbei.
+    const result = await strafeShot({ rttMs: 100, viewDelay: 8 });
+    expect(result.shot.reportedViewTick).toBe(result.ackTick - 0.5);
+    expect(result.shot.viewTick).toBe(result.ackTick - 2);
+    expect(result.hit).toBe(true);
+    expect(result.backtracks).toBe(0);
+    expect(result.ahead).toBe(1);
+    expect(result.violations).toBe(0);
+  });
+
+  it('gibt einem Backtracking-Client höchstens 1 Tick mehr als den Server-Wert und zählt die Abweichung', async () => {
     const attack = backtrack(255);
     const result = await strafeShot({ rttMs: 0, viewDelay: 255, attack });
     expect(result.hit).toBe(false);
-    expect(result.shot.viewTick).toBe(result.ackTick - 3);
+    // Geklemmt auf Server-Wert − 1: mehr, als jeder Client ohnehin melden darf, gibt es nicht.
+    expect(result.shot.viewTick).toBe(result.ackTick - 4);
     expect(result.shot.reportedViewTick).toBe(result.ackTick - 255 / 16);
-    expect(result.rejections).toBe(1);
+    expect(result.backtracks).toBe(1);
     expect(result.own).toBe(1);
+    expect(result.ahead).toBe(0);
+  });
+
+  it('lässt keinen Client pro Schuss eine ältere Bestätigung wählen: Der Sicht-Tick bleibt bei der höchsten Bestätigung − 3', async () => {
+    // Der Angreifer bestätigt ehrlich (keine messbare Latenz) und nur im Frame des Schusses
+    // einen 6 Ticks älteren Snapshot. Er zielt auf die Position von damals.
+    const aimTick = (_shotTick: number, ackTick: number): number => ackTick - 6 - 3;
+    const result = await strafeShot({ rttMs: 0, attack: ackRegression(6), aimTick });
+    expect(result.hit).toBe(false);
+    // Die höchste Bestätigung der Verbindung stammt aus dem Frame davor (1 Tick älter als die
+    // ehrliche dieses Frames). Mehr als diesen einen Tick holt das Zurückhalten nicht heraus.
+    const highestAck = result.ackTick - 1;
+    expect(result.shot.ackTick).toBe(highestAck);
+    expect(result.shot.viewTick).toBe(highestAck - 3);
+    expect(result.shot.reportedViewTick).toBe(highestAck - 3);
+    // Gezählt, aber kein Verstoß und keine Trennung: ein Signal für M7.
+    expect(result.regressions).toBe(1);
+    expect(result.shot.ackRegressions).toBe(1);
+    expect(result.violations).toBe(0);
+    expect(result.kicked).toBe(false);
+    // Ein ehrlicher Client mit demselben Zielpunkt schießt genauso vorbei, nur ungezählt.
+    const honest = await strafeShot({ rttMs: 0, aimTick });
+    expect(honest.hit).toBe(false);
+    expect(honest.shot.viewTick).toBe(honest.ackTick - 3);
+    expect(honest.regressions).toBe(0);
   });
 
   it('deckelt vorgetäuschte Latenz bei 12 Ticks', async () => {
-    // Bestätigt einen 30 Ticks älteren Snapshot und zielt auf die Position von damals.
+    // Bestätigt in jedem Frame einen 30 Ticks älteren Snapshot (wie eine sehr langsame Leitung)
+    // und zielt auf die Position von damals.
     const attack = fakeLatency(30);
     const result = await strafeShot({
       rttMs: 0,
       attack,
+      steady: true,
       aimTick: (_shotTick, ackTick) => ackTick - 30 - 3,
     });
     expect(result.hit).toBe(false);
     expect(result.shot.viewTick).toBe(result.shotTick - MAX_REWIND_TICKS);
+    // Gleichmäßig alt ist keine rückwärts laufende Bestätigung. Die vorgetäuschte Latenz steht
+    // im Datensatz: Die Bestätigung des Schusses ist 30 Ticks älter als bei einem ehrlichen.
+    expect(result.regressions).toBe(0);
+    expect(result.shot.ackTick).toBe(result.ackTick - 30);
   });
 });

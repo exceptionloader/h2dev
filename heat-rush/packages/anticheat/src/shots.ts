@@ -1,6 +1,6 @@
 /**
  * Schuss-Aufzeichnung für die spätere Auswertung (M7, Prompt 8.7): Rückstoß-Ausgleich,
- * Zielwinkel-Sprünge, Sicht-Tick-Abweichungen. Nur Server. Dieses Paket hat bewusst keine
+ * Zielwinkel-Sprünge, Sicht-Tick-Abweichungen, Alter der Bestätigung. Nur Server. Dieses Paket hat bewusst keine
  * Abhängigkeiten: Zahlenwerte wie Waffe, Trefferzone und Eingabegerät stehen hier als Zahlen
  * mit denselben Werten wie in @heatrush/protocol und @heatrush/sim.
  */
@@ -35,6 +35,19 @@ export interface ShotRecord {
   viewTick: number;
   /** Vom Client gemeldeter Sicht-Tick (ackTick - viewDelay / 16), nur eine Behauptung. */
   reportedViewTick: number;
+  /**
+   * Bestätigter Snapshot-Tick, mit dem der Server für diesen Schuss gerechnet hat: die höchste
+   * Bestätigung der Verbindung bis zum Eingabe-Frame des Schusses. tick - ackTick ist das Alter
+   * der Bestätigung beim Schuss.
+   */
+  ackTick: number;
+  /** Vom Server gemessene, geglättete Umlaufzeit beim Schuss in Millisekunden (0 = keine Messung). */
+  rttMs: number;
+  /**
+   * So oft hat der Schütze bis zu diesem Schuss einen älteren Snapshot bestätigt als zuvor auf
+   * derselben Verbindung (Zähler der Figur). Ein ehrlicher Client tut das nie.
+   */
+  ackRegressions: number;
   /** Getroffene Zone (HitZone 1 Kopf, 2 Rumpf, 3 Beine) oder 0 ohne Treffer an einer Figur. */
   zone: number;
   /** Abstand von der Mündung bis zum Einschlag in Metern, 0 ohne Einschlag. */
@@ -75,6 +88,9 @@ export function isValidShotRecord(value: unknown): value is ShotRecord {
     shot.previousAngles.every(isAngles) &&
     isNum(shot.viewTick) &&
     isNum(shot.reportedViewTick) &&
+    isInt(shot.ackTick, 0, 0xffffffff) &&
+    isInt(shot.rttMs, 0, 0xffff) &&
+    isInt(shot.ackRegressions, 0, Number.MAX_SAFE_INTEGER) &&
     isInt(shot.zone, 0, 3) &&
     isNum(shot.distance) &&
     (shot.distance as number) >= 0 &&
@@ -97,6 +113,9 @@ function copyShot(shot: ShotRecord): ShotRecord {
     })),
     viewTick: shot.viewTick,
     reportedViewTick: shot.reportedViewTick,
+    ackTick: shot.ackTick,
+    rttMs: shot.rttMs,
+    ackRegressions: shot.ackRegressions,
     zone: shot.zone,
     distance: shot.distance,
     device: shot.device,

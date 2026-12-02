@@ -255,7 +255,9 @@ export class ArrestSystem implements System {
       this.life.statusOf(suspect) === PlayerStatus.Surrendered
         ? ArrestKind.Surrender
         : ArrestKind.Taser;
-    if (!this.life.setStatus(suspect, PlayerStatus.Cuffed, CUFFED_TICKS)) return;
+    // lifecycle merkt sich die Art schon jetzt: Verlässt die Figur gefesselt die Welt (Rauswurf),
+    // stellt es die Zelle dieser Verhaftung wieder her.
+    if (!this.life.setStatus(suspect, PlayerStatus.Cuffed, CUFFED_TICKS, kind)) return;
     const state = suspect.comp.arrest;
     state.arrestKind = kind;
     state.arrestedBy = officer?.id ?? 0;

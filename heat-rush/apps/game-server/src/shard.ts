@@ -459,6 +459,13 @@ export class Shard {
     } else if (message.ackTick > player.lastAckedTick) {
       player.recordAck(message.ackTick, tick, this.now());
     }
+    // Eine Bestätigung, die hinter eine frühere derselben Verbindung zurückfällt, wird gezählt.
+    // Sie ist kein Verstoß, aber auch nie ehrlich: TCP hält die Reihenfolge.
+    if (message.ackTick < player.highestReportedAck) {
+      player.ackRegressions++;
+    } else if (message.ackTick <= player.lastSentSnapshotTick) {
+      player.highestReportedAck = message.ackTick;
+    }
 
     // Tick-Nummern müssen streng aufsteigen (Schutz vor Wiederholungen).
     if (message.tick <= player.lastReceivedTick) {
@@ -489,7 +496,18 @@ export class Shard {
       }
       return;
     }
-    player.inputs.set(message.tick, message);
+    // Für die Simulation gilt die höchste Bestätigung der Verbindung, nie die rohe Angabe des
+    // Frames. Sonst bestätigte ein Cheat nur im Frame eines Schusses einen älteren Snapshot und
+    // suchte sich so für jeden Schuss aus, wie weit der Server zurückspult (Prompt 8.3), ohne
+    // dass seine gemessene Latenz es zeigt. Nie über dem letzten gesendeten Snapshot.
+    const ackTick = Math.min(
+      player.lastSentSnapshotTick,
+      Math.max(message.ackTick, player.lastAckedTick),
+    );
+    player.inputs.set(
+      message.tick,
+      ackTick === message.ackTick ? message : { ...message, ackTick },
+    );
   }
 
   /**
@@ -615,6 +633,7 @@ export class Shard {
         this.snapshots.send(session.conn, session.player, nowMs, events);
       }
     }
+    this.snapshots.endTick();
   }
 
   // -------------------------------------------------------------------------

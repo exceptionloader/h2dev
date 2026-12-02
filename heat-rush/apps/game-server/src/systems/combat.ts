@@ -1,4 +1,5 @@
 import type { ShotRecord, ShotSink, ViewAngles } from '@heatrush/anticheat';
+import type { Side } from '@heatrush/content';
 import {
   Button,
   EventType,
@@ -43,7 +44,10 @@ import type { WantedSystem } from './wanted';
 
 /** Interpolationsverzögerung der Clients: 100 ms (Prompt 9). */
 export const VIEW_INTERPOLATION_TICKS = 3;
-/** So weit darf der gemeldete Sicht-Tick vom Server-Wert abweichen (Prompt 8.3). */
+/**
+ * So weit darf der gemeldete Sicht-Tick vom Server-Wert abweichen (Prompt 8.3). Was weiter
+ * abweicht, wird auf diese Grenze geklemmt.
+ */
 export const VIEW_TOLERANCE_TICKS = 1;
 /**
  * Harte Grenze der Rückspulzeit: 12 Ticks (400 ms) = 200 ms RTT + 100 ms Interpolation +
@@ -66,6 +70,8 @@ const BODY_RADIUS = 1;
 const MIN_AIM_LENGTH = 1e-6;
 /** Obergrenze des Zählers, damit er nie überläuft. Jede Erholzeit ist viel kürzer. */
 const MAX_TICKS_SINCE_SHOT = 1 << 20;
+/** Obergrenze der Umlaufzeit im Schuss-Datensatz (Millisekunden). */
+const MAX_RECORDED_RTT_MS = 0xffff;
 /**
  * Status ohne Körper: Kugeln fliegen durch. Ergebene und Gefesselte "blockieren niemanden"
  * (Prompt Kapitel 6). Sonst wäre ein ergebener Räuber, den die Polizei nicht verletzen darf, ein
@@ -113,10 +119,43 @@ export interface CombatState {
   /** Abgegebene Schüsse seit dem Einstieg. */
   shotsFired: number;
   /**
-   * Schüsse, bei denen der gemeldete Sicht-Tick mehr als 1 Tick vom Server-Wert abwich und
-   * verworfen wurde. Kein Einzel-Flag, ein schwaches Signal für M7 (Prompt 8.3).
+   * Schüsse, bei denen der gemeldete Sicht-Tick mehr als 1 Tick älter war als der Server-Wert
+   * (die Richtung, in der Backtracking liegt). Kein Einzel-Flag, ein schwaches Signal für M7
+   * (Prompt 8.3).
    */
-  viewTickRejections: number;
+  viewTickBacktracks: number;
+  /**
+   * Schüsse, bei denen der gemeldete Sicht-Tick mehr als 1 Tick neuer war als der Server-Wert.
+   * Das passiert ehrlichen Clients auf unruhiger Leitung und bringt keinem Cheat etwas. Getrennt
+   * gezählt, damit es das Signal oben nicht füllt.
+   */
+  viewTickAhead: number;
+  /**
+   * Heat und "hat kürzlich geschossen" zu Beginn dieses Kampf-Ticks. Ob ein Polizeischuss durch
+   * diese Figur fliegt, hängt für alle Schützen des Ticks an demselben Stand. Sonst entschiede
+   * die Reihenfolge der Spieler, sobald die Figur im selben Tick selbst schießt.
+   */
+  heatAtTickStart: number;
+  shotRecentlyAtTickStart: boolean;
+}
+
+/**
+ * Was von einer Figur bleibt, die wegen eines Verstoßes entfernt wurde: Munition und der Stand
+ * der Waffe. Zeiten stehen als absolute Ticks da. Sie laufen weiter, während die Figur fehlt,
+ * aber eine Neuanmeldung setzt sie nicht zurück.
+ */
+interface CarriedWeapons {
+  side: Side;
+  slots: SlotAmmo[];
+  slot: number;
+  /** Ab diesem Tick darf die Waffe wieder schießen. */
+  readyAtTick: number;
+  /** In diesem Tick ist das Nachladen fertig, 0 = lud nicht nach. */
+  reloadEndTick: number;
+  burst: number;
+  lastShotTick: number;
+  /** Danach verfällt der Eintrag. */
+  untilTick: number;
 }
 
 declare module '../world/player' {
@@ -225,17 +264,20 @@ export class CombatSystem implements System {
   readonly name = 'combat';
   /** Hitbox-Historie über 15 Ticks (Prompt 8.3). */
   readonly history = new PoseHistory();
-  /** Verworfene Sicht-Ticks aller Spieler (siehe CombatState.viewTickRejections). */
-  viewTickRejections = 0;
+  /** Zu alt gemeldete Sicht-Ticks aller Spieler (siehe CombatState.viewTickBacktracks). */
+  viewTickBacktracks = 0;
+  /** Zu neu gemeldete Sicht-Ticks aller Spieler (siehe CombatState.viewTickAhead). */
+  viewTickAhead = 0;
   private world!: World;
   private lifecycle!: LifecycleSystem;
   private wanted!: WantedSystem;
   private shotSink: ShotSink;
   /**
-   * Munition von Figuren, die wegen eines Verstoßes entfernt wurden, nach Konto. Sonst wäre ein
-   * provozierter Rauswurf mit sofortiger Neuanmeldung ein Nachladen ohne Wartezeit.
+   * Munition und Stand der Waffe von Figuren, die wegen eines Verstoßes entfernt wurden, nach
+   * Konto. Sonst wäre ein provozierter Rauswurf mit sofortiger Neuanmeldung ein Nachladen ohne
+   * Wartezeit und setzte Abklingzeit und Feuerstoß zurück (höhere Feuerrate, kein Rückstoß).
    */
-  private readonly carried = new Map<string, { slots: SlotAmmo[]; untilTick: number }>();
+  private readonly carried = new Map<string, CarriedWeapons>();
   private readonly plans: ShotPlan[] = [];
   /** Shot-Ereignisse für Zeugen, gesendet nach allen persönlichen Ereignissen des Ticks. */
   private readonly witnessShots: OutgoingEvent[] = [];
@@ -274,27 +316,51 @@ export class CombatSystem implements System {
       recentCount: 0,
       recentNext: 0,
       shotsFired: 0,
-      viewTickRejections: 0,
+      viewTickBacktracks: 0,
+      viewTickAhead: 0,
+      heatAtTickStart: 0,
+      shotRecentlyAtTickStart: false,
     };
     const carried = this.carried.get(player.uid);
     if (!carried) return;
     this.carried.delete(player.uid);
-    if (carried.untilTick <= this.world.tick) return;
-    const slots = player.comp.combat.slots;
+    const tick = this.world.tick;
+    if (carried.untilTick <= tick) return;
+    const combat = player.comp.combat;
     carried.slots.forEach((saved, i) => {
-      const slot = slots[i];
+      const slot = combat.slots[i];
       if (!slot) return;
       slot.ammo = Math.min(slot.ammo, saved.ammo);
       slot.reserve = Math.min(slot.reserve, saved.reserve);
     });
+    // Die Abklingzeit gilt in jedem Fall weiter. Wechselt die erste Eingabe den Slot, bleibt
+    // der größere Wert aus ihr und der Zeit zum Ziehen (siehe updatePlayer).
+    combat.cooldownTicks = Math.max(0, carried.readyAtTick - tick);
+    // Slot, Feuerstoß und Nachladen gehören zur Ladung einer Seite. Wer mit einem Ticket der
+    // anderen Seite zurückkommt, beginnt damit neu.
+    if (carried.side !== player.side || !weaponInSlot(player.side, carried.slot)) return;
+    combat.slot = carried.slot;
+    combat.ticksSinceShot = Math.min(MAX_TICKS_SINCE_SHOT, tick - carried.lastShotTick);
+    combat.burst = nextBurst(this.weaponOf(player), carried.burst, combat.ticksSinceShot, false);
+    // Ein laufendes Nachladen endet zur selben Zeit wie ohne Rauswurf, frühestens im nächsten
+    // Tick: Die Patronen wandern nur auf dem normalen Weg ins Magazin.
+    if (carried.reloadEndTick > 0) combat.reloadTicks = Math.max(1, carried.reloadEndTick - tick);
   }
 
   onLeave(player: Player, reason: LeaveReason): void {
     this.history.forget(player.id);
     if (reason !== 'kicked') return;
+    const combat = player.comp.combat;
+    const tick = this.world.tick;
     this.carried.set(player.uid, {
-      slots: player.comp.combat.slots.map((slot) => ({ ...slot })),
-      untilTick: this.world.tick + this.world.limits.reconnectHoldTicks,
+      side: player.side,
+      slots: combat.slots.map((slot) => ({ ...slot })),
+      slot: combat.slot,
+      readyAtTick: tick + combat.cooldownTicks,
+      reloadEndTick: combat.reloadTicks > 0 ? tick + combat.reloadTicks : 0,
+      burst: combat.burst,
+      lastShotTick: tick - combat.ticksSinceShot,
+      untilTick: tick + this.world.limits.reconnectHoldTicks,
     });
   }
 
@@ -310,10 +376,14 @@ export class CombatSystem implements System {
 
   tick(tick: number): void {
     const world = this.world;
-    // 1. Historie: die Posen dieses Ticks, wie sie gleich im Snapshot stehen.
+    // 1. Historie: die Posen dieses Ticks, wie sie gleich im Snapshot stehen. Dazu der Stand der
+    // Fahndung vor allen Schüssen dieses Ticks (siehe CombatState.heatAtTickStart).
     for (const player of world.players.values()) {
       const present = !NO_BODY.has(player.comp.life.status);
       this.history.record(tick, player.id, player.state, player.yaw, present);
+      const combat = player.comp.combat;
+      combat.heatAtTickStart = this.wanted.heatOf(player);
+      combat.shotRecentlyAtTickStart = this.wanted.shotRecently(player);
     }
     // 2. Waffen und Schüsse, noch ohne Wirkung.
     const plans = this.plans;
@@ -458,18 +528,31 @@ export class CombatSystem implements System {
 
   /**
    * Sicht-Tick (Prompt 8.3): Server-Wert = bestätigter Snapshot − 3 Ticks. Der gemeldete Wert
-   * gilt nur, wenn er höchstens 1 Tick davon abweicht. Nie älter als tick − 12, nie neuer als
-   * der laufende Tick.
+   * gilt bis 1 Tick daneben. Weicht er weiter ab, wird er auf diese Grenze geklemmt, nicht durch
+   * den Server-Wert ersetzt: Ein Cheat gewinnt damit nichts, denn jeden Wert im Fenster darf er
+   * ohnehin melden. Ein ehrlicher Client, der andere auf unruhiger Leitung kurz mit weniger
+   * Verzögerung darstellt, trifft so aber weiter, was er sieht. Nie älter als tick − 12, nie
+   * neuer als der laufende Tick.
+   *
+   * input.ackTick ist die höchste Bestätigung der Verbindung bis zu diesem Frame (shard.ts): Ein
+   * Client kann sie nicht für einen einzelnen Schuss zurückdrehen.
    */
   private viewTickOf(player: Player, tick: number): { used: number; reported: number } {
     const input = player.input;
     const serverView = input.ackTick - VIEW_INTERPOLATION_TICKS;
     const reported = input.ackTick - input.viewDelay / VIEW_DELAY_UNITS_PER_TICK;
+    const oldest = serverView - VIEW_TOLERANCE_TICKS;
+    const newest = serverView + VIEW_TOLERANCE_TICKS;
     let used = reported;
-    if (Math.abs(reported - serverView) > VIEW_TOLERANCE_TICKS) {
-      used = serverView;
-      player.comp.combat.viewTickRejections++;
-      this.viewTickRejections++;
+    if (reported < oldest) {
+      // Älter als erlaubt: die Richtung, in der Backtracking liegt. Nur das ist ein Signal.
+      used = oldest;
+      player.comp.combat.viewTickBacktracks++;
+      this.viewTickBacktracks++;
+    } else if (reported > newest) {
+      used = newest;
+      player.comp.combat.viewTickAhead++;
+      this.viewTickAhead++;
     }
     used = Math.min(tick, Math.max(tick - MAX_REWIND_TICKS, used, 0));
     return { used, reported };
@@ -492,7 +575,9 @@ export class CombatSystem implements System {
     this.wanted.onShot(shooter, weapon.lethal);
 
     const view = this.viewTickOf(shooter, tick);
-    this.collectBodies(shooter, view.used);
+    // Dieselben Figuren für den Zielstrahl der Kamera und für jede Kugel: Sonst bliebe der
+    // Zielpunkt auf einer durchlässigen Figur liegen und die Kugel flöge am Ziel dahinter vorbei.
+    this.collectBodies(shooter, weapon, view.used);
 
     // Zielpunkt: Strahl von der Kamera, die der Server selbst rechnet, durch das Fadenkreuz.
     // Der Rückstoß ist Teil des Schusses und verschiebt Kamera und Fadenkreuz.
@@ -605,11 +690,30 @@ export class CombatSystem implements System {
     return plan;
   }
 
-  /** Alle anderen Figuren mit Körper, zurückgespult auf viewTick. */
-  private collectBodies(shooter: Player, viewTick: number): void {
+  /**
+   * Alle anderen Figuren, die diesem Schuss im Weg stehen können, zurückgespult auf viewTick.
+   *
+   * Ein Polizeischuss fliegt durch Räuber, denen er nach den Einsatzregeln nichts tun darf
+   * (Heat 0, tödliche Waffe unter Heat 3 ohne eigenen Schuss). Sonst wäre ein solcher Räuber ein
+   * unverwundbarer Schild für einen Gesuchten (Prompt Kapitel 6: "damit Heat 0 kein Schutzschild
+   * wird"). Figuren der eigenen Seite fangen Kugeln weiter ab.
+   */
+  private collectBodies(shooter: Player, weapon: WeaponDef, viewTick: number): void {
+    const police = shooter.faction === Faction.Police;
     let count = 0;
     for (const other of this.world.players.values()) {
       if (other === shooter) continue;
+      if (police && other.faction === Faction.Crew) {
+        const state = other.comp.combat;
+        const effect = hitEffect(
+          weapon,
+          Faction.Police,
+          Faction.Crew,
+          state.heatAtTickStart,
+          state.shotRecentlyAtTickStart,
+        );
+        if (effect === 'none') continue;
+      }
       let body = this.bodies[count];
       if (!body) {
         body = { player: other, x: 0, y: 0, z: 0, yaw: 0 };
@@ -735,6 +839,11 @@ export class CombatSystem implements System {
       previousAngles: plan.previousAngles,
       viewTick: plan.viewTick,
       reportedViewTick: plan.reportedViewTick,
+      // Bezugswerte für M7: Ohne sie fiele nicht auf, wer gleichmäßig Latenz vortäuscht und
+      // seine Bestätigung nur für einzelne Schüsse nach vorn springen lässt.
+      ackTick: shooter.input.ackTick,
+      rttMs: Math.min(MAX_RECORDED_RTT_MS, Math.round(shooter.rttMs)),
+      ackRegressions: shooter.ackRegressions,
       zone: shown.zone,
       distance: shown.distance,
       device: shooter.device,

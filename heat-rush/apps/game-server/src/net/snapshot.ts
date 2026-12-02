@@ -24,6 +24,10 @@ import type { InterestPolicy } from './interest';
  * Client jede Figur, die ein Ereignis nennt, bevor das Ereignis ankommt.
  */
 export class SnapshotWriter {
+  /** Clients, die in diesem Tick Ereignisse verloren haben, und wie viele es zusammen waren. */
+  private droppedClients = 0;
+  private droppedCount = 0;
+
   constructor(
     private readonly world: World,
     private readonly interest: InterestPolicy,
@@ -94,16 +98,30 @@ export class SnapshotWriter {
     const selected = selectEvents(viewer, transmitted, events);
     if (selected.dropped > 0) {
       viewer.droppedEvents += selected.dropped;
-      this.world.telemetry.emit({
-        type: 'events_dropped',
-        tick,
-        uid: viewer.uid,
-        count: selected.dropped,
-      });
+      this.droppedClients++;
+      this.droppedCount += selected.dropped;
     }
     if (selected.events.length > 0) {
       conn.send(encodeServerMessage({ type: 'events', tick, events: selected.events }));
     }
+  }
+
+  /**
+   * Schließt den Tick ab, nachdem alle Clients bedient sind: höchstens eine Telemetrie-Zeile
+   * für alle verworfenen Ereignisse des Ticks. Eine Zeile pro Client wären in einem großen
+   * Gefecht 80 pro Tick, und wer ein Gefecht anzettelt, könnte damit das Protokoll fluten. Pro
+   * Spieler zählt weiter Player.droppedEvents.
+   */
+  endTick(): void {
+    if (this.droppedClients === 0) return;
+    this.world.telemetry.emit({
+      type: 'events_dropped',
+      tick: this.world.tick,
+      clients: this.droppedClients,
+      count: this.droppedCount,
+    });
+    this.droppedClients = 0;
+    this.droppedCount = 0;
   }
 
   /** Eigener Zustand: Grundwerte, dann trägt jedes System seinen Teil ein. */

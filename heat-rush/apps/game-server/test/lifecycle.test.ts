@@ -8,10 +8,15 @@ import {
   PlayerStatus,
   SelfFlag,
   type DiedEvent,
+  type InputMessage,
 } from '@heatrush/protocol';
+import { anglesTo, type Angles } from '@heatrush/redteam';
+import { CAMERA, LOADOUTS, WEAPONS, WeaponId, cameraPosition } from '@heatrush/sim';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import {
   AUTO_RESPAWN_DELAY_TICKS,
+  COMBAT_MEMORY_TICKS,
+  DRAW_TICKS,
   JAIL_TICKS,
   MAX_HEALTH,
   RESPAWN_WAIT_TICKS,
@@ -499,6 +504,211 @@ describe('Kein Ausweg über einen absichtlichen Rauswurf', () => {
     provokeKick(clean);
     h.join('2');
     expect(h.player('2').comp.life.status).toBe(PlayerStatus.Alive);
+  });
+
+  it('macht einen provozierten Rauswurf unter Beschuss nicht kürzer als den Tod', () => {
+    // Angriff: Ein gesuchter Räuber mit 20 Lebenspunkten schickt ein Byte Müll, bevor die
+    // nächste Kugel ihn tötet. Die Figur ist sofort weg. Wäre die Strafe dafür nur die Zelle
+    // nach Taser (45 s), käme er 15 s früher zurück als nach dem sicheren Tod (60 s).
+    const wanted = h.system<WantedSystem>('wanted');
+    h.join('cop', 'Cop', { side: 'police' });
+    const atLeast = Math.max(JAIL_TICKS[ArrestKind.Taser], RESPAWN_WAIT_TICKS);
+    expect(atLeast).toBeGreaterThan(JAIL_TICKS[ArrestKind.Taser]);
+
+    const shotAt = h.join('1');
+    const robber = h.player('1');
+    life.breakProtection(robber);
+    wanted.setHeat(robber, 3);
+    expect(life.applyDamage(robber, 80, h.player('cop')).applied).toBe(80);
+    provokeKick(shotAt);
+    h.join('1');
+    expect(h.player('1').comp.life).toMatchObject({
+      status: PlayerStatus.Jailed,
+      statusTicks: atLeast,
+      jailReason: ArrestKind.Taser,
+    });
+    // Am Tod gemessen: nie kürzer als die Wartezeit, die ihm der nächste Treffer gebracht hätte.
+    expect(h.player('1').comp.life.statusTicks).toBeGreaterThanOrEqual(RESPAWN_WAIT_TICKS);
+
+    // Auch wer selbst gerade geschossen hat, steht im Gefecht.
+    const shooter = h.join('2');
+    wanted.onShot(h.player('2'), true);
+    expect(wanted.heatOf(h.player('2'))).toBe(3);
+    provokeKick(shooter);
+    h.join('2');
+    expect(h.player('2').comp.life).toMatchObject({
+      status: PlayerStatus.Jailed,
+      statusTicks: atLeast,
+    });
+
+    // Gesucht, aber seit über 30 Sekunden ohne Schuss und ohne Treffer: wie bisher 45 Sekunden.
+    const calm = h.join('3');
+    life.breakProtection(h.player('3'));
+    life.applyDamage(h.player('3'), 10, h.player('cop'));
+    wanted.onShot(h.player('3'), true);
+    h.ticks(COMBAT_MEMORY_TICKS + 1, () => h.input(calm));
+    wanted.setHeat(h.player('3'), 2);
+    provokeKick(calm);
+    h.join('3');
+    expect(h.player('3').comp.life).toMatchObject({
+      status: PlayerStatus.Jailed,
+      statusTicks: JAIL_TICKS[ArrestKind.Taser],
+    });
+  });
+
+  it('macht auch den Rauswurf eines Betäubten unter Beschuss nicht kürzer als den Tod', () => {
+    // Angriff: Der Taser hat einen gesuchten Räuber betäubt, der Polizist wechselt zur Pistole.
+    // Betäubte nehmen Schaden. Ein Byte Müll vor der letzten Kugel brächte sonst nur die Zelle
+    // nach Taser (45 s) statt der Wartezeit nach dem Tod (60 s), und die Polizei hätte keinen
+    // Abschuss.
+    const wanted = h.system<WantedSystem>('wanted');
+    h.join('cop', 'Cop', { side: 'police' });
+    const atLeast = Math.max(JAIL_TICKS[ArrestKind.Taser], RESPAWN_WAIT_TICKS);
+
+    const shotAt = h.join('1');
+    const robber = h.player('1');
+    life.breakProtection(robber);
+    wanted.setHeat(robber, 4);
+    expect(life.stun(robber, 150)).toBe(true);
+    expect(life.applyDamage(robber, 50, h.player('cop')).applied).toBe(50);
+    expect(robber.comp.life.status).toBe(PlayerStatus.Stunned);
+    provokeKick(shotAt);
+    h.join('1');
+    expect(h.player('1').comp.life).toMatchObject({
+      status: PlayerStatus.Jailed,
+      statusTicks: atLeast,
+      jailReason: ArrestKind.Taser,
+    });
+    expect(h.player('1').comp.life.statusTicks).toBeGreaterThanOrEqual(RESPAWN_WAIT_TICKS);
+
+    // Betäubt kurz nach dem eigenen Schuss: Die Polizei darf tödlich schießen, also Gefecht.
+    const shooter = h.join('2');
+    wanted.onShot(h.player('2'), true);
+    expect(life.stun(h.player('2'), 150)).toBe(true);
+    provokeKick(shooter);
+    h.join('2');
+    expect(h.player('2').comp.life).toMatchObject({
+      status: PlayerStatus.Jailed,
+      statusTicks: atLeast,
+      jailReason: ArrestKind.Taser,
+    });
+
+    // Mitten im Ergeben ist die Figur noch verwundbar: dieselbe Regel statt 20 Sekunden.
+    const yielding = h.join('3');
+    life.breakProtection(h.player('3'));
+    wanted.setHeat(h.player('3'), 3);
+    expect(life.applyDamage(h.player('3'), 80, h.player('cop')).applied).toBe(80);
+    bringTo(life, h.player('3'), PlayerStatus.Surrendering);
+    provokeKick(yielding);
+    h.join('3');
+    expect(h.player('3').comp.life).toMatchObject({
+      status: PlayerStatus.Jailed,
+      statusTicks: Math.max(JAIL_TICKS[ArrestKind.Surrender], RESPAWN_WAIT_TICKS),
+      jailReason: ArrestKind.Surrender,
+    });
+
+    // Betäubt, aber seit über 30 Sekunden ohne Schuss und ohne Treffer: wie bisher 45 Sekunden,
+    // so lange wie nach den Handschellen, die der Taser sonst gebracht hätte.
+    const calm = h.join('4');
+    life.breakProtection(h.player('4'));
+    life.applyDamage(h.player('4'), 10, h.player('cop'));
+    wanted.onShot(h.player('4'), true);
+    h.ticks(COMBAT_MEMORY_TICKS + 1, () => h.input(calm));
+    wanted.setHeat(h.player('4'), 2);
+    expect(life.stun(h.player('4'), 150)).toBe(true);
+    provokeKick(calm);
+    h.join('4');
+    expect(h.player('4').comp.life).toMatchObject({
+      status: PlayerStatus.Jailed,
+      statusTicks: JAIL_TICKS[ArrestKind.Taser],
+      jailReason: ArrestKind.Taser,
+    });
+  });
+
+  it('lässt einen getaserten Räuber dem Abschuss nicht per Rauswurf entgehen (über Eingaben)', () => {
+    // Derselbe Angriff über echte Eingaben: Der Polizist tasert, zieht die Pistole und schießt
+    // auf den Betäubten. Der Räuber hat nie geschossen, sein Gefecht besteht nur aus Treffern.
+    const wanted = h.system<WantedSystem>('wanted');
+    const robberConn = h.join('robber');
+    const copConn = h.join('cop', 'Cop', { side: 'police' });
+    const robber = h.player('robber');
+    const cop = h.player('cop');
+    robber.state = { x: -30, y: 0.05, z: -30, vx: 0, vy: 0, vz: 0, flags: 0 };
+    cop.state = { x: -30, y: 0.05, z: -36, vx: 0, vy: 0, vz: 0, flags: 0 };
+    type Fields = Partial<Omit<InputMessage, 'type' | 'tick'>>;
+    /** Jeder schickt pro Tick genau eine Eingabe für genau diesen Tick. */
+    const run = (count: number, copFields: Fields = {}): void => {
+      for (let i = 0; i < count; i++) {
+        const tick = h.shard.currentTick + 1;
+        if (!robberConn.closed) h.input(robberConn, { tick });
+        h.input(copConn, { ...copFields, tick });
+        h.ticks(1);
+      }
+    };
+    /** Winkel, mit denen das Fadenkreuz der Server-Kamera des Polizisten auf die Brust zeigt. */
+    const aim = (): Angles => {
+      const feet = cop.state;
+      const chest = { x: robber.state.x, y: robber.state.y + 1.2, z: robber.state.z };
+      let angles = anglesTo({ x: feet.x, y: feet.y + CAMERA.pivotHeight, z: feet.z }, chest);
+      for (let i = 0; i < 8; i++) {
+        angles = anglesTo(cameraPosition(h.sim, feet, angles.yaw, angles.pitch, false), chest);
+      }
+      return angles;
+    };
+    const taser = LOADOUTS.police.indexOf(WeaponId.Taser);
+    const pistol = LOADOUTS.police.indexOf(WeaponId.Pistol);
+
+    run(SPAWN_PROTECTION_TICKS);
+    wanted.setHeat(robber, 4);
+    run(DRAW_TICKS + 1, { slot: taser });
+    run(1, { ...aim(), slot: taser, buttons: Button.Fire });
+    expect(robber.comp.life.status).toBe(PlayerStatus.Stunned);
+    // Pistole ziehen (die Abklingzeit des Tasers läuft weiter), dann zwei Treffer mit Pause, bis
+    // der Rückstoß abgeklungen ist.
+    run(WEAPONS[WeaponId.Taser].fireIntervalTicks, { slot: pistol });
+    for (let shot = 0; shot < 2; shot++) {
+      run(1, { ...aim(), slot: pistol, buttons: Button.Fire });
+      run(WEAPONS[WeaponId.Pistol].recoilRecoveryTicks + 1, { slot: pistol });
+    }
+    const hurt = robber.comp.life.health;
+    expect(hurt).toBeGreaterThan(0);
+    expect(hurt).toBeLessThanOrEqual(MAX_HEALTH - 2 * 18);
+    expect(robber.comp.life.status).toBe(PlayerStatus.Stunned);
+
+    // Ein Byte Müll: Rauswurf wegen Protokollfehler, die Figur ist sofort weg.
+    h.shard.onMessage(robberConn, new Uint8Array([0x7f]), true);
+    expect(robberConn.closed).toBe(true);
+    expect(h.shard.getPlayerByUid('robber')).toBeUndefined();
+    run(15, { slot: pistol });
+    h.join('robber');
+    expect(h.player('robber').comp.life).toMatchObject({
+      status: PlayerStatus.Jailed,
+      jailReason: ArrestKind.Taser,
+    });
+    expect(h.player('robber').comp.life.statusTicks).toBeGreaterThanOrEqual(RESPAWN_WAIT_TICKS);
+  });
+
+  it('lässt einen ehrlichen Spieler nichts absitzen, dessen Verbindung betäubt unter Beschuss abbricht', () => {
+    // Die strengere Regel greift nur, wenn die Figur die Welt verlässt. Nach einem Abbruch ohne
+    // Verstoß bleibt sie stehen, und wer zurückkommt, übernimmt sie, wie sie ist.
+    const wanted = h.system<WantedSystem>('wanted');
+    h.join('cop', 'Cop', { side: 'police' });
+    const conn = h.join('1');
+    const robber = h.player('1');
+    life.breakProtection(robber);
+    wanted.setHeat(robber, 4);
+    expect(life.stun(robber, 150)).toBe(true);
+    expect(life.applyDamage(robber, 50, h.player('cop')).applied).toBe(50);
+    h.disconnect(conn);
+    h.ticks(60);
+    const again = h.join('1');
+    expect(again.welcome()!.resumed).toBe(true);
+    expect(h.player('1')).toBe(robber);
+    expect(robber.comp.life).toMatchObject({
+      status: PlayerStatus.Stunned,
+      statusTicks: 150 - 60,
+      health: MAX_HEALTH - 50,
+    });
   });
 
   it('bringt eine Figur aus dem Gefecht an dieselbe Stelle zurück, nicht an den Spawn', () => {

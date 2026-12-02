@@ -213,4 +213,47 @@ describe('Reconnect (M2.md 3.1)', () => {
     expect(h.shard.playerCount).toBe(0);
     expect(h.telemetry.events.filter((event) => event.type === 'leave')).toHaveLength(2);
   });
+
+  it('zählt bei einem ehrlichen Client keine rückwärts laufende Bestätigung, auch nicht nach Reconnect und zweiter Anmeldung', () => {
+    const first = h.join('1');
+    h.ticks(60, () => h.input(first));
+    const player = h.player('1');
+    expect(player.lastAckedTick).toBeGreaterThan(50);
+    h.disconnect(first);
+    h.ticks(30);
+    // Die neue Verbindung kennt noch keinen Snapshot: Ihre ersten Frames bestätigen Tick 0,
+    // weit unter der letzten Bestätigung der alten Verbindung.
+    const second = h.join('1');
+    expect(second.lastSnapshot()).toBeUndefined();
+    h.ticks(60, () => h.input(second));
+    expect(second.welcome()!.resumed).toBe(true);
+    // Zweite Anmeldung bei noch offener Verbindung: wieder von vorn.
+    const third = h.join('1');
+    h.ticks(60, () => h.input(third));
+    expect(h.shard.getPlayerByUid('1')).toBe(player);
+    expect(player.lastAckedTick).toBeGreaterThan(200);
+    expect(player.ackRegressions).toBe(0);
+    expect(h.telemetry.violations()).toHaveLength(0);
+  });
+
+  it('zählt jede Bestätigung, die hinter eine frühere derselben Verbindung zurückfällt, ohne Verstoß und ohne Trennung', () => {
+    const conn = h.join('1');
+    h.ticks(40, () => h.input(conn));
+    const player = h.player('1');
+    const highest = player.lastAckedTick;
+    expect(highest).toBeGreaterThan(30);
+    expect(player.ackRegressions).toBe(0);
+    for (let i = 0; i < 5; i++) h.ticks(1, () => h.input(conn, { ackTick: highest - 6 }));
+    expect(player.ackRegressions).toBe(5);
+    // Die Buchführung der Verbindung läuft nie zurück, und die Eingabe gilt mit der höchsten
+    // Bestätigung: Für den Sicht-Tick zählt, was der Client schon einmal bestätigt hat.
+    expect(player.lastAckedTick).toBe(highest);
+    expect(player.input.fresh).toBe(true);
+    expect(player.input.ackTick).toBe(highest);
+    expect(h.telemetry.violations()).toHaveLength(0);
+    expect(conn.closed).toBe(false);
+    // Danach wieder ehrlich: Es kommt nichts dazu.
+    h.ticks(10, () => h.input(conn));
+    expect(player.ackRegressions).toBe(5);
+  });
 });

@@ -51,7 +51,10 @@ export interface LifeState {
   statusTicks: number;
   /** Bis vor diesen Tick gilt der Spawn-Schutz. */
   protectedUntilTick: number;
-  /** Grund der Zelle (ArrestKind), sonst 0. */
+  /**
+   * Art der Verhaftung (ArrestKind), solange die Figur gefesselt ist oder in der Zelle sitzt,
+   * sonst 0. Bestimmt die Zellenzeit, auch wenn die Figur gefesselt die Welt verlässt.
+   */
   jailReason: ArrestKind | 0;
   /** Nur bei Dead: In diesem Tick steigt der Server selbst ein. */
   autoRespawnTick: number;
@@ -313,8 +316,9 @@ export class LifecycleSystem implements System {
 
   /**
    * Setzt einen Status nach der Übergangstabelle (canTransition). ticks: Dauer des Status
-   * (0 = unbegrenzt). reason nur bei Jailed. Dead nur über applyDamage, Alive aus Dead oder
-   * Jailed nur über respawn. Liefert false und ändert nichts bei einem ungültigen Übergang.
+   * (0 = unbegrenzt). reason: Art der Verhaftung, nur bei Cuffed und Jailed. Dead nur über
+   * applyDamage, Alive aus Dead oder Jailed nur über respawn. Liefert false und ändert nichts
+   * bei einem ungültigen Übergang.
    */
   setStatus(target: Player, status: PlayerStatus, ticks = 0, reason: ArrestKind | 0 = 0): boolean {
     const life = target.comp.life;
@@ -329,7 +333,7 @@ export class LifecycleSystem implements System {
       return true;
     }
     this.enter(target, status, ticks);
-    if (status === PlayerStatus.Jailed) life.jailReason = reason;
+    if (status === PlayerStatus.Jailed || status === PlayerStatus.Cuffed) life.jailReason = reason;
     return true;
   }
 
@@ -379,7 +383,7 @@ export class LifecycleSystem implements System {
     const life = player.comp.life;
     life.status = status;
     life.statusTicks = ticks;
-    if (status !== PlayerStatus.Jailed) life.jailReason = 0;
+    if (status !== PlayerStatus.Jailed && status !== PlayerStatus.Cuffed) life.jailReason = 0;
     player.frozen = status !== PlayerStatus.Alive;
   }
 
@@ -418,6 +422,15 @@ export class LifecycleSystem implements System {
       jailReason: kind,
       untilTick: tick + remaining,
     });
+    const wanted = this.world.findSystem<WantedSystem>('wanted');
+    const inCombat =
+      tick - life.lastDamageTick <= COMBAT_MEMORY_TICKS ||
+      (wanted !== undefined && wanted.shotRecently(player));
+    // Im Gefecht ist der Rauswurf der Ausweg vor der tödlichen Kugel: Die Figur ist sofort weg.
+    // Wer dabei noch sterben konnte, sitzt deshalb mindestens so lange wie die Wartezeit nach
+    // dem Tod, sonst lohnte sich ein Byte Müll gegenüber dem Stehenbleiben.
+    const atLeastDeath = (ticks: number): number =>
+      inCombat ? Math.max(ticks, RESPAWN_WAIT_TICKS) : ticks;
     switch (life.status) {
       case PlayerStatus.Dead: {
         const remaining = Math.max(0, life.autoRespawnTick - tick - AUTO_RESPAWN_DELAY_TICKS);
@@ -431,23 +444,27 @@ export class LifecycleSystem implements System {
       case PlayerStatus.Jailed:
         return jail(life.jailReason || ArrestKind.Taser, life.statusTicks);
       case PlayerStatus.Stunned:
-      case PlayerStatus.Cuffed:
-        return jail(ArrestKind.Taser, JAIL_TICKS[ArrestKind.Taser]);
+        // Betäubte nehmen Schaden: Auf den Taser kann die Pistole folgen.
+        return jail(ArrestKind.Taser, atLeastDeath(JAIL_TICKS[ArrestKind.Taser]));
+      case PlayerStatus.Cuffed: {
+        // Die Zelle der laufenden Verhaftung: Wer sich ergeben hat, sitzt auch nach einem
+        // Rauswurf in der Sekunde mit Handschellen nur die kürzere Zeit ab.
+        const kind = life.jailReason || ArrestKind.Taser;
+        return jail(kind, JAIL_TICKS[kind]);
+      }
       case PlayerStatus.Surrendering:
+        // Bis das Ergeben abgeschlossen ist, bleibt die Figur verwundbar.
+        return jail(ArrestKind.Surrender, atLeastDeath(JAIL_TICKS[ArrestKind.Surrender]));
       case PlayerStatus.Surrendered:
         return jail(ArrestKind.Surrender, JAIL_TICKS[ArrestKind.Surrender]);
       case PlayerStatus.Alive: {
         // Prompt Kapitel 9: Wer gesucht ist und nicht zurückkommt, gilt als verhaftet. Sonst
         // flieht ein Räuber mit Heat durch einen absichtlichen Rauswurf an den Spawn.
-        const wanted = this.world.findSystem<WantedSystem>('wanted');
         if (wanted && wanted.heatOf(player) >= 1) {
-          return jail(ArrestKind.Taser, JAIL_TICKS[ArrestKind.Taser]);
+          return jail(ArrestKind.Taser, atLeastDeath(JAIL_TICKS[ArrestKind.Taser]));
         }
         // Wer gerade im Gefecht war (auch ein Polizist), kehrt an dieselbe Stelle zurück, nicht
         // an den Spawn. Verletzungen heilt ein Rauswurf ebenfalls nicht.
-        const inCombat =
-          tick - life.lastDamageTick <= COMBAT_MEMORY_TICKS ||
-          (wanted !== undefined && wanted.shotRecently(player));
         if (!inCombat && life.health >= MAX_HEALTH) return null;
         return {
           status: PlayerStatus.Alive,

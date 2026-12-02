@@ -29,7 +29,10 @@ export interface TickInput {
   target: number;
   /** Vom Client gemeldete Darstellungsverzögerung in 1/16 Tick (nur eine Behauptung). */
   viewDelay: number;
-  /** Snapshot-Tick, den der Client mit dieser Eingabe bestätigt hat. */
+  /**
+   * Snapshot-Tick, den der Client bis zu dieser Eingabe bestätigt hat: die höchste Bestätigung
+   * seiner Verbindung, nicht die rohe Angabe des Frames. Sie läuft nie zurück.
+   */
   ackTick: number;
   /** true: echte Eingabe für genau diesen Tick. false: Wiederholung oder neutraler Ersatz. */
   fresh: boolean;
@@ -77,6 +80,8 @@ export interface PlayerView {
   readonly droppedActions: number;
   /** Ereignisse über der Grenze pro Tick, verworfen. */
   readonly droppedEvents: number;
+  /** Eingabe-Frames, die einen älteren Snapshot bestätigten als ein früherer derselben Verbindung. */
+  readonly ackRegressions: number;
 }
 
 export interface PlayerInit {
@@ -165,6 +170,19 @@ export class Player implements PlayerView {
   lastSentSnapshotTick: number;
   lastAckedTick: number;
   lastAckProgressTick: number;
+  /**
+   * Höchste Bestätigung, die diese Verbindung selbst geschickt hat (0 = noch keine). Nur zum
+   * Zählen rückwärts laufender Bestätigungen: lastAckedTick taugt dafür nicht, weil es bei der
+   * Anmeldung auf den laufenden Tick gesetzt wird und die ersten Frames einer ehrlichen
+   * Verbindung darunter liegen.
+   */
+  highestReportedAck = 0;
+  /**
+   * Frames, deren Bestätigung hinter highestReportedAck zurückfiel. TCP hält die Reihenfolge,
+   * ein ehrlicher Client bestätigt nie rückwärts: ein Signal für M7 (Backtracking pro Schuss),
+   * kein Verstoß. Gehört zur Figur und bleibt über einen Reconnect erhalten.
+   */
+  ackRegressions = 0;
   rttMs = 0;
   private readonly sentTicks = new Uint32Array(RTT_RING);
   private readonly sentTimes = new Float64Array(RTT_RING);
@@ -229,6 +247,7 @@ export class Player implements PlayerView {
     this.lastSentSnapshotTick = tick;
     this.lastAckedTick = tick;
     this.lastAckProgressTick = tick;
+    this.highestReportedAck = 0;
     this.rttMs = 0;
     this.sentTicks.fill(0);
     this.known.clear();
