@@ -1,0 +1,168 @@
+# FlashFishing
+# Die Fische selbst stehen in fish.yml, die Texte in lang/de.yml und lang/en.yml.
+# Nach Änderungen: /angeln admin reload (Datenbank-Einstellungen brauchen einen Neustart)
+
+language:
+  # de oder en
+  default: de
+  # Spieler bekommen die Sprache ihres Clients, wenn es dafür eine Datei gibt
+  use-client-locale: true
+
+database:
+  host: localhost
+  port: 3306
+  name: flash
+  user: flash
+  password: ''
+  table-prefix: 'ff_'
+  pool-size: 4
+  # Zusätzliche Parameter für den Treiber (MariaDB Connector/J, klappt auch mit MySQL).
+  # Bei MySQL 8 ohne SSL braucht man meistens allowPublicKeyRetrieval: 'true'
+  properties: {}
+
+# In diesen Welten bleibt Angeln komplett Vanilla
+disabled-worlds: []
+
+# weight = Gewicht beim Auswürfeln, die Summe muss nicht 1000 ergeben.
+# level-bonus = wie viel das Gewicht pro Angel-Level steigt (0.02 = +2 % pro Level)
+# price = Grundpreis, wird noch mit der Größe verrechnet
+rarities:
+  common:
+    color: '#B4B4B4'
+    weight: 620
+    xp: 4
+    price: 3.0
+    contest-points: 1
+    level-bonus: 0.0
+  uncommon:
+    color: '#6CD46C'
+    weight: 250
+    xp: 9
+    price: 9.0
+    contest-points: 3
+    level-bonus: 0.01
+  rare:
+    color: '#4DA3FF'
+    weight: 95
+    xp: 22
+    price: 30.0
+    contest-points: 8
+    level-bonus: 0.015
+  epic:
+    color: '#B36BFF'
+    weight: 28
+    xp: 55
+    price: 110.0
+    contest-points: 22
+    level-bonus: 0.02
+  legendary:
+    color: '#FF9C1A'
+    weight: 7
+    xp: 150
+    price: 650.0
+    contest-points: 70
+    level-bonus: 0.025
+
+catch:
+  # 0.05 = 5 % Müll statt Fisch
+  junk-chance: 0.05
+  junk: [STICK, STRING, BOWL, LEATHER_BOOTS, ROTTEN_FLESH, KELP, LILY_PAD, BONE]
+  # Chance auf einen Fund aus "finds" (siehe unten)
+  find-chance: 0.012
+  # 1.0 = alle Größen gleich wahrscheinlich, höher = große Exemplare werden seltener
+  size-skew: 1.7
+  # Vanilla-Erfahrungskugeln beim Angeln behalten
+  vanilla-exp: true
+  # Ab dieser Seltenheit wird ein Fang dem ganzen Server angesagt
+  announce-from: legendary
+  # Neue Serverrekorde ansagen, ab dieser Seltenheit
+  announce-records-from: rare
+  # Glück des Meeres: pro Stufe mehr Chance auf selten und besser
+  luck-bonus-per-level: 0.06
+
+# Köder kommen in die andere Hand und werden pro Fang verbraucht.
+# Der Wert ist ein Faktor auf selten, episch und legendär.
+# Manche Fische haben in fish.yml einen Lieblingsköder, mit dem sie öfter beißen.
+baits:
+  BREAD: 1.0
+  ROTTEN_FLESH: 1.0
+  GLOW_BERRIES: 1.1
+  SPIDER_EYE: 1.15
+  FERMENTED_SPIDER_EYE: 1.3
+favorite-bait-factor: 4.0
+
+# Seltene Funde statt Fisch. Vanilla-Items heißen im Spiel automatisch richtig.
+finds:
+  message-bottle:
+    material: PAPER
+    weight: 40
+  nautilus-shell:
+    material: NAUTILUS_SHELL
+    weight: 30
+  name-tag:
+    material: NAME_TAG
+    weight: 15
+  saddle:
+    material: SADDLE
+    weight: 12
+  heart-of-the-sea:
+    material: HEART_OF_THE_SEA
+    weight: 1
+
+leveling:
+  max-level: 50
+  # XP von Level n auf n+1 = base * n^exponent
+  base: 40
+  exponent: 1.4
+  # Ein Fisch ganz oben in seiner Größenspanne gibt bis zu 50 % mehr XP
+  size-xp-bonus: 0.5
+
+selling:
+  # Kleinstes Exemplar = Grundpreis x0.6, größtes = x1.6
+  size-factor-min: 0.6
+  size-factor-max: 1.6
+
+anti-farm:
+  # Vanilla-Check für offenes Wasser (ca. 5x5x4). In kleinen Becken gibt es nur noch
+  # Gewöhnliches und Müll, ohne XP und ohne Wettbewerbspunkte.
+  require-open-water: true
+  # Jeder Chunk hat einen Fischbestand von 1.0, der beim Angeln sinkt
+  spot:
+    depletion: 0.025
+    recovery-per-minute: 0.0125
+    # darunter beißen nur noch gewöhnliche und ungewöhnliche Fische
+    reduced-below: 0.4
+    # darunter gibt es nur noch Müll und Kleinkram
+    empty-below: 0.15
+    # bei leerem Bestand dauert es so viel länger bis zum Biss
+    wait-multiplier: 2.0
+  # Fänge in Folge ohne jede Bewegung (gleicher Block, gleiche Blickrichtung)
+  idle-catches: 6
+
+contest:
+  enabled: true
+  timezone: Europe/Berlin
+  # Wochentag (englisch) oder DAILY, dann die Uhrzeit
+  schedule:
+    - 'WEDNESDAY 19:00'
+    - 'SATURDAY 20:00'
+  duration-minutes: 30
+  announce-before: [15, 5, 1]
+  # Bei weniger Teilnehmern gibt es keine Preise
+  min-participants: 3
+  # points: Punkte nach Seltenheit und Größe
+  # species: eine zufällige Art aus species-pool, der größte Fang gewinnt
+  modes: [points, species]
+  species-pool: [barsch, brasse, forelle, zander, makrele, schleie, hecht, lachs]
+  bossbar: true
+  # %player% wird ersetzt, Befehle laufen über die Konsole
+  rewards:
+    1:
+      money: 1500
+      commands: []
+    2:
+      money: 750
+      commands: []
+    3:
+      money: 300
+      commands: []

@@ -1,0 +1,168 @@
+# Deutsche Texte (MiniMessage). <prefix> wird überall automatisch ersetzt.
+
+prefix: '<gradient:#FFFA35:#CFC100><bold>⚡</bold></gradient> <dark_gray>»</dark_gray> '
+
+rarity:
+  common: Gewöhnlich
+  uncommon: Ungewöhnlich
+  rare: Selten
+  epic: Episch
+  legendary: Legendär
+
+general:
+  player-only: '<prefix><red>Das geht nur ingame.'
+  no-permission: '<prefix><red>Dafür hast du keine Rechte.'
+
+fish-item:
+  date-format: 'dd.MM.yyyy'
+  lore:
+    - '<gray>Seltenheit: <rarity>'
+    - '<gray>Größe: <white><size> cm'
+    - '<gray>Gefangen von <white><angler></white> am <white><date>'
+    - ''
+    - '<dark_gray><flavor>'
+
+catch:
+  fish: '<prefix><green>Du hast <article> <fish> <green>(<white><size> cm</white>) gefangen!'
+  new-species: '<prefix><color:#FFFA35>Neu im Fischbuch:</color:#FFFA35> <fish>'
+  personal-record: '<prefix><green>Persönlicher Rekord! <gray>Dein alter Bestwert für <fish> <gray>lag bei <white><old> cm</white>.'
+  server-record: '<prefix><white><player></white> <gray>hat den Serverrekord für <fish> <gray>geknackt: <white><size> cm</white>'
+  broadcast: '<prefix><white><player></white> <gray>hat <article> <fish> <gray>(<white><size> cm</white>) gefangen!'
+  junk: '<gray>Nur Kram am Haken.'
+  find: '<prefix><green>Da hängt was anderes am Haken: <white><item></white>'
+  inventory-full: '<prefix><red>Dein Inventar ist voll.'
+  not-loaded: '<prefix><red>Deine Angeldaten werden noch geladen, versuch es gleich nochmal.'
+  xp: '<gray>+<xp> Angel-XP <dark_gray>· <white><current><gray>/<needed>'
+  xp-max: '<gray>+<xp> Angel-XP <dark_gray>· <white>Max-Level'
+  level-up: '<prefix><green>Dein Angel-Level ist jetzt <white><level></white>. Seltene Fische beißen ab jetzt etwas öfter.'
+
+find:
+  message-bottle:
+    name: '<color:#FFFA35>Flaschenpost'
+    notes:
+      - 'Tag 34. Immer noch kein Blitzhecht. Ich gebe nicht auf.'
+      - 'Wer das findet: Der Wels im Sumpf hat meine Angel. Ich will sie zurück.'
+      - 'Nachts beißen die Großen. Sagt jedenfalls mein Opa.'
+      - 'Wenn es donnert, rausgehen. Nicht reingehen. Rausgehen.'
+      - 'Hab heute einen Goldkarpfen gesehen. Hat mich ausgelacht.'
+      - 'Brot für die Karpfen, Gammelfleisch für den Wels. Merk dir das.'
+      - 'Falls das jemand liest: Der Teich hinter meinem Haus ist leergefischt. Sorry.'
+
+farm:
+  small-water: '<prefix><gray>Das Wasser hier ist zu klein, da verirrt sich kein guter Fisch hin.'
+  spot-reduced: '<prefix><gray>Hier beißt langsam weniger. Such dir bald eine andere Stelle.'
+  spot-empty: '<prefix><gray>Die Stelle ist leergefischt. Hier kommt erst mal nichts Gutes mehr.'
+  idle: '<prefix><gray>Du stehst schon eine ganze Weile regungslos da. Beweg dich mal, sonst beißt nichts Gescheites.'
+
+book:
+  title: '<gradient:#FFFA35:#CFC100><bold>Fischbuch</bold></gradient> <dark_gray>(<caught>/<total>)'
+  caught-lore:
+    - '<gray>Seltenheit: <rarity>'
+    - '<gray>Gefangen: <white><amount>x'
+    - '<gray>Größter Fang: <white><best> cm'
+    - '<gray>Größe: <white><min> bis <max> cm'
+  record-lore: '<gray>Serverrekord: <white><size> cm</white> <dark_gray>(<player>)'
+  hint-lore: '<gray>Vorkommen: <white><hint>'
+  bait-lore: '<gray>Lieblingsköder: <white><bait>'
+  flavor-lore: '<dark_gray><flavor>'
+  unknown-name: '<dark_gray>???'
+  unknown-lore:
+    - '<gray>Seltenheit: <rarity>'
+    - '<gray>Noch nicht gefangen.'
+  profile-name: '<color:#FFFA35>Angel-Level <level>'
+  profile-lore:
+    - '<gray>Fortschritt: <white><xp><gray>/<white><needed> XP'
+    - '<bar>'
+    - ''
+    - '<gray>Fänge: <white><catches>'
+    - '<gray>Arten: <white><caught>/<total>'
+    - '<gray>Bonus auf seltene Fische: <white>+<bonus> %'
+  profile-lore-max:
+    - '<gray>Du hast das Max-Level erreicht.'
+    - ''
+    - '<gray>Fänge: <white><catches>'
+    - '<gray>Arten: <white><caught>/<total>'
+    - '<gray>Bonus auf seltene Fische: <white>+<bonus> %'
+  sell-name: '<color:#FFFA35>Fische verkaufen'
+  sell-lore:
+    - '<gray>Verkauf die Fische aus deinem Inventar.'
+  contest-name: '<color:#FFFA35>Angelwettbewerb'
+  contest-running-lore:
+    - '<gray>Läuft gerade, noch <white><time></white>.'
+    - '<gray>Dein Platz: <white><place>'
+    - ''
+    - '<gray>Klick für die Rangliste.'
+  contest-next-lore:
+    - '<gray>Der nächste startet am'
+    - '<white><date>'
+  contest-none-lore:
+    - '<gray>Gerade ist keiner geplant.'
+
+sell:
+  title: '<gradient:#FFFA35:#CFC100><bold>Fische verkaufen</bold></gradient>'
+  fish-lore:
+    - ''
+    - '<gray>Preis: <white><price>'
+    - '<gray>Klick zum Verkaufen.'
+  all-name: '<color:#FFFA35>Alles verkaufen'
+  all-lore:
+    - '<gray>Fische: <white><amount>'
+    - '<gray>Erlös: <white><price>'
+  keep-name: '<color:#FFFA35>Verkaufen, Trophäen behalten'
+  keep-lore:
+    - '<gray>Epische und legendäre Fische'
+    - '<gray>bleiben im Inventar.'
+    - ''
+    - '<gray>Fische: <white><amount>'
+    - '<gray>Erlös: <white><price>'
+  back-name: '<color:#FFFA35>Zurück zum Fischbuch'
+  empty-name: '<color:#FFFA35>Keine Fische dabei'
+  empty-lore:
+    - '<gray>Erst mal was fangen.'
+  sold-one: '<prefix><green>Du hast einen Fisch für <white><price></white> verkauft.'
+  sold-many: '<prefix><green>Du hast <white><amount></white> Fische für <white><price></white> verkauft.'
+  duped: '<prefix><red>Schon verkaufte Fische wurden entfernt: <white><amount>'
+  invalid: '<prefix><red>Ein paar Fische konnten nicht verkauft werden.'
+  failed: '<prefix><red>Verkaufen klappt gerade nicht, versuch es gleich nochmal.'
+  no-economy: '<prefix><red>Verkaufen ist gerade nicht möglich.'
+  busy: '<prefix><red>Moment, der letzte Verkauf läuft noch.'
+  nothing: '<prefix><red>Du hast keine Fische zum Verkaufen dabei.'
+
+contest:
+  date-format: "EEEE, dd.MM. 'um' HH:mm 'Uhr'"
+  announce-one: '<prefix><gray>Der Angelwettbewerb startet in <white>einer Minute</white>.'
+  announce-many: '<prefix><gray>Der Angelwettbewerb startet in <white><minutes> Minuten</white>.'
+  start-points: '<prefix><green>Der Angelwettbewerb läuft! <gray>Ihr habt <white><minutes> Minuten</white>, seltene und große Fische bringen mehr Punkte.'
+  start-species: '<prefix><green>Der Angelwettbewerb läuft! <gray>Gesucht wird: <fish><gray>. Das größte Exemplar gewinnt, ihr habt <white><minutes> Minuten</white>.'
+  end-header: '<prefix><color:#FFFA35><bold>Der Angelwettbewerb ist vorbei!</bold>'
+  line: '<prefix><gray><place>. <white><player></white> <dark_gray>· <white><score>'
+  end-own: '<prefix><gray>Du bist auf Platz <white><place></white> gelandet.'
+  end-empty: '<prefix><gray>Der Angelwettbewerb ist vorbei. Diesmal hat niemand etwas gefangen.'
+  end-too-few: '<prefix><gray>Zu wenige Teilnehmer, deshalb gibt es diesmal keine Preise.'
+  reward: '<prefix><green>Für Platz <white><place></white> bekommst du <white><money></white>.'
+  score-points: '<score> Punkte'
+  score-species: '<score> cm'
+  bossbar-points: '<color:#FFFA35>Angelwettbewerb</color:#FFFA35> <dark_gray>· <gray>noch <white><time></white> <dark_gray>· <gray>Platz <white><place></white>'
+  bossbar-species: '<color:#FFFA35>Angelwettbewerb</color:#FFFA35> <dark_gray>· <fish> <dark_gray>· <gray>noch <white><time></white> <dark_gray>· <gray>Platz <white><place></white>'
+  status-points: '<prefix><gray>Der Angelwettbewerb läuft noch <white><time></white>. Gewertet wird nach Punkten.'
+  status-species: '<prefix><gray>Der Angelwettbewerb läuft noch <white><time></white>. Gesucht wird: <fish>'
+  status-own: '<prefix><gray>Du bist gerade auf Platz <white><place></white> <dark_gray>(<white><score></white>)'
+  status-nobody: '<prefix><gray>Bisher hat noch niemand etwas gefangen.'
+  status-next: '<prefix><gray>Der nächste Angelwettbewerb startet am <white><date></white>.'
+  status-none: '<prefix><gray>Gerade ist kein Angelwettbewerb geplant.'
+
+top:
+  header: '<prefix><color:#FFFA35><bold>Die besten Angler</bold>'
+  line: '<prefix><gray><place>. <white><player></white> <dark_gray>· <gray>Level <white><level></white> <dark_gray>· <gray><catches> Fänge'
+  empty: '<prefix><gray>Bisher hat noch niemand etwas gefangen.'
+  failed: '<prefix><red>Die Rangliste konnte nicht geladen werden.'
+
+admin:
+  reloaded: '<prefix><green>Config, Fische und Texte neu geladen.'
+  reload-failed: '<prefix><red>Neu laden fehlgeschlagen: <white><error>'
+  given: '<prefix><green><white><player></white> hat <article> <fish> <green>(<white><size> cm</white>) bekommen.'
+  unknown-fish: '<prefix><red>Einen Fisch namens <white><id></white> gibt es nicht.'
+  contest-started: '<prefix><green>Wettbewerb gestartet.'
+  contest-running: '<prefix><red>Es läuft schon ein Wettbewerb.'
+  contest-not-running: '<prefix><red>Gerade läuft kein Wettbewerb.'
+  contest-stopped: '<prefix><green>Wettbewerb beendet.'

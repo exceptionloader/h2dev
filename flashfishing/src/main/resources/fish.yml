@@ -1,0 +1,261 @@
+# Alle Fische von FlashFishing.
+#
+# Die ID (z.B. "barsch") landet in der Datenbank, also nachträglich nicht umbenennen.
+# Pro Seltenheit passen maximal 9 Fische ins Fischbuch.
+#
+#   rarity    common, uncommon, rare, epic, legendary
+#   material  COD, SALMON, TROPICAL_FISH oder PUFFERFISH (oder was anderes, wenn ihr wollt)
+#   model     optional, eigenes Item-Model aus dem Resourcepack (z.B. flash:fish/hecht)
+#   size      kleinste und größte Größe in cm
+#   biomes    optional, Biome mit * als Platzhalter ("*ocean", "*river*"). Leer = überall
+#   time      any, day, night
+#   weather   any, clear, rain, thunder (rain zählt auch bei Gewitter)
+#   bait      optional, Lieblingsköder (muss unter baits in der config.yml stehen)
+#   weight    optional, Gewicht innerhalb der Seltenheit (Standard 1)
+#   price     optional, Faktor auf den Preis der Seltenheit (Standard 1)
+#   article   Artikel im Akkusativ ("Du hast einen Barsch gefangen")
+
+fish:
+
+  # --- Gewöhnlich ---
+
+  rotauge:
+    rarity: common
+    material: COD
+    size: [12, 30]
+    name: { de: Rotauge, en: Roach }
+    article: { de: ein, en: a }
+    hint: { de: 'Fast überall', en: 'Almost anywhere' }
+    lore: { de: "Gibt's in jedem Tümpel. Wirklich jedem.", en: 'Lives in every puddle. Every single one.' }
+
+  barsch:
+    rarity: common
+    material: COD
+    size: [15, 42]
+    name: { de: Barsch, en: Perch }
+    article: { de: einen, en: a }
+    hint: { de: 'Fast überall', en: 'Almost anywhere' }
+    lore: { de: 'Stachelig und immer hungrig.', en: 'Spiky and always hungry.' }
+
+  brasse:
+    rarity: common
+    material: COD
+    size: [25, 60]
+    biomes: ['*river*', 'swamp', 'plains', '*forest*', '*taiga*', 'meadow']
+    bait: BREAD
+    name: { de: Brasse, en: Bream }
+    article: { de: eine, en: a }
+    hint: { de: 'Seen und Flüsse', en: 'Lakes and rivers' }
+    lore: { de: 'Flach wie ein Brett, frisst aber alles.', en: 'Flat as a board, eats anything.' }
+
+  hering:
+    rarity: common
+    material: COD
+    size: [18, 35]
+    biomes: ['*ocean', '*beach', 'stony_shore']
+    name: { de: Hering, en: Herring }
+    article: { de: einen, en: a }
+    hint: { de: 'Am Meer', en: 'By the sea' }
+    lore: { de: 'Kommt nie allein.', en: 'Never travels alone.' }
+
+  grundel:
+    rarity: common
+    material: COD
+    size: [8, 20]
+    price: 0.8
+    name: { de: Grundel, en: Goby }
+    article: { de: eine, en: a }
+    hint: { de: 'Fast überall', en: 'Almost anywhere' }
+    lore: { de: 'Klein, frech und klaut dir den Köder.', en: 'Small, cheeky and steals your bait.' }
+
+  # --- Ungewöhnlich ---
+
+  forelle:
+    rarity: uncommon
+    material: SALMON
+    size: [25, 65]
+    biomes: ['*river*', '*taiga*', 'meadow', 'cherry_grove', 'grove', 'windswept_*']
+    name: { de: Forelle, en: Trout }
+    article: { de: eine, en: a }
+    hint: { de: 'Kalte, klare Flüsse', en: 'Cold, clear rivers' }
+    lore: { de: 'Mag es kalt und sauber.', en: 'Likes it cold and clean.' }
+
+  zander:
+    rarity: uncommon
+    material: COD
+    size: [35, 85]
+    name: { de: Zander, en: Zander }
+    article: { de: einen, en: a }
+    hint: { de: 'Fast überall', en: 'Almost anywhere' }
+    lore: { de: 'Sieht dich lange, bevor du ihn siehst.', en: 'Sees you long before you see it.' }
+
+  makrele:
+    rarity: uncommon
+    material: COD
+    size: [25, 45]
+    biomes: ['*ocean', '*beach', 'stony_shore']
+    name: { de: Makrele, en: Mackerel }
+    article: { de: eine, en: a }
+    hint: { de: 'Am Meer', en: 'By the sea' }
+    lore: { de: 'Geräuchert am besten.', en: 'Best when smoked.' }
+
+  schleie:
+    rarity: uncommon
+    material: COD
+    size: [20, 55]
+    biomes: ['swamp', 'mangrove_swamp', '*river*', '*forest*']
+    bait: BREAD
+    name: { de: Schleie, en: Tench }
+    article: { de: eine, en: a }
+    hint: { de: 'Sümpfe und ruhige Gewässer', en: 'Swamps and still water' }
+    lore: { de: 'Grün, schleimig und erstaunlich zäh.', en: 'Green, slimy and surprisingly tough.' }
+
+  kugelfisch:
+    rarity: uncommon
+    material: PUFFERFISH
+    size: [10, 35]
+    biomes: ['warm_ocean', '*lukewarm_ocean']
+    price: 0.8
+    name: { de: Kugelfisch, en: Pufferfish }
+    article: { de: einen, en: a }
+    hint: { de: 'Warme Meere', en: 'Warm oceans' }
+    lore: { de: 'Nicht essen. Wirklich nicht.', en: "Don't eat it. Seriously." }
+
+  # --- Selten ---
+
+  hecht:
+    rarity: rare
+    material: COD
+    size: [50, 130]
+    biomes: ['*river*', 'swamp', '*forest*', '*plains', '*taiga*', 'meadow']
+    name: { de: Hecht, en: Pike }
+    article: { de: einen, en: a }
+    hint: { de: 'Seen, Flüsse und Sümpfe', en: 'Lakes, rivers and swamps' }
+    lore: { de: 'Lauert im Schilf. Zähne wie ein Sägeblatt.', en: 'Lurks in the reeds. Teeth like a saw.' }
+
+  lachs:
+    rarity: rare
+    material: SALMON
+    size: [50, 110]
+    biomes: ['*river*', '*cold_ocean', '*taiga*', 'snowy_*']
+    name: { de: Lachs, en: Salmon }
+    article: { de: einen, en: a }
+    hint: { de: 'Kalte Flüsse und Meere', en: 'Cold rivers and seas' }
+    lore: { de: 'Schwimmt stur gegen den Strom.', en: 'Stubbornly swims upstream.' }
+
+  aal:
+    rarity: rare
+    material: COD
+    size: [40, 120]
+    time: night
+    bait: ROTTEN_FLESH
+    name: { de: Aal, en: Eel }
+    article: { de: einen, en: an }
+    hint: { de: 'Überall, aber nur nachts', en: 'Anywhere, but only at night' }
+    lore: { de: 'Glitschig. Lässt sich nicht gern festhalten.', en: 'Slippery. Hates being held.' }
+
+  wels:
+    rarity: rare
+    material: COD
+    size: [80, 240]
+    biomes: ['*river*', 'swamp', 'mangrove_swamp']
+    time: night
+    bait: ROTTEN_FLESH
+    price: 1.2
+    name: { de: Wels, en: Catfish }
+    article: { de: einen, en: a }
+    hint: { de: 'Flüsse und Sümpfe, nachts', en: 'Rivers and swamps, at night' }
+    lore: { de: 'Liegt im Dunkeln am Grund und wartet.', en: 'Waits at the bottom in the dark.' }
+
+  kaiserfisch:
+    rarity: rare
+    material: TROPICAL_FISH
+    size: [20, 40]
+    biomes: ['warm_ocean', '*lukewarm_ocean']
+    time: day
+    name: { de: Kaiserfisch, en: Angelfish }
+    article: { de: einen, en: an }
+    hint: { de: 'Warme Meere, tagsüber', en: 'Warm oceans, during the day' }
+    lore: { de: 'Viel zu hübsch für die Pfanne.', en: 'Far too pretty for a pan.' }
+
+  # --- Episch ---
+
+  goldkarpfen:
+    rarity: epic
+    material: TROPICAL_FISH
+    size: [30, 75]
+    time: day
+    weather: clear
+    bait: BREAD
+    name: { de: Goldkarpfen, en: Golden Carp }
+    article: { de: einen, en: a }
+    hint: { de: 'Bei Sonnenschein', en: 'On sunny days' }
+    lore: { de: 'Glänzt in der Sonne. Bringt angeblich Glück.', en: 'Shines in the sun. Supposedly lucky.' }
+
+  stoer:
+    rarity: epic
+    material: COD
+    size: [100, 280]
+    biomes: ['*river*']
+    price: 1.2
+    name: { de: Stör, en: Sturgeon }
+    article: { de: einen, en: a }
+    hint: { de: 'Flüsse', en: 'Rivers' }
+    lore: { de: 'Älter als die Dinosaurier. Fühlt sich auch so an.', en: 'Older than the dinosaurs. Feels like it.' }
+
+  mondfisch:
+    rarity: epic
+    material: COD
+    size: [120, 300]
+    biomes: ['deep_*ocean']
+    time: night
+    name: { de: Mondfisch, en: Ocean Sunfish }
+    article: { de: einen, en: an }
+    hint: { de: 'Tiefes Meer, nachts', en: 'Deep ocean, at night' }
+    lore: { de: 'Riesig, rund und ein bisschen verwirrt.', en: 'Huge, round and slightly confused.' }
+
+  eisdorsch:
+    rarity: epic
+    material: COD
+    size: [40, 90]
+    biomes: ['*frozen*', 'snowy_*', 'ice_spikes', 'grove']
+    name: { de: Eisdorsch, en: Frost Cod }
+    article: { de: einen, en: a }
+    hint: { de: 'Gefrorene Gewässer', en: 'Frozen waters' }
+    lore: { de: 'Hat Frostschutz im Blut, sagt man.', en: 'Has antifreeze in its veins, they say.' }
+
+  # --- Legendär ---
+
+  blitzhecht:
+    rarity: legendary
+    material: COD
+    size: [90, 160]
+    weather: thunder
+    name: { de: Blitzhecht, en: Thunder Pike }
+    article: { de: einen, en: a }
+    hint: { de: 'Nur bei Gewitter', en: 'Only during thunderstorms' }
+    lore: { de: 'Beißt nur, wenn es draußen richtig kracht.', en: 'Only bites when the sky cracks open.' }
+
+  geisterkarpfen:
+    rarity: legendary
+    material: SALMON
+    size: [40, 90]
+    biomes: ['swamp', 'mangrove_swamp', 'dark_forest', 'pale_garden']
+    time: night
+    bait: GLOW_BERRIES
+    name: { de: Geisterkarpfen, en: Ghost Carp }
+    article: { de: einen, en: a }
+    hint: { de: 'Sümpfe und dunkle Wälder, nachts', en: 'Swamps and dark forests, at night' }
+    lore: { de: 'Manche sagen, er ist gar nicht wirklich da.', en: "Some say it isn't really there." }
+
+  tiefseeangler:
+    rarity: legendary
+    material: COD
+    size: [30, 100]
+    biomes: ['deep_*ocean']
+    time: night
+    weather: rain
+    name: { de: Tiefseeangler, en: Anglerfish }
+    article: { de: einen, en: an }
+    hint: { de: 'Tiefes Meer, nachts bei Regen', en: 'Deep ocean, rainy nights' }
+    lore: { de: 'Das Licht ist das Letzte, was man von ihm sieht.', en: 'The light is the last thing you see of it.' }

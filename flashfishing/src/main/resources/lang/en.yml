@@ -1,0 +1,168 @@
+# English texts (MiniMessage). <prefix> gets replaced everywhere.
+
+prefix: '<gradient:#FFFA35:#CFC100><bold>⚡</bold></gradient> <dark_gray>»</dark_gray> '
+
+rarity:
+  common: Common
+  uncommon: Uncommon
+  rare: Rare
+  epic: Epic
+  legendary: Legendary
+
+general:
+  player-only: '<prefix><red>You can only do that in game.'
+  no-permission: "<prefix><red>You don't have permission for that."
+
+fish-item:
+  date-format: 'MM/dd/yyyy'
+  lore:
+    - '<gray>Rarity: <rarity>'
+    - '<gray>Size: <white><size> cm'
+    - '<gray>Caught by <white><angler></white> on <white><date>'
+    - ''
+    - '<dark_gray><flavor>'
+
+catch:
+  fish: '<prefix><green>You caught <article> <fish> <green>(<white><size> cm</white>)!'
+  new-species: '<prefix><color:#FFFA35>New in your fish book:</color:#FFFA35> <fish>'
+  personal-record: '<prefix><green>Personal best! <gray>Your old record for <fish> <gray>was <white><old> cm</white>.'
+  server-record: '<prefix><white><player></white> <gray>broke the server record for <fish><gray>: <white><size> cm</white>'
+  broadcast: '<prefix><white><player></white> <gray>caught <article> <fish> <gray>(<white><size> cm</white>)!'
+  junk: '<gray>Just some junk on the hook.'
+  find: '<prefix><green>Something else is on the hook: <white><item></white>'
+  inventory-full: '<prefix><red>Your inventory is full.'
+  not-loaded: '<prefix><red>Your fishing data is still loading, try again in a second.'
+  xp: '<gray>+<xp> fishing XP <dark_gray>· <white><current><gray>/<needed>'
+  xp-max: '<gray>+<xp> fishing XP <dark_gray>· <white>max level'
+  level-up: '<prefix><green>Your fishing level is now <white><level></white>. Rare fish will bite a little more often.'
+
+find:
+  message-bottle:
+    name: '<color:#FFFA35>Message in a Bottle'
+    notes:
+      - 'Day 34. Still no Thunder Pike. Not giving up.'
+      - 'Whoever finds this: the catfish in the swamp has my rod. I want it back.'
+      - 'The big ones bite at night. At least that is what grandpa says.'
+      - 'When it thunders, go outside. Not inside. Outside.'
+      - 'Saw a golden carp today. It laughed at me.'
+      - 'Bread for the carp, rotten flesh for the catfish. Remember that.'
+      - 'If anyone reads this: the pond behind my house is fished out. Sorry.'
+
+farm:
+  small-water: '<prefix><gray>The water here is too small, no decent fish will end up here.'
+  spot-reduced: '<prefix><gray>The fish are getting fewer here. Find a new spot soon.'
+  spot-empty: '<prefix><gray>This spot is fished out. Nothing good will bite here for a while.'
+  idle: "<prefix><gray>You've been standing perfectly still for a while. Move around a bit or nothing decent will bite."
+
+book:
+  title: '<gradient:#FFFA35:#CFC100><bold>Fish Book</bold></gradient> <dark_gray>(<caught>/<total>)'
+  caught-lore:
+    - '<gray>Rarity: <rarity>'
+    - '<gray>Caught: <white><amount>x'
+    - '<gray>Biggest catch: <white><best> cm'
+    - '<gray>Size: <white><min> to <max> cm'
+  record-lore: '<gray>Server record: <white><size> cm</white> <dark_gray>(<player>)'
+  hint-lore: '<gray>Found in: <white><hint>'
+  bait-lore: '<gray>Favourite bait: <white><bait>'
+  flavor-lore: '<dark_gray><flavor>'
+  unknown-name: '<dark_gray>???'
+  unknown-lore:
+    - '<gray>Rarity: <rarity>'
+    - '<gray>Not caught yet.'
+  profile-name: '<color:#FFFA35>Fishing Level <level>'
+  profile-lore:
+    - '<gray>Progress: <white><xp><gray>/<white><needed> XP'
+    - '<bar>'
+    - ''
+    - '<gray>Catches: <white><catches>'
+    - '<gray>Species: <white><caught>/<total>'
+    - '<gray>Rare fish bonus: <white>+<bonus> %'
+  profile-lore-max:
+    - "<gray>You've reached the max level."
+    - ''
+    - '<gray>Catches: <white><catches>'
+    - '<gray>Species: <white><caught>/<total>'
+    - '<gray>Rare fish bonus: <white>+<bonus> %'
+  sell-name: '<color:#FFFA35>Sell fish'
+  sell-lore:
+    - '<gray>Sell the fish in your inventory.'
+  contest-name: '<color:#FFFA35>Fishing Contest'
+  contest-running-lore:
+    - '<gray>Running right now, <white><time></white> left.'
+    - '<gray>Your place: <white><place>'
+    - ''
+    - '<gray>Click for the ranking.'
+  contest-next-lore:
+    - '<gray>The next one starts on'
+    - '<white><date>'
+  contest-none-lore:
+    - '<gray>None planned right now.'
+
+sell:
+  title: '<gradient:#FFFA35:#CFC100><bold>Sell Fish</bold></gradient>'
+  fish-lore:
+    - ''
+    - '<gray>Price: <white><price>'
+    - '<gray>Click to sell.'
+  all-name: '<color:#FFFA35>Sell everything'
+  all-lore:
+    - '<gray>Fish: <white><amount>'
+    - '<gray>Total: <white><price>'
+  keep-name: '<color:#FFFA35>Sell, keep trophies'
+  keep-lore:
+    - '<gray>Epic and legendary fish'
+    - '<gray>stay in your inventory.'
+    - ''
+    - '<gray>Fish: <white><amount>'
+    - '<gray>Total: <white><price>'
+  back-name: '<color:#FFFA35>Back to the fish book'
+  empty-name: '<color:#FFFA35>No fish on you'
+  empty-lore:
+    - '<gray>Go catch something first.'
+  sold-one: '<prefix><green>You sold one fish for <white><price></white>.'
+  sold-many: '<prefix><green>You sold <white><amount></white> fish for <white><price></white>.'
+  duped: '<prefix><red>Fish that were already sold got removed: <white><amount>'
+  invalid: "<prefix><red>Some fish couldn't be sold."
+  failed: '<prefix><red>Selling is not working right now, try again in a moment.'
+  no-economy: '<prefix><red>Selling is not available right now.'
+  busy: '<prefix><red>Hold on, your last sale is still going through.'
+  nothing: "<prefix><red>You don't have any fish to sell."
+
+contest:
+  date-format: "EEEE, MMM d 'at' h:mm a"
+  announce-one: '<prefix><gray>The fishing contest starts in <white>one minute</white>.'
+  announce-many: '<prefix><gray>The fishing contest starts in <white><minutes> minutes</white>.'
+  start-points: '<prefix><green>The fishing contest has started! <gray>You have <white><minutes> minutes</white>, rare and big fish give more points.'
+  start-species: '<prefix><green>The fishing contest has started! <gray>Wanted: <fish><gray>. The biggest one wins, you have <white><minutes> minutes</white>.'
+  end-header: '<prefix><color:#FFFA35><bold>The fishing contest is over!</bold>'
+  line: '<prefix><gray><place>. <white><player></white> <dark_gray>· <white><score>'
+  end-own: '<prefix><gray>You finished in place <white><place></white>.'
+  end-empty: '<prefix><gray>The fishing contest is over. Nobody caught anything this time.'
+  end-too-few: '<prefix><gray>Not enough participants, so there are no prizes this time.'
+  reward: '<prefix><green>You get <white><money></white> for place <white><place></white>.'
+  score-points: '<score> points'
+  score-species: '<score> cm'
+  bossbar-points: '<color:#FFFA35>Fishing Contest</color:#FFFA35> <dark_gray>· <white><time></white> <gray>left <dark_gray>· <gray>place <white><place></white>'
+  bossbar-species: '<color:#FFFA35>Fishing Contest</color:#FFFA35> <dark_gray>· <fish> <dark_gray>· <white><time></white> <gray>left <dark_gray>· <gray>place <white><place></white>'
+  status-points: '<prefix><gray>The fishing contest is running for another <white><time></white>. Scored by points.'
+  status-species: '<prefix><gray>The fishing contest is running for another <white><time></white>. Wanted: <fish>'
+  status-own: "<prefix><gray>You're currently in place <white><place></white> <dark_gray>(<white><score></white>)"
+  status-nobody: '<prefix><gray>Nobody has caught anything yet.'
+  status-next: '<prefix><gray>The next fishing contest starts on <white><date></white>.'
+  status-none: '<prefix><gray>No fishing contest is planned right now.'
+
+top:
+  header: '<prefix><color:#FFFA35><bold>Top anglers</bold>'
+  line: '<prefix><gray><place>. <white><player></white> <dark_gray>· <gray>level <white><level></white> <dark_gray>· <gray><catches> catches'
+  empty: '<prefix><gray>Nobody has caught anything yet.'
+  failed: "<prefix><red>Couldn't load the ranking."
+
+admin:
+  reloaded: '<prefix><green>Reloaded config, fish and texts.'
+  reload-failed: '<prefix><red>Reload failed: <white><error>'
+  given: '<prefix><green><white><player></white> received <article> <fish> <green>(<white><size> cm</white>).'
+  unknown-fish: "<prefix><red>There's no fish called <white><id></white>."
+  contest-started: '<prefix><green>Contest started.'
+  contest-running: '<prefix><red>A contest is already running.'
+  contest-not-running: '<prefix><red>No contest is running.'
+  contest-stopped: '<prefix><green>Contest stopped.'
