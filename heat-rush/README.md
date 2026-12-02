@@ -43,7 +43,7 @@ Wie du das Spiel in Discord startest, steht in [`docs/M1.md`](docs/M1.md).
 | `pnpm check:bundle` | Prüft, dass kein Server-Code im Client-Bundle steckt |
 | `pnpm smoke` | Rauchtest im echten Browser (braucht Playwright mit Chromium) |
 | `pnpm determinism` | Vergleicht die Simulation in Node und in Browsern (braucht Playwright) |
-| `pnpm ci`           | Alles zusammen, wie in der CI                        |
+| `pnpm verify`           | Alles zusammen, wie in der CI                        |
 
 ## Aufbau
 

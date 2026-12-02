@@ -1,0 +1,68 @@
+# CI für HEAT RUSH (GitHub Actions).
+#
+# Diese Datei ist eine Vorlage und läuft hier noch nicht. Zum Einschalten kopierst du sie nach
+# .github/workflows/heat-rush.yml im Wurzelverzeichnis des Repositorys.
+#
+# Job "pruefen":  Typprüfung, Linter, alle Tests, Client-Build, Bundle-Prüfung.
+# Job "browser":  Determinismus-Test in Chromium, Firefox und WebKit sowie der Rauchtest im Browser.
+name: HEAT RUSH
+
+on:
+  push:
+    paths:
+      - 'heat-rush/**'
+  pull_request:
+    paths:
+      - 'heat-rush/**'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: heat-rush-${{ github.ref }}
+  cancel-in-progress: true
+
+defaults:
+  run:
+    working-directory: heat-rush
+
+jobs:
+  pruefen:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+        with:
+          package_json_file: heat-rush/package.json
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+          cache-dependency-path: heat-rush/pnpm-lock.yaml
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm verify
+      - run: pnpm build
+
+  browser:
+    needs: pruefen
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+        with:
+          package_json_file: heat-rush/package.json
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+          cache-dependency-path: heat-rush/pnpm-lock.yaml
+      - run: pnpm install --frozen-lockfile
+      # Playwright gehört nicht zu den Projekt-Abhängigkeiten und wird nur hier installiert.
+      - run: pnpm add --save-dev --workspace-root playwright
+      - run: pnpm exec playwright install --with-deps chromium firefox webkit
+      - name: Determinismus (Node gegen Chromium, Firefox, WebKit)
+        run: pnpm determinism
+      - name: Rauchtest im Browser
+        run: pnpm smoke
