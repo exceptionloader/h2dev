@@ -1,0 +1,124 @@
+import { describe, expect, it } from 'vitest';
+import { loadConfig } from '../src/index';
+import { SECRET } from './helpers';
+
+const DISCORD_ENV = {
+  SESSION_SECRET: SECRET,
+  DISCORD_CLIENT_ID: '112233445566778899',
+  DISCORD_CLIENT_SECRET: 'client-secret-GEHEIM',
+};
+const DEV_ENV = { SESSION_SECRET: SECRET, AUTH_MODE: 'dev' };
+const ORIGIN = 'https://112233445566778899.discordsays.com';
+
+describe('loadConfig', () => {
+  it('liefert sichere Standardwerte', () => {
+    expect(loadConfig(DISCORD_ENV)).toEqual({
+      host: '127.0.0.1',
+      port: 3001,
+      sessionSecret: SECRET,
+      authMode: 'discord',
+      discordClientId: '112233445566778899',
+      discordClientSecret: 'client-secret-GEHEIM',
+      allowedOrigins: null,
+    });
+    // Leere Einträge aus der .env zählen wie fehlende.
+    const empty = loadConfig({ ...DISCORD_ENV, AUTH_MODE: '', API_HOST: '', API_PORT: '' });
+    expect(empty).toEqual(loadConfig(DISCORD_ENV));
+  });
+
+  it('übernimmt Host und Port', () => {
+    const config = loadConfig({
+      SESSION_SECRET: SECRET,
+      AUTH_MODE: 'discord',
+      DISCORD_CLIENT_ID: '123456789012345678',
+      DISCORD_CLIENT_SECRET: 'geheim',
+      API_HOST: '0.0.0.0',
+      API_PORT: '8080',
+    });
+    expect(config.host).toBe('0.0.0.0');
+    expect(config.port).toBe(8080);
+  });
+
+  it('lehnt ungültige Ports ab', () => {
+    for (const port of ['abc', '70000', '-1', '3001.5', '3001x']) {
+      expect(() => loadConfig({ ...DEV_ENV, API_PORT: port }), port).toThrow(/API_PORT/);
+    }
+  });
+
+  it('verlangt ein ausreichend langes SESSION_SECRET und zitiert es nicht', () => {
+    expect(() => loadConfig({ AUTH_MODE: 'dev' })).toThrow(/SESSION_SECRET/);
+    const short = 'kurzes-geheimnis';
+    expect(() => loadConfig({ ...DEV_ENV, SESSION_SECRET: short })).toThrow(/SESSION_SECRET/);
+    expect(() => loadConfig({ ...DEV_ENV, SESSION_SECRET: short })).not.toThrow(short);
+    expect(loadConfig({ ...DEV_ENV, SESSION_SECRET: 'x'.repeat(32) }).sessionSecret).toHaveLength(
+      32,
+    );
+  });
+
+  it('kennt nur die Anmeldearten "discord" und "dev"', () => {
+    expect(() => loadConfig({ ...DISCORD_ENV, AUTH_MODE: 'none' })).toThrow(/AUTH_MODE/);
+    expect(() => loadConfig({ ...DISCORD_ENV, AUTH_MODE: 'DEV' })).toThrow(/AUTH_MODE/);
+    expect(loadConfig({ ...DISCORD_ENV, AUTH_MODE: 'discord' }).authMode).toBe('discord');
+  });
+
+  it('verlangt im Discord-Modus Client-ID und Client-Secret', () => {
+    const withoutId = { ...DISCORD_ENV, DISCORD_CLIENT_ID: undefined };
+    const withoutSecret = { ...DISCORD_ENV, DISCORD_CLIENT_SECRET: '' };
+    expect(() => loadConfig(withoutId)).toThrow(/DISCORD_CLIENT_ID/);
+    expect(() => loadConfig({ ...DISCORD_ENV, DISCORD_CLIENT_ID: 'meine-app' })).toThrow(
+      /DISCORD_CLIENT_ID/,
+    );
+    expect(() => loadConfig(withoutSecret)).toThrow(/DISCORD_CLIENT_SECRET/);
+    expect(() => loadConfig({ ...DISCORD_ENV, DISCORD_CLIENT_SECRET: '  ' })).toThrow(
+      /DISCORD_CLIENT_SECRET/,
+    );
+    // Ohne AUTH_MODE gilt "discord": Fehlende Zugangsdaten fallen sofort auf.
+    expect(() => loadConfig({ SESSION_SECRET: SECRET })).toThrow(/DISCORD_CLIENT_ID/);
+  });
+
+  it('braucht im Entwicklermodus keine Discord-Zugangsdaten', () => {
+    const config = loadConfig(DEV_ENV);
+    expect(config.authMode).toBe('dev');
+    expect(config.discordClientId).toBeNull();
+    expect(config.discordClientSecret).toBeNull();
+  });
+
+  it('verweigert den Entwicklermodus in Produktion', () => {
+    const env = { ...DEV_ENV, NODE_ENV: 'production', ALLOWED_ORIGINS: ORIGIN };
+    expect(() => loadConfig(env)).toThrow(/AUTH_MODE=dev.*nie in Produktion/);
+    // Auch vollständige Discord-Zugangsdaten ändern daran nichts.
+    expect(() => loadConfig({ ...DISCORD_ENV, ...env })).toThrow(/nie in Produktion/);
+    expect(loadConfig({ ...DEV_ENV, NODE_ENV: 'development' }).authMode).toBe('dev');
+  });
+
+  it('erlaubt die Entwickler-Anmeldung nur auf der lokalen Schnittstelle', () => {
+    for (const host of ['127.0.0.1', '::1', 'localhost']) {
+      expect(loadConfig({ ...DEV_ENV, API_HOST: host }).host).toBe(host);
+    }
+    for (const host of ['0.0.0.0', '::', '192.168.1.10', 'api.example.com']) {
+      expect(() => loadConfig({ ...DEV_ENV, API_HOST: host })).toThrow(
+        /nicht aus dem Netz erreichbar/,
+      );
+    }
+  });
+
+  it('verlangt in Produktion erlaubte Origins', () => {
+    const production = { ...DISCORD_ENV, NODE_ENV: 'production' };
+    expect(() => loadConfig(production)).toThrow(/ALLOWED_ORIGINS/);
+    expect(() => loadConfig({ ...production, ALLOWED_ORIGINS: ' , ' })).toThrow(/ALLOWED_ORIGINS/);
+    expect(loadConfig({ ...production, ALLOWED_ORIGINS: ORIGIN }).allowedOrigins).toEqual([ORIGIN]);
+  });
+
+  it('liest mehrere Origins und lehnt ungenaue Schreibweisen ab', () => {
+    const list = ` ${ORIGIN} ,, http://localhost:5173 `;
+    expect(loadConfig({ ...DEV_ENV, ALLOWED_ORIGINS: list }).allowedOrigins).toEqual([
+      ORIGIN,
+      'http://localhost:5173',
+    ]);
+    for (const bad of [`${ORIGIN}/`, `${ORIGIN}/pfad`, 'discordsays.com', '*', 'ftp://a.test']) {
+      expect(() => loadConfig({ ...DEV_ENV, ALLOWED_ORIGINS: bad }), bad).toThrow(
+        /ALLOWED_ORIGINS/,
+      );
+    }
+  });
+});

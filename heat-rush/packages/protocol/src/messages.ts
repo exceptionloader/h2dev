@@ -68,7 +68,7 @@ export interface InputMessage {
   moveZ: number;
   /** Blickrichtung horizontal, 65536 Einheiten = 360°. */
   yaw: number;
-  /** Blickrichtung vertikal, 16384 Einheiten = 90°, begrenzt auf ±PITCH_LIMIT. */
+  /** Blickrichtung vertikal, 16384 Einheiten = 90°, begrenzt auf ±PITCH_LIMIT. Positiv = nach oben. */
   pitch: number;
   /** Bitmaske aus Button. */
   buttons: number;

@@ -1,6 +1,10 @@
 const TOKEN_URL = 'https://discord.com/api/oauth2/token';
 const USER_URL = 'https://discord.com/api/users/@me';
-export const DISCORD_TIMEOUT_MS = 5_000;
+/**
+ * Pro Aufruf. Zwei Aufrufe hintereinander (Token, Benutzer) bleiben damit unter den 10 Sekunden,
+ * nach denen der Client seine Anfrage abbricht.
+ */
+export const DISCORD_TIMEOUT_MS = 4_000;
 
 /** Zeichenvorrat für Bearer-Tokens nach RFC 6750. Alles andere gehört nicht in einen Header. */
 const ACCESS_TOKEN_PATTERN = /^[A-Za-z0-9._~+/-]+=*$/;

@@ -60,9 +60,10 @@ export class InputController {
     window.addEventListener('keydown', (event) => this.onKey(event, true));
     window.addEventListener('keyup', (event) => this.onKey(event, false));
     // Ohne Fokus kommt kein keyup mehr an. Tasten würden sonst "hängen bleiben".
-    window.addEventListener('blur', () => this.keys.clear());
+    window.addEventListener('blur', () => this.release());
+    document.addEventListener('visibilitychange', () => this.release());
     document.addEventListener('pointerlockchange', () => {
-      if (!this.pointerLocked) this.keys.clear();
+      if (!this.pointerLocked) this.release();
     });
     document.addEventListener('mousemove', (event) => {
       if (!this.pointerLocked) return;
@@ -83,7 +84,7 @@ export class InputController {
   reset(yaw: number): void {
     this.yaw = yaw;
     this.pitch = START_PITCH;
-    this.keys.clear();
+    this.release();
   }
 
   /** Einmal pro Frame: Gamepad abfragen. Der rechte Stick dreht mit der Frame-Zeit. */
@@ -122,6 +123,12 @@ export class InputController {
       pitch: quantizePitch(this.pitch),
       buttons,
     };
+  }
+
+  /** Lässt alle Tasten und Sticks los. Die Blickrichtung bleibt. */
+  private release(): void {
+    this.keys.clear();
+    this.pad = NO_PAD;
   }
 
   private look(deltaYaw: number, deltaPitch: number): void {

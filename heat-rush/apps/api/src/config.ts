@@ -72,6 +72,8 @@ function isExactOrigin(value: string): boolean {
   return (url.protocol === 'https:' || url.protocol === 'http:') && url.origin === value;
 }
 
+const LOOPBACK_HOSTS: ReadonlySet<string> = new Set(['127.0.0.1', '::1', 'localhost']);
+
 /** Liest die Konfiguration aus Umgebungsvariablen und bricht bei unsicheren Werten ab. */
 export function loadConfig(env: NodeJS.ProcessEnv = process.env): ApiConfig {
   const production = env.NODE_ENV === 'production';
@@ -103,8 +105,16 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): ApiConfig {
     }
   }
 
+  const host = env.API_HOST === undefined || env.API_HOST === '' ? '127.0.0.1' : env.API_HOST;
+  if (authMode === 'dev' && !LOOPBACK_HOSTS.has(host)) {
+    // Ohne diese Sperre würde ein Server ohne NODE_ENV im Netz jedem ein Ticket ausstellen.
+    throw new Error(
+      'AUTH_MODE=dev ist nur mit API_HOST=127.0.0.1, ::1 oder localhost erlaubt: Die Entwickler-Anmeldung darf nicht aus dem Netz erreichbar sein',
+    );
+  }
+
   return {
-    host: env.API_HOST === undefined || env.API_HOST === '' ? '127.0.0.1' : env.API_HOST,
+    host,
     port: intFromEnv(env, 'API_PORT', 3001, 0, 65535),
     sessionSecret,
     authMode,
