@@ -92,7 +92,7 @@ class Simulation {
     readonly link: LinkOptions,
   ) {
     this.shard = new Shard({
-      world: serverWorld,
+      sim: serverWorld,
       sessionSecret: SECRET,
       maxPlayers: 8,
       telemetry: this.telemetry,

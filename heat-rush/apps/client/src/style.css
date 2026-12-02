@@ -313,6 +313,348 @@ body {
   box-shadow: 0 0 0 1px rgb(0 0 0 / 65%);
 }
 
+/* Schussbahn blockiert: Das Kreuz kippt zum X und färbt sich, dazu ein Text darunter. */
+.crosshair.blocked {
+  transform: rotate(45deg);
+}
+
+.crosshair.blocked i {
+  background: #ff6a55;
+}
+
+.crosshair.blocked .crosshair-dot {
+  display: none;
+}
+
+.hud-blocked {
+  position: absolute;
+  top: calc(50% + 1.4rem);
+  left: 50%;
+  padding: 0.15rem 0.5rem;
+  border-radius: 4px;
+  background: var(--glass);
+  color: #ffb3a8;
+  font-size: 0.72rem;
+  transform: translateX(-50%);
+}
+
+/* ---------------------------------------------------------------- Kampf */
+
+/* Treffer: vier schräge Striche. Kopf größer und dicker, tödlich zusätzlich mit Ring. */
+.hit-marker {
+  --size: 14px;
+  --thick: 3px;
+  position: absolute;
+  top: 50%;
+  left: 50%;
+  width: 0;
+  height: 0;
+}
+
+.hit-marker i {
+  position: absolute;
+  width: var(--thick);
+  height: var(--size);
+  background: #fff;
+  box-shadow: 0 0 0 1px rgb(0 0 0 / 70%);
+}
+
+.hit-marker .hit-a {
+  left: 8px;
+  bottom: 5px;
+  transform: rotate(45deg);
+}
+
+.hit-marker .hit-b {
+  left: 8px;
+  top: 5px;
+  transform: rotate(-45deg);
+}
+
+.hit-marker .hit-c {
+  right: 8px;
+  top: 5px;
+  transform: rotate(45deg);
+}
+
+.hit-marker .hit-d {
+  right: 8px;
+  bottom: 5px;
+  transform: rotate(-45deg);
+}
+
+.hit-marker[data-kind='head'] {
+  --size: 19px;
+  --thick: 4px;
+}
+
+.hit-marker[data-kind='head'] i {
+  background: #ffd84a;
+}
+
+.hit-marker[data-kind='lethal'] {
+  --size: 21px;
+  --thick: 4px;
+}
+
+.hit-marker[data-kind='lethal'] i {
+  background: #ff4a3a;
+}
+
+.hit-marker[data-kind='lethal']::after {
+  content: '';
+  position: absolute;
+  top: -22px;
+  left: -22px;
+  width: 44px;
+  height: 44px;
+  box-sizing: border-box;
+  border: 3px solid #ff4a3a;
+  border-radius: 50%;
+}
+
+.hit-marker.show {
+  animation: hit-pop 0.25s ease-out;
+}
+
+@keyframes hit-pop {
+  from {
+    transform: scale(1.5);
+  }
+  to {
+    transform: scale(1);
+  }
+}
+
+/* Richtung eines erlittenen Treffers: ein Keil auf einem Ring um die Mitte. */
+.damage-ring {
+  position: absolute;
+  top: 50%;
+  left: 50%;
+  width: 0;
+  height: 0;
+}
+
+.damage-arrow {
+  position: absolute;
+  top: 0;
+  left: 0;
+  width: 0;
+  height: 0;
+}
+
+.damage-arrow::before {
+  content: '';
+  position: absolute;
+  top: -130px;
+  left: -26px;
+  border-left: 26px solid transparent;
+  border-right: 26px solid transparent;
+  border-bottom: 22px solid rgb(255 60 45 / 85%);
+  filter: drop-shadow(0 0 2px rgb(0 0 0 / 80%));
+}
+
+/* Meldungen am Rand: nur Ereignisse, die dieser Spieler mitbekommen hat. */
+.combat-feed {
+  position: absolute;
+  top: calc(var(--safe-top) + 3.2rem);
+  right: calc(var(--safe-right) + 1rem);
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 0.3rem;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  font-size: 0.82rem;
+}
+
+.combat-feed li {
+  max-width: 22rem;
+  padding: 0.25rem 0.6rem;
+  border-radius: 4px;
+  background: var(--glass);
+  overflow-wrap: anywhere;
+}
+
+/* Ergeben und Handschellen: Ring füllt sich, solange die Taste gehalten wird. */
+.hold-ring {
+  --progress: 0;
+  position: absolute;
+  top: calc(50% - 30px);
+  left: calc(50% - 30px);
+  width: 60px;
+  height: 60px;
+  border-radius: 50%;
+  background: conic-gradient(#fff calc(var(--progress) * 360deg), rgb(255 255 255 / 22%) 0);
+  mask: radial-gradient(farthest-side, transparent calc(100% - 5px), #000 calc(100% - 4px));
+}
+
+.hold-label,
+.click-cue,
+.combat-notice,
+.ammo-warning {
+  position: absolute;
+  padding: 0.3rem 0.7rem;
+  border-radius: 4px;
+  background: var(--glass);
+  font-size: 0.85rem;
+  transform: translateX(-50%);
+}
+
+.hold-label {
+  top: calc(50% + 2.6rem);
+  left: 50%;
+  max-width: 24rem;
+  text-align: center;
+}
+
+.click-cue {
+  top: calc(50% - 2.6rem);
+  left: 50%;
+  font-weight: 700;
+  letter-spacing: 0.08em;
+}
+
+.click-cue.show {
+  animation: click-fade 0.35s ease-out forwards;
+}
+
+@keyframes click-fade {
+  from {
+    opacity: 1;
+  }
+  to {
+    opacity: 0;
+  }
+}
+
+.combat-notice {
+  bottom: calc(var(--safe-bottom) + 4.2rem);
+  left: 50%;
+  max-width: 26rem;
+  text-align: center;
+}
+
+/* Munition: Warnung und Nachladen unten in der Mitte, die Stufe steht auch als Text da. */
+.ammo-warning {
+  bottom: calc(var(--safe-bottom) + 7.2rem);
+  left: 50%;
+  font-weight: 700;
+}
+
+.ammo-warning[data-level='low'] {
+  color: #ffd84a;
+}
+
+.ammo-warning[data-level='empty'],
+.ammo-warning[data-level='out'] {
+  color: #ff8a7a;
+}
+
+.reload-bar {
+  position: absolute;
+  bottom: calc(var(--safe-bottom) + 6.2rem);
+  left: 50%;
+  width: 9rem;
+  height: 6px;
+  overflow: hidden;
+  border-radius: 3px;
+  background: rgb(255 255 255 / 25%);
+  transform: translateX(-50%);
+}
+
+.reload-fill {
+  width: 0;
+  height: 100%;
+  background: #fff;
+}
+
+.reload-bar.unknown .reload-fill {
+  width: 35%;
+  animation: reload-sweep 0.9s linear infinite;
+}
+
+@keyframes reload-sweep {
+  from {
+    transform: translateX(-100%);
+  }
+  to {
+    transform: translateX(300%);
+  }
+}
+
+/* K. o. und Zelle: eigene Ebene über der Touch-Bedienung, nur der Knopf nimmt Klicks an. */
+.downed {
+  position: fixed;
+  inset: 0;
+  z-index: 16;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: var(--safe-top) var(--safe-right) var(--safe-bottom) var(--safe-left);
+  background: radial-gradient(ellipse at center, rgb(20 0 0 / 15%), rgb(30 0 0 / 70%));
+  pointer-events: none;
+  text-shadow: 0 1px 2px rgb(0 0 0 / 70%);
+}
+
+/* Zelle: Gitterstäbe, damit der Unterschied zum K. o. nicht nur am Text hängt. */
+.downed[data-kind='jailed'] {
+  background: repeating-linear-gradient(
+    90deg,
+    rgb(10 12 16 / 55%) 0 14px,
+    rgb(10 12 16 / 20%) 14px 70px
+  );
+}
+
+.downed-panel {
+  min-width: 16rem;
+  padding: 1.2rem 1.8rem;
+  border-radius: 8px;
+  background: var(--glass);
+  text-align: center;
+  pointer-events: auto;
+}
+
+.downed-title {
+  margin: 0 0 0.4rem;
+  font-size: 1.6rem;
+}
+
+.downed-time,
+.downed-hint {
+  margin: 0.3rem 0;
+  font-variant-numeric: tabular-nums;
+}
+
+.downed-hint {
+  font-size: 0.8rem;
+  opacity: 0.85;
+}
+
+.downed-respawn {
+  margin: 0.5rem 0 0.2rem;
+  padding: 0.6rem 1.2rem;
+  border: 1px solid #d9482b;
+  border-radius: 4px;
+  background: #d9482b;
+  color: inherit;
+  font: inherit;
+  font-weight: 700;
+  cursor: pointer;
+}
+
+.downed-respawn:disabled {
+  border-color: #5a6472;
+  background: #232830;
+  cursor: default;
+  opacity: 0.7;
+}
+
+body.touch .combat-feed {
+  top: calc(var(--safe-top) + 6.5rem);
+}
+
 #debug {
   position: fixed;
   top: calc(var(--safe-top) + 8px);

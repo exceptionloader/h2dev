@@ -1,8 +1,8 @@
-# Anti-Cheat: Stand nach M1
+# Anti-Cheat: Stand nach M2
 
-Dieses Dokument beschreibt, was der Code nach Meilenstein M1 tatsächlich leistet und womit es getestet
+Dieses Dokument beschreibt, was der Code nach Meilenstein M2 tatsächlich leistet und womit es getestet
 ist. Das Gesamtkonzept (Fog-of-War, Treffer, Economy, Verhaltensanalyse) steht in Kapitel 8 von
-`GAME_DEV_PROMPT.md` und kommt in M2 bis M7.
+`GAME_DEV_PROMPT.md`. Fog-of-War, Economy und Verhaltensanalyse kommen in M3 bis M7.
 
 ## Prinzip
 
@@ -22,11 +22,16 @@ ist. Das Gesamtkonzept (Fog-of-War, Treffer, Economy, Verhaltensanalyse) steht i
 
 ## Cheat, Gegenmaßnahme, Test
 
-Die Testnamen stehen in Anführungszeichen (lange Namen sind gekürzt). `shard` meint
-`apps/game-server/test/shard.test.ts`, `integration` meint `apps/game-server/test/integration.test.ts`,
-`loopback` meint `apps/game-server/test/loopback.test.ts`.
+Die Testnamen stehen in Anführungszeichen (lange Namen sind gekürzt). Kurznamen meinen Dateien in
+`apps/game-server/test/`: `shard` = `shard.test.ts`, `integration` = `integration.test.ts`,
+`loopback` = `loopback.test.ts`, `world` = `world.test.ts`, `reconnect` = `reconnect.test.ts`,
+`lifecycle` = `lifecycle.test.ts`, `wanted` = `wanted.test.ts`, `combat` = `combat.test.ts`,
+`combat-acceptance` = `combat-acceptance.test.ts`, `arrest` = `arrest.test.ts`,
+`m2-acceptance` = `m2-acceptance.test.ts` (echte WebSockets mit echten Clients).
 
-| Cheat | Was passiert in M1 | Test |
+### Grundlagen (seit M1)
+
+| Cheat | Was passiert | Test |
 |---|---|---|
 | Teleport, Position setzen | Nicht möglich: Es gibt keine solche Nachricht. Erfundene Nachrichtentypen führen sofort zur Trennung. | `packages/protocol/test`: „lehnt unbekannte Nachrichtentypen ab“; `shard`: „trennt bei jeder kaputten oder erfundenen Nachricht“ |
 | Noclip (durch Wände laufen) | Nicht möglich: Kollision rechnet der Server. Jede Bewegung wird am Ende geprüft, eine Figur kann einen Tick nie in Geometrie beenden. | `packages/sim/test`: „läuft nicht durch Wände“, „gerät auch mit vielen Figuren über lange Zeit nie in Geometrie“ |
@@ -35,9 +40,9 @@ Die Testnamen stehen in Anführungszeichen (lange Namen sind gekürzt). `shard` 
 | Lag-Switch (Pakete sammeln, dann auf einmal senden) | Wirkungslos: Zurückgehaltene Eingaben gelten für vergangene Ticks und verfallen. Es wird nichts nachgeholt. | `shard`: „macht den Lag-Switch wirkungslos“, „simuliert jede Eingabe genau in ihrem Tick“ |
 | Schneller diagonal, Dauerhüpfen, Sprint rückwärts oder seitwärts | Bewegungsregeln liegen in der Server-Simulation. Sprinten geht nur, wenn „vorwärts“ überwiegt (höchstens 45° neben der Blickrichtung). | `packages/sim/test`: „ist diagonal nicht schneller“, „springt etwa einen Meter hoch und nur bei neuem Tastendruck“, „sprintet nur vorwärts“, „bleibt beim Sprinten immer höchstens 45° neben der Blickrichtung“ |
 | Kaputte Nachrichten, unbekannte Felder oder Bits | Strikte Validierung, jeder Formatfehler trennt die Verbindung. Der Decoder wirft bei beliebigen Bytes nur kontrollierte Fehler (Fuzzing). | `packages/protocol/test` (Fuzzing), `shard`, `integration` |
-| Menü-Cheats, die Server-Events auslösen (Ham-Mafia-Typ: „gib Geld“, „spawn Waffe“) | Es gibt kein Event-System, das der Client frei aufrufen kann. Aktionen stammen aus einer festen Liste (in M2 nur „Respawn“) und sind Wünsche, die der Server prüft. Unbekannte Aktionen, Text-Frames und JSON-Befehle trennen die Verbindung. | `shard`: „trennt bei Text-Frames“, „trennt bei einer unbekannten Aktion“, „ändert durch eine Aktion nichts am Zustand der Figur“; `integration`: „trennt bei Text-Frames und bei übergroßen Nachrichten“ |
+| Menü-Cheats, die Server-Events auslösen (Ham-Mafia-Typ: „gib Geld“, „spawn Waffe“) | Es gibt kein Event-System, das der Client frei aufrufen kann. Aktionen stammen aus einer festen Liste (in M2 nur „Respawn“) und sind Wünsche, die genau ein System gegen seinen Zustandsautomaten prüft. Eine Aktion im falschen Zustand bekommt einen Fehlercode (`InvalidState`, `TooEarly`) und eine Telemetrie-Zeile `action_rejected`, ist aber kein Verstoß. Unbekannte Aktionen, Text-Frames und JSON-Befehle trennen die Verbindung. | `shard`: „trennt bei Text-Frames“, „trennt bei einer unbekannten Aktion“, „ändert durch eine Aktion nichts am Zustand der Figur“, „beantwortet eine gültige Aktion mit einem ActionResult und trennt nicht“; `lifecycle`: „lehnt Respawn vor Ablauf der Wartezeit ab und lässt danach sofort einsteigen“; `integration`: „trennt bei Text-Frames und bei übergroßen Nachrichten“, „beantwortet jede Aktion mit einem ActionResult“ |
 | Wiederholte oder alte Nachrichten (Replay) | Tick-Nummern müssen streng aufsteigen. Wiederholungen werden verworfen und gezählt. | `shard`: „verwirft wiederholte Tick-Nummern“ |
-| Flooding | Zeitbudget pro Verbindung. Die größte Client-Nachricht hat 966 Bytes (Vorgabe: höchstens 1.000). Alles Größere lehnt schon der Transport ab. | `shard`: „begrenzt die Nachrichtenrate (Flooding)“; `integration`: „lässt das größte echte Ticket durch den Transport und schneidet bei 966 Bytes ab“ |
+| Flooding | Zeitbudget pro Verbindung. Aktionen haben zusätzlich ein eigenes, kleines Budget: 10 am Stück, danach 5 pro Sekunde. Was darüber liegt, wird verworfen und als Verstoß gezählt. Die größte Client-Nachricht hat 966 Bytes (Vorgabe: höchstens 1.000). Alles Größere lehnt schon der Transport ab. | `shard`: „begrenzt die Nachrichtenrate (Flooding)“, „zählt Aktionen gegen das Zeitbudget: Eine Flut wird verworfen und führt zur Trennung“; `world`: „beantwortet höchstens 10 Aktionen am Stück und danach 5 pro Sekunde“, „trennt bei einer Flut von Aktionen, auch wenn das gemeinsame Budget noch reicht“; `integration`: „lässt das größte echte Ticket durch den Transport und schneidet bei 966 Bytes ab“ |
 | Event-Blocker (Server-Nachrichten unterdrücken) | Bestätigungen stecken in den Eingabe-Frames. Kommt 15 Ticks lang keine neuere Bestätigung, gibt es keine neuen Snapshots mehr, nach 5 Sekunden wird getrennt. Liegen mehr als 45 Ticks unbestätigt, pausiert der Server auch, wenn noch Bestätigungen eintreffen (Leitung, die langsamer abfließt, als er sendet). Mehr leistet das nicht: Eine Bestätigung ist ein Lebenszeichen, kein Beweis, dass der Client den Snapshot gelesen hat. Ein Client kann sie nach der Uhr erraten und fällt damit nicht auf. Als Verstoß zählt nur eine Bestätigung für einen Tick, den der Server noch gar nicht gesendet hat. In M1 hängt nichts davon ab, dass ein Client Server-Nachrichten wirklich sieht. | `shard`: „stoppt Snapshots ohne Bestätigungen“, „wertet Bestätigungen für nie gesendete Snapshots als Verstoß“, „wertet nur Bestätigungen für künftige Ticks als Verstoß“, „bremst eine Leitung, die langsamer abfließt, als der Server sendet“ |
 | Fremde Identität annehmen | Die Identität kommt nur aus einem Ticket, das unser API-Server nach dem Discord-Login signiert. Die User-ID fragt der Server selbst bei Discord ab. Tickets gelten 30 Sekunden und genau einmal. In Produktion nimmt der Game-Server selbst nur Tickets mit Discord-Konto-ID und geprüfter Activity-Instanz an: Tickets des Entwickler-Logins (`dev:...`) und Tickets ohne Instanz lehnt er ab, auch wenn ein falsch konfigurierter API-Server sie mit dem richtigen Geheimnis signiert hat. | `packages/session/test`; `shard`: „lehnt gefälschte, abgelaufene und fremd signierte Tickets ab“, „lehnt ein Ticket ab, das älter als 30 Sekunden ist“, „lässt jedes Ticket nur einmal zu“, „nimmt in Produktion nur Discord-Tickets mit geprüfter Instanz an“; `integration`: „nimmt mit requireDiscordTickets keine Tickets der Entwickler-Anmeldung an“; `apps/api/test`: „nimmt die Identität nur von Discord“ |
 | Produktionsschutz abschalten (`NODE_ENV` fehlt oder ist falsch geschrieben) | Gebaute Server sind immer Produktionsserver: Der Build setzt `NODE_ENV` fest auf `production`. Im Entwicklungsmodus wird `NODE_ENV` ohne Rücksicht auf Groß- und Kleinschreibung gelesen, unbekannte Werte („prod“) brechen den Start ab. | `apps/api/test`: „liest NODE_ENV unabhängig von Schreibweise und lehnt unbekannte Werte ab“, „lässt sich mit NODE_ENV=production gar nicht erst bauen“; `apps/game-server/test/config.test.ts`: „liest NODE_ENV unabhängig von Schreibweise und lehnt unbekannte Werte ab“ |
@@ -45,9 +50,40 @@ Die Testnamen stehen in Anführungszeichen (lange Namen sind gekürzt). `shard` 
 | Anmeldung für alle sperren (stumme Verbindungen ohne Ticket) | Höchstens 64 Verbindungen dürfen auf ihr Hello warten, jede höchstens 5 Sekunden. Sind alle Plätze belegt, verdrängt eine neue Verbindung die, die am längsten wartet. Ein echter Client sendet sein Hello sofort, verdrängt werden also die stummen. Angemeldete Spieler sind nie betroffen. Grenze: Wer mehr als 64 Verbindungen in der Zeit öffnet, die ein ehrliches Hello unterwegs ist, verdrängt auch ehrliche Clients. Dagegen hilft erst das Gateway (Prompt Kapitel 4), das Tickets vor dem Shard prüft. | `shard`: „begrenzt die Zahl wartender Verbindungen und verdrängt dafür die älteste“, „lässt sich durch stumme Verbindungen nicht für neue Spieler sperren“; `integration`: „lässt ehrliche Spieler herein, während ein Angreifer alle Warteplätze besetzt hält“ |
 | Shard zum Absturz bringen (kaputte WebSocket-Frames ohne Ticket) | Jede Verbindung bekommt ihren Fehler-Listener, bevor der Shard sie annimmt oder ablehnt. Ein kaputter Frame beendet nur diese Verbindung. Passiert trotzdem irgendwo ein unbehandelter Fehler, schreibt der Prozess eine Logzeile (`fatal`), trennt alle Spieler mit dem Grund „Shutdown“ und endet mit Code 1. Er läuft nie in unbekanntem Zustand weiter. Den Neustart übernimmt der Supervisor. | `integration`: „übersteht kaputte Frames auf einer Verbindung, die der Shard abgelehnt hat“, „übersteht kaputte Frames, wenn alle Warteplätze von stummen Verbindungen belegt sind“; `apps/game-server/test/main.test.ts`: „trennt bei einer unbehandelten Ausnahme alle Spieler, schreibt eine Zeile und endet mit Code 1“ |
 | Außerhalb von Discord oder in einer fremden Party anmelden | Der API-Server prüft über die Discord-API (Bot-Token), dass die genannte Activity-Instanz existiert und der Spieler darin sitzt. In Produktion lässt sich das nicht abschalten. | `apps/api/test`: „lehnt ab, wenn es die Instanz nicht gibt“, „lehnt ab, wenn der Spieler nicht in der Instanz sitzt“ |
-| Mehrfach-Login mit einem Konto | Ein Konto, eine Figur. Eine neue Anmeldung ersetzt die alte. | `shard`: „ersetzt die alte Verbindung“ |
-| Daten über andere Spieler auslesen | Andere Clients bekommen nur eine Shard-interne ID, einen Spielnamen und das, was man einer Figur ansieht (Position, Blickrichtung, Status, Waffen-Slot, Uniform). Die Seite steht in keinem eigenen Datenfeld: Wer Polizist ist, zeigt nur das Uniform-Bit im Aussehen. Nie die Discord-ID, nie den Discord-Namen, nie Leben, Munition oder Heat. Welche Figuren ein Client überhaupt bekommt, entscheidet eine austauschbare Regel (in M1: alle, ab M3: Fog-of-War). | `shard`: „zeigt andere Spieler mit Namen, aber ohne Konto-ID“, „zeigt anderen die Seite nur am Aussehen, nie als Datenfeld in den Stammdaten“, „überträgt nur, was die Interest-Regel erlaubt“; `packages/protocol/test`: „überträgt in PlayerInfo nur ID und Namen, nie die Seite als Datenfeld“ |
+| Mehrfach-Login mit einem Konto | Ein Konto, eine Figur. Eine zweite Anmeldung trennt die alte Verbindung (`Replaced`) und übernimmt dieselbe Figur mit Leben, Status, Heat und Munition. Es entsteht nie eine zweite Figur, und die Seite bleibt die aus dem ersten Ticket. | `shard`: „ersetzt die alte Verbindung“; `reconnect`: „ersetzt bei einer zweiten Anmeldung die offene Verbindung und übernimmt die Figur“, „wechselt durch eine Neuanmeldung mit einem Ticket der anderen Seite nicht die Seite“; `integration`: „übergibt die Figur auch einer zweiten Anmeldung bei noch offener Verbindung“ |
+| Daten über andere Spieler auslesen | Andere Clients bekommen nur eine Shard-interne ID, einen Spielnamen und das, was man einer Figur ansieht (Position, Blickrichtung, Status, Waffen-Slot, Uniform). Die Seite steht in keinem eigenen Datenfeld: Wer Polizist ist, zeigt nur das Uniform-Bit im Aussehen. Nie die Discord-ID, nie den Discord-Namen, nie Leben, Munition, Feuerstoß-Zähler oder Heat. Ereignisse verraten nicht mehr als der Snapshot: `Shot` geht nur an Zeugen des Schützen, `HitConfirm` nur an den Schützen, `Damage` nur an den Getroffenen und nennt nur die Richtung, nie die Position des Schützen. Welche Figuren ein Client überhaupt bekommt, entscheidet eine austauschbare Regel (in M2: alle, ab M3: Fog-of-War). | `shard`: „zeigt andere Spieler mit Namen, aber ohne Konto-ID“, „zeigt anderen die Seite nur am Aussehen, nie als Datenfeld in den Stammdaten“, „überträgt nur, was die Interest-Regel erlaubt“; `packages/protocol/test`: „überträgt in PlayerInfo nur ID und Namen, nie die Seite als Datenfeld“; `combat`: „schickt Shot an Schützen und Zeugen, HitConfirm nur dem Schützen, Damage nur dem Opfer“; `wanted`: „beginnt bei 0 und steht nur im eigenen Snapshot“; `world`: „gibt Ereignisse an Zeugen nur, wem die Figur auch im Snapshot übertragen wird“ |
 | Server-Code oder Grenzwerte aus dem Client lesen (Dumper) | Server-Pakete dürfen nicht im Client landen: ESLint-Regel, Vite-Plugin und `pnpm check:bundle`. Source-Maps werden nicht ausgeliefert. | `tools/check-client-bundle.mjs` |
+
+### Kampf und Verhaftung (M2)
+
+Der Client sendet für den Kampf nur Tasten (Feuer, Zielen, Nachladen, Interagieren, Ergeben),
+Blickrichtung, gewählten Slot, ein Ziel für „interagieren“, seine Bestätigung und wie weit er
+andere gerade verzögert darstellt. Ob ein Schuss fällt, wohin er geht, was er trifft und was er
+bewirkt, rechnet nur der Server (Prompt 8.3, M2.md 3.4 und 3.5).
+
+| Cheat | Was passiert | Test |
+|---|---|---|
+| Rapid Fire, Makro für Dauerfeuer | Feuerrate, Abklingzeit und das Ziehen der Waffe (12 Ticks nach einem Wechsel) zählt nur der Server. Halbautomatische Waffen brauchen einen neuen Tastendruck: Ein gehaltener Abzug schießt einmal. Ein Wechsel hin und zurück verkürzt weder die Abklingzeit noch den Rückstoß. | `combat`: „schießt nie schneller als die Waffe (Rapid-Fire-Makro, Dauerfeuer)“, „setzt den Rückstoß durch einen Slot-Wechsel nie schneller zurück als durch Warten“; `shard`: „schickt bei gehaltenem Abzug der Pistole genau einen Schuss an Schützen und Zeugen“ |
+| Unendlich Munition, Nachladen überspringen | Magazin, Reserve und Nachladezeit zählt nur der Server. Ohne Patronen fällt kein Schuss. Ein provozierter Rauswurf mit Neuanmeldung füllt nichts auf. | `combat`: „zählt Magazin und Reserve nur auf dem Server und lädt in der Zeit der Waffe nach“, „schießt mit leerem Magazin und leerer Reserve nicht“, „bricht das Nachladen beim Slot-Wechsel ab und braucht Zeit zum Ziehen der Waffe“, „füllt das Magazin nicht durch einen provozierten Rauswurf mit Neuanmeldung auf“ |
+| Fremde Waffe wählen | Nur Slots der eigenen Ladung werden übernommen. Andere sehen die Waffe, die der Server führt. | `combat`: „übernimmt keinen Slot außerhalb der Ladung“; `shard`: „zeigt anderen Blickwinkel, Bodenkontakt, Status und Aussehen, aber keinen Slot außerhalb der Ladung“ |
+| Silent Aim, Treffer behaupten | Es gibt keine Nachricht für Treffer. Der Zielpunkt kommt aus der Kamera, die der Server selbst rechnet, der Schuss geht von der Mündung der Server-Figur. | `combat`: „trifft die Zone, auf die das Fadenkreuz der Server-Kamera zeigt“, „schreibt pro Schuss einen gültigen Datensatz für die Anti-Cheat-Auswertung“ |
+| Schuss durch Wände (Magic Bullet, Wallbang) | Jeder Strahl wird gegen die Geometrie geprüft, das erste Hindernis gewinnt. | `combat`: „lässt keinen Schuss durch eine Wand“ |
+| Mündung in der Wand, über die Schulter aus voller Deckung | Liegt zwischen Brust und Mündung Geometrie, trifft der Schuss diese Wand. Figuren zwischen Kamera und eigener Figur zählen nicht. | `combat`: „lässt keinen Schuss aus einer Mündung, die in der Wand steckt“, „lässt keine Mündung über eine dünne Deckung greifen (Wand zwischen Brust und Mündung)“, „lässt Figuren zwischen Kamera und eigener Figur den Schuss nicht ablenken“ |
+| Backtracking, Fake-Lag | Sicht-Tick = bestätigter Snapshot − 3 Ticks. Der gemeldete Wert gilt nur bis 1 Tick daneben, sonst gilt der Server-Wert und die Abweichung wird gezählt (kein Einzel-Flag). Nie mehr als 12 Ticks (400 ms) zurück: Wer mehr Latenz hat oder vortäuscht, muss vorhalten. | `combat-acceptance`: „gibt einem Backtracking-Client den Server-Wert und zählt die Abweichung“, „deckelt vorgetäuschte Latenz bei 12 Ticks“, „trifft bei 400 ms RTT nicht mehr: höchstens 12 Ticks zurück, wer mehr Latenz hat, hält vor“; `m2-acceptance`: „spult bei 200 ms und 400 ms Verzögerung je Richtung nie weiter als 12 Ticks zurück und trifft nicht mehr“ |
+| No Recoil (Kick nicht anzeigen) | Der Rückstoß ist Teil des Schusses auf dem Server. Ein Client, der den Kick nicht anzeigt, schießt genauso. Ausgleich über Eingaben (Makro) lässt sich nicht verhindern: Jeder Schuss-Datensatz enthält dafür die 8 Blickwinkel davor, ausgewertet ab M7. | `combat-acceptance`: „ergibt mit und ohne angezeigten Kick dieselbe Trefferverteilung (2.000 Schüsse)“; `m2-acceptance`: „trifft mit und ohne angezeigten Kick gleich: Wirkung hängt nur an den Eingaben“ |
+| No Spread (Streuung vorausberechnen) | Die Streuung würfelt der Server mit kryptografischem Zufall. Der Client kennt weder Startwert noch Zähler. Öffentlich ist nur die Größe des Kegels (für das Fadenkreuz). | `combat`: „würfelt die Streuung mit dem Server-Zufall: gleicher Zufall, gleiche Einschläge“; `world`: „bleibt in [0, 1) und int in [0, max), auch kryptografisch“ |
+| Schaden an der eigenen Seite | Keine Wirkung auf die eigene Seite, auch nicht unter Räubern (heiße Beute gibt es erst in M4). | `combat`: „macht keinen Schaden an der eigenen Seite“, „erlaubt nur die Wirkungen aus Kapitel 6“ |
+| Polizei schießt auf Unverdächtige | Polizei wirkt nur ab Heat 1, tödlich erst ab Heat 3 oder gegen jemanden, der in den letzten 30 Sekunden geschossen hat. Darunter wirkt nur der Taser. | `combat`: „lässt die Polizei bei Heat 0 mit keiner Waffe wirken“, „lässt tödliche Polizeischüsse bei Heat 1 und 2 nur wirken, wenn das Ziel geschossen hat“, „betäubt mit dem Taser ab Heat 1 ohne Schaden, auf höchstens 8 m“ |
+| Schaden an Geschützten, Ergebenen, Gefesselten, Toten | lifecycle lehnt den Schaden ab. Der Spawn-Schutz endet beim ersten eigenen Schuss. | `lifecycle`: „schützt Ergebene, Gefesselte und Inhaftierte, nicht aber Betäubte“, „lässt eine geschützte Figur keinen Schaden nehmen, bis sie selbst schießt“; `combat`: „verletzt Ergebene, Gefesselte und Tote nicht und betäubt sie nicht“, „beendet den Spawn-Schutz beim Schießen, Geschützte nehmen keinen Schaden“ |
+| Ergebenen als Kugelschild benutzen | Ergebene und Gefesselte haben keine Trefferzonen: Kugeln fliegen durch („blockiert niemanden“, Prompt Kapitel 6). | `combat`: „lässt einen Ergebenen nicht als Kugelschild für seine Crew dienen“ |
+| Schießen und Handeln ohne Handlungsfähigkeit | Tote, Betäubte, Ergebene, Gefesselte und Inhaftierte schießen nicht, laden nicht nach, legen keine Handschellen an und bewegen sich nicht (neutrale Eingabe, Schwerkraft läuft weiter). | `combat`: „lässt Tote, Betäubte, Ergebene und Gefesselte nicht schießen“; `arrest`: „kann betäubt selbst keine Handschellen anlegen“; `lifecycle`: „bewegt eine betäubte Figur nicht, auch wenn der Client weiter sprintet und springt“ |
+| Handschellen aus der Ferne oder durch Wände | Reichweite (2 m), freie Sicht und Zustand des Ziels gelten in jedem Tick der 2 Sekunden. Jede Lücke beginnt von vorn. | `arrest`: „legt Handschellen bis 2 m an, auf 2,01 m und aus 3 m nicht“, „legt keine Handschellen durch eine Wand an“, „beginnt neu, wenn der Polizist sich entfernt“, „beginnt neu, wenn der Polizist loslässt“ |
+| Handschellen als Räuber, an Handlungsfähigen, an unbekannten Zielen | Die Rolle kommt aus dem Ticket. Nur Betäubte und Ergebene der Crew, nur Ziele, die dem Polizisten übertragen wurden. Zwei Polizisten verhaften nur einmal. | `arrest`: „lässt Räuber keine Handschellen anlegen und Polizisten keine Polizisten fesseln“, „legt einem handlungsfähigen Räuber keine Handschellen an, auch nicht nach Ende der Betäubung“, „legt keine Handschellen an Ziele an, die dem Polizisten nicht übertragen werden“, „ignoriert Ziele, die es nicht gibt, und den Polizisten selbst“, „verhaftet nur einmal, wenn zwei Polizisten gleichzeitig Handschellen anlegen“ |
+| Ergeben als Unverwundbarkeit mitten im Gefecht | Nur mit Heat ab 1, nur wenn ein lebender, verbundener Polizist in höchstens 30 m freie Sicht hat, nicht während Feuer gedrückt ist. Danach nicht abbrechbar und unbeweglich. | `arrest`: „lässt sich nicht nebenbei schießen“, „lehnt Ergeben bei Heat 0 ab, auch für Polizisten“, „lehnt Ergeben ab …“ (ohne Polizist, 31 m, Wand, toter, betäubter oder getrennter Polizist, nur ein Räuber sieht zu), „ist danach nicht abbrechbar, unbeweglich und unverwundbar“ |
+| Polizei per Ergeben orten | Während der 2 Sekunden Halten sendet der Server nichts: Kurzes Antippen verrät nicht, ob ein Polizist zusieht. | `arrest`: „verrät beim Halten nicht, ob ein Polizist zusieht“ |
+| Tod oder Zelle abkürzen | Respawn per Aktion erst nach 60 Sekunden, aus der Zelle gar nicht. Neu anmelden ist kein Respawn. | `lifecycle`: „lehnt Respawn vor Ablauf der Wartezeit ab und lässt danach sofort einsteigen“, „lässt aus der Zelle keinen Respawn per Aktion zu, sondern erst nach der Zellenzeit“, „verkürzt die Wartezeit nach dem Tod nicht“; `reconnect`: „übergibt auch eine tote Figur tot: Neu anmelden ist kein Respawn“ |
+| Flucht per Disconnect oder provoziertem Rauswurf | Nach einem Abbruch bleibt die Figur 60 Sekunden still und angreifbar in der Welt und kann in der Zeit verhaftet werden. Wer zurückkommt, übernimmt sie mit Status, Heat und Munition. Ein Rauswurf wegen Verstoß nimmt die Figur sofort heraus, behält aber die Strafe: Tod, Zelle, Verletzung, Ort im Gefecht. Wer gesucht ist (Heat ab 1), gilt als verhaftet (Prompt Kapitel 9). | `reconnect`: „lässt die Figur nach einem Abbruch 60 Sekunden still und angreifbar in der Welt“, „nimmt eine Figur nach einem Rauswurf wegen Verstoß sofort aus der Welt“; `lifecycle`: „wertet den Rauswurf eines gesuchten Räubers als Verhaftung (Prompt Kapitel 9)“, „bringt Gefesselte und Betäubte in die Zelle statt an den Spawn“, „bringt eine Figur aus dem Gefecht an dieselbe Stelle zurück, nicht an den Spawn“, „heilt eine Verletzung auch ohne Gefecht nicht durch einen Rauswurf“; `wanted`: „behält Heat über einen Reconnect: Neu anmelden wäscht niemanden rein“; `arrest`: „sitzt eine nach Rauswurf wiederhergestellte Zellenstrafe in der Zelle ab“; `m2-acceptance`: „behält Figur, Status, Heat und Munition, wenn die Verbindung binnen 60 s zurückkommt“ |
+| Ereignisse eines Systems als Flut | Höchstens 32 Ereignisse pro Client und Tick, ältere zuerst. Fremde Schuss-Spuren stehen hinten an und verfallen zuerst, eigener Treffer, Schaden und Tod nie wegen fremder Spuren. | `world`: „sendet höchstens 32 Ereignisse pro Client und Tick, ältere zuerst, und zählt den Rest“, „begrenzt den Ereignis-Ausgang der Welt gegen ein System, das in einer Schleife sendet“ |
 
 ## Fehlalarme vermeiden
 
@@ -87,6 +123,12 @@ einem verlorenen Paket hält TCP den ganzen Datenstrom an und liefert danach all
   (1,5 Sekunden) bremst der Server auch bei laufenden Bestätigungen. Auch bei 800 ms Umlaufzeit kommt
   jeder Snapshot an.
 - Verstöße bauen sich mit der Zeit ab (Test: „baut Verstoß-Punkte mit der Zeit wieder ab“).
+- **Ein verworfener Sicht-Tick ist kein Verstoß.** Weicht der gemeldete Sicht-Tick mehr als 1 Tick
+  vom Server-Wert ab, gilt der Server-Wert und die Abweichung wird nur gezählt
+  (`viewTickRejections`, im Schuss-Datensatz stehen beide Werte). Nach TCP-Aussetzern passiert das
+  auch ehrlichen Spielern (Prompt 8.3).
+- **Eine Aktion im falschen Zustand ist kein Verstoß.** Ein Respawn-Klick eine Sekunde zu früh bekommt
+  `TooEarly` und eine Telemetrie-Zeile, sonst nichts.
 
 Der Langzeit-Test `apps/game-server/test/loopback.test.ts` spielt das alles im Zeitraffer durch,
 jeweils über Minuten: 100 ms und 300 ms Umlaufzeit, 600 und 800 ms Umlaufzeit, ein Hänger von zwei
@@ -105,8 +147,18 @@ nur noch einmal pro Minute. Dann greifen die Fristen des Servers (5 Sekunden ohn
 
 ## Telemetrie
 
-Der Shard schreibt jedes relevante Ereignis als JSON-Zeile: `join`, `leave`, `kick`, `violation`
-(mit Art und Punktestand), `auth_failed`, `audit_fail`, `tick_slow`, `tick_skip`. In M7 kommt eine
+Der Shard schreibt jedes relevante Ereignis als JSON-Zeile: `join` (mit `resumed` bei einem
+Reconnect), `disconnect` (Verbindung weg, Figur bleibt), `leave` (Figur verlässt die Welt), `kick`,
+`violation` (mit Art und Punktestand), `auth_failed`, `audit_fail`, `tick_slow`, `tick_skip`, dazu
+seit M2 `death`, `respawn` und `jail` (jeder serverseitige Teleport steht im Protokoll, Prompt 8.4),
+`arrest`, `action_rejected` und `events_dropped`.
+
+**Schuss-Datensätze (M2):** Jeder Schuss erzeugt einen Datensatz aus `packages/anticheat` (Tick,
+Konto, Waffe, Feuerstoß-Zähler, Blickwinkel und die 8 davor, benutzter und gemeldeter Sicht-Tick,
+Trefferzone, Distanz, Eingabegerät). Der Game-Server schreibt sie als JSON-Zeilen mit dem Typ
+`heatrush-shot-v1`, gesammelt im Tick und geschrieben erst danach: nach stdout oder, mit
+`SHOT_LOG=<Datei>`, in eine eigene Datei. Ausgewertet werden sie ab M7 (Rückstoß-Ausgleich,
+Zielwinkel-Sprünge, Sicht-Tick-Abweichungen in Gefechten). In M7 kommt eine
 zweite Senke dazu, die dieselben Ereignisse nach ClickHouse schreibt. Eine verdrängte wartende
 Verbindung erscheint als `kick` mit dem Detail `pending_evicted`. Endet der Prozess wegen eines
 unbehandelten Fehlers, schreibt er vorher eine Zeile vom Typ `fatal` (Art, Meldung, Stack, Tick).
@@ -115,10 +167,20 @@ unbehandelten Fehlers, schreibt er vorher eine Zeile vom Typ `fatal` (Art, Meldu
 physikalisch möglich war. Schlägt das an, liegt ein Fehler im Server vor, kein Cheat. Die Figur bleibt
 dann stehen.
 
-## Was M1 noch nicht kann
+## Was M2 noch nicht kann
 
-- **ESP, Radar, Wallhack:** In M1 bekommt jeder Client alle Spieler. Fog-of-War kommt in M3.
-- **Aimbot, Triggerbot, No Recoil:** Es gibt noch keine Waffen (M2) und keine Verhaltensanalyse (M7).
+- **ESP, Radar, Wallhack:** In M2 bekommt jeder Client alle Spieler. Fog-of-War kommt in M3. Damit
+  ist in M2 auch jeder Zeuge jedes Schusses, und der „Wächter gegen unsichtbaren Schaden“
+  (Prompt 8.4) hat noch nichts zu bewachen.
+- **Aimbot, Triggerbot, Rückstoß-Ausgleich per Makro, Spinbot:** Nicht zu verhindern, nur zu
+  erkennen. Die Schuss-Datensätze dafür werden seit M2 geschrieben, die Auswertung (Suspicion
+  Score) kommt in M7. Zielwinkel-Sprünge und gemeldete Sicht-Tick-Abweichungen werden bisher nur
+  gezählt und aufgezeichnet, nicht geflaggt.
+- **Heat aus fehlender Treffer-Bestätigung ableiten:** `HitConfirm` kommt nur, wenn ein Treffer etwas
+  bewirkt hat. Ein Polizist, der eine Figur sichtbar trifft (`Shot` mit Einschlag an einer Figur) und
+  keine Bestätigung bekommt, weiß damit, dass das Ziel Heat 0 hat (beim Taser) oder unter 3 (bei
+  tödlichen Waffen). Ob die Bestätigung auch für Treffer ohne Wirkung kommen soll, ist eine offene
+  Design-Entscheidung (siehe [`M2.md`](M2.md)).
 - **Ban-System, Reports, Replays:** M7. In M1 gibt es nur die sofortige Trennung der Verbindung. Wer
   getrennt wurde, kann sich sofort neu anmelden.
 - **Geld- und Item-Exploits:** Es gibt noch keine Economy (M4).
@@ -138,8 +200,6 @@ dann stehen.
   Sekunden um mehr als rund 130 ms, kommen einige Eingaben zu früh an, bis die Rückmeldung den Client
   erreicht. Sie verfallen, in der Schonfrist ohne Verstoß, sonst mit wenigen Punkten (weit unter der
   Grenze zur Trennung).
-- **Reconnect ohne Verlust:** Bei Verbindungsabbruch verschwindet die Figur sofort. Die Regel „Figur
-  bleibt 60 Sekunden stehen und ist angreifbar“ kommt mit dem Kampf in M2.
 - **Signierte Proxy-Anfragen:** Discords Proxy kann Anfragen signieren (`X-Signature-Ed25519`). Die
   Prüfung ist noch nicht eingebaut, weil sich nur mit einer echten Discord-Anwendung klären lässt, ob
   die Header auch beim WebSocket-Aufbau ankommen und was genau signiert wird.

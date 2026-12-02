@@ -41,8 +41,18 @@ export function devServerFsAllow(root: string): string[] {
   return CLIENT_SOURCE_DIRS.map((dir) => join(root, dir));
 }
 
-const SERVER_PACKAGES = ['@heatrush/session', '@heatrush/game-server', '@heatrush/api'];
-const SERVER_PATHS = ['/apps/game-server/', '/apps/api/', '/packages/session/'];
+const SERVER_PACKAGES = [
+  '@heatrush/session',
+  '@heatrush/anticheat',
+  '@heatrush/game-server',
+  '@heatrush/api',
+];
+const SERVER_PATHS = [
+  '/apps/game-server/',
+  '/apps/api/',
+  '/packages/session/',
+  '/packages/anticheat/',
+];
 
 function isServerCode(id: string): boolean {
   const normalized = id.replaceAll('\\', '/');

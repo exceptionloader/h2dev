@@ -314,6 +314,31 @@ describe('Eingabe-Frames', () => {
     ]);
   });
 
+  it('nennt dem Abtaster den Tick, für den die Eingabe gilt, auch nach übersprungenen Ticks', () => {
+    // Kosmetische Vorhersagen (eigener Schuss, Rückstoß) ordnen sich damit den Snapshots zu.
+    const rig = createRig();
+    rig.welcome();
+    const asked: number[] = [];
+    const sampler = (tick: number): InputSample => {
+      asked.push(tick);
+      return NEUTRAL;
+    };
+    rig.clock.now += TICK_MS * 3 + 0.01;
+    rig.client.update(rig.clock.now, sampler);
+    // Langer Frame: Die Tick-Nummern dazwischen werden übersprungen, nicht abgetastet.
+    rig.snapshot(WELCOME_TICK + 2);
+    rig.clock.now += TICK_MS * 12;
+    rig.client.update(rig.clock.now, sampler);
+    const sent = rig.socket.inputs().map((input) => input.tick);
+    expect(asked).toEqual(sent);
+    expect(asked.slice(0, 3)).toEqual([
+      FIRST_INPUT_TICK,
+      FIRST_INPUT_TICK + 1,
+      FIRST_INPUT_TICK + 2,
+    ]);
+    expect(asked.at(-1)! - asked[2]!).toBeGreaterThan(asked.length - 3);
+  });
+
   it('bestätigt den letzten Snapshot', () => {
     const rig = createRig();
     rig.welcome();

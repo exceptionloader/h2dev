@@ -23,6 +23,7 @@ import { pitchToRadians, yawToRadians, type RemoteEntity } from '@heatrush/clien
 import type { BoxDef, BoxKind, LevelDef } from '@heatrush/content';
 import { Faction, PlayerStatus, unpackLook } from '@heatrush/protocol';
 import { BODY, HITBOXES, HitZone, MUZZLE, WeaponId, weaponInSlot } from '@heatrush/sim';
+import { CombatEffects } from './effects';
 import { sideOf } from './hud-model';
 
 const KIND_COLORS: Record<BoxKind, Color3> = {
@@ -108,6 +109,8 @@ export interface CameraView {
   z: number;
   yaw: number;
   pitch: number;
+  /** Kippen um die Blickachse (Bildschirmwackeln). Ändert nicht, wohin das Fadenkreuz zeigt. */
+  roll?: number;
 }
 
 /** Wer liefert Namen und die eigene ID? In der Praxis der GameClient. */
@@ -131,6 +134,8 @@ function flatMaterial(scene: Scene, name: string, color: Color3): StandardMateri
 /** Darstellung: Graybox-Level, Spielfiguren und Schulterkamera. Kennt kein Netzwerk. */
 export class GameView {
   readonly engine: Engine;
+  /** Schuss-Spuren, Mündungsfeuer und Einschläge (Platzhalter). */
+  readonly effects: CombatEffects;
   private readonly scene: Scene;
   private readonly camera: TargetCamera;
   private readonly looks: Record<Faction, FactionLook>;
@@ -170,6 +175,7 @@ export class GameView {
     this.camera.maxZ = 500;
 
     this.buildLevel(level);
+    this.effects = new CombatEffects(scene);
     this.looks = {
       // Farbe ist nur das zweite Merkmal. Das erste ist die Form: Mütze und Abzeichen bei der
       // Polizei, Rucksack und Halstuch bei der Crew (siehe createAvatar).
@@ -217,7 +223,7 @@ export class GameView {
     if (camera) {
       this.camera.position.set(camera.x, camera.y, camera.z);
       // Babylon: positive Drehung um X blickt nach unten, Yaw 0 blickt nach +Z.
-      this.camera.rotation.set(-camera.pitch, camera.yaw, 0);
+      this.camera.rotation.set(-camera.pitch, camera.yaw, camera.roll ?? 0);
     }
 
     this.seen.clear();

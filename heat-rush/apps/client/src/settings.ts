@@ -17,7 +17,10 @@ export interface Settings {
   /** Faktor auf die Blickgeschwindigkeit von Maus und Touch. 1 ist der Standard. */
   readonly sensitivity: number;
   readonly textSize: TextSize;
-  /** Wird gespeichert, aber erst mit den Kampf-Effekten ausgewertet. */
+  /**
+   * Wackeln bei eigenen Schüssen und erlittenen Treffern. Der Rückstoß-Kick der Kamera bleibt
+   * auch ohne: Er gehört zum Schuss und zeigt, wohin der nächste geht.
+   */
   readonly screenShake: boolean;
 }
 

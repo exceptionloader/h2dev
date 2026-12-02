@@ -179,6 +179,27 @@ describe('feste Knöpfe', () => {
     expect(touch.source.buttons).toBe(0);
   });
 
+  it('beendet das Zielen beim K. o., damit der Wiedereinstieg ohne Zoom beginnt', () => {
+    const touch = create();
+    touch.pointerDown(1, RIGHT, 300, 'aim');
+    touch.pointerUp(1);
+    touch.reset();
+    // Loslassen allein behält den Schalter (Menü, Fokus), erst das Ende des Lebens nicht.
+    expect(touch.source.buttons).toBe(Button.Aim);
+    touch.releaseAim();
+    expect(touch.source.buttons).toBe(0);
+    expect(touch.isHeld('aim')).toBe(false);
+  });
+
+  it('hält Feuer über viele Ticks (Dauerfeuer), bis der Finger loslässt', () => {
+    // Ob daraus ein Schuss oder Dauerfeuer wird, entscheidet der Server nach der Waffe.
+    const touch = create();
+    touch.pointerDown(1, RIGHT, 300, 'fire');
+    for (let tick = 0; tick < 60; tick++) expect(touch.source.buttons & Button.Fire).not.toBe(0);
+    touch.pointerUp(1);
+    expect(touch.source.buttons & Button.Fire).toBe(0);
+  });
+
   it('zählt jeden Tipp auf "Waffe wechseln" einmal', () => {
     const touch = create();
     touch.pointerDown(1, RIGHT, 100, 'switchWeapon');

@@ -184,9 +184,18 @@ describe('Ehrlicher Client über echten WebSocket', () => {
     expect(Math.abs(seenByA[0]!.z - serverB.z)).toBeLessThan(2);
     expect(seenByA[0]!.z).toBeLessThanOrEqual(serverB.z + 1e-3);
 
+    // Bricht die Verbindung ab, bleibt die Figur für die Reconnect-Frist stehen (M2.md 3.1):
+    // Niemand entkommt per Disconnect. A sieht sie weiter, still an derselben Stelle.
     b.stop();
-    await waitUntil(() => a.client.getRemoteEntities(performance.now()).length === 0);
-    expect(a.client.getName(seenByA[0]!.id)).toBeUndefined();
+    await waitUntil(() => server.shard.getPlayerByUid('200')!.connected === false);
+    await sleep(300);
+    const standing = server.shard.getPlayerByUid('200')!.state;
+    await sleep(300);
+    const later = a.client.getRemoteEntities(performance.now());
+    expect(later.map((entity) => entity.id)).toEqual([seenByA[0]!.id]);
+    expect(later[0]!.z).toBeCloseTo(standing.z, 3);
+    expect(server.shard.getPlayerByUid('200')!.state.z).toBeCloseTo(standing.z, 6);
+    expect(a.client.getName(seenByA[0]!.id)).toBe('Ben');
   });
 
   it('bleibt auch bei ruckelnder Bildrate spielbar (update nur alle 120 ms)', async () => {
@@ -252,10 +261,10 @@ describe('Ehrlicher Client über echten WebSocket', () => {
     const second = a.client.sendAction(ActionKind.Respawn, 7, 9);
     expect([first, second]).toEqual([1, 2]);
     await waitUntil(() => results.length === 2);
-    // Noch verarbeitet kein System Aktionen. Die Antwort kommt trotzdem, und niemand fliegt raus.
+    // Respawn geht nur nach dem Tod. Die Antwort nennt den Grund, und niemand fliegt raus.
     expect(results).toEqual([
-      [1, ActionError.Unsupported],
-      [2, ActionError.Unsupported],
+      [1, ActionError.InvalidState],
+      [2, ActionError.InvalidState],
     ]);
     await sleep(100);
     expect(a.client.status).toBe('playing');
@@ -269,6 +278,61 @@ describe('Ehrlicher Client über echten WebSocket', () => {
     await waitUntil(() => first.client.status === 'closed');
     expect(first.client.cause).toEqual({ kind: 'kicked', reason: KickReason.Replaced });
     await waitUntil(() => second.client.status === 'playing');
+  });
+});
+
+describe('Reconnect über echten WebSocket (M2.md 3.1)', () => {
+  it('übergibt die Figur nach einem Verbindungsabbruch der neuen Verbindung, ohne neuen Spawn', async () => {
+    const first = drive('500', 'Rena');
+    await waitUntil(() => first.client.status === 'playing');
+    first.input = {
+      ...NEUTRAL,
+      moveZ: 127,
+      yaw: quantizeYaw(Math.PI / 2),
+      buttons: Button.Sprint,
+    };
+    await sleep(600);
+    first.input = { ...NEUTRAL };
+    await sleep(300);
+    const playerId = first.client.playerId;
+    // Die Leitung reißt ab, ohne Rauswurf.
+    first.stop();
+    await waitUntil(() => server.shard.getPlayerByUid('500')?.connected === false);
+    expect(server.shard.playerCount).toBe(1);
+    const held = { ...server.shard.getPlayerByUid('500')!.state };
+    expect(held.x).toBeGreaterThan(2);
+    await sleep(200);
+
+    const second = drive('500', 'Rena');
+    await waitUntil(() => second.client.status === 'playing');
+    expect(second.client.resumed).toBe(true);
+    expect(second.client.playerId).toBe(playerId);
+    // Die Figur steht, wo die alte Verbindung sie verlassen hat, nicht am Spawn.
+    expect(second.client.predictedState.x).toBeCloseTo(held.x, 3);
+    expect(second.client.predictedState.z).toBeCloseTo(held.z, 3);
+    await waitUntil(() => second.client.stats.snapshotsReceived > 5);
+    second.input = { ...NEUTRAL, moveZ: 127, yaw: quantizeYaw(Math.PI / 2) };
+    await waitUntil(() => server.shard.getPlayerByUid('500')!.state.x > held.x + 1);
+    expect(server.shard.getPlayerByUid('500')!.connected).toBe(true);
+    expect(server.shard.playerCount).toBe(1);
+    expect(telemetry.violations()).toHaveLength(0);
+  });
+
+  it('übergibt die Figur auch einer zweiten Anmeldung bei noch offener Verbindung', async () => {
+    const first = await RawClient.connect({ url });
+    first.sendHello(ticket('600', 'Ole'));
+    expect(await first.waitFor(() => first.welcome() !== undefined)).toBe(true);
+    const second = await RawClient.connect({ url });
+    second.sendHello(ticket('600', 'Ole'));
+    expect(await second.waitFor(() => second.welcome() !== undefined)).toBe(true);
+    expect(await first.waitForClose()).toBe(true);
+    expect(first.kick()?.reason).toBe(KickReason.Replaced);
+    expect(second.welcome()).toMatchObject({
+      resumed: true,
+      playerId: first.welcome()!.playerId,
+    });
+    expect(server.shard.playerCount).toBe(1);
+    second.close();
   });
 });
 
@@ -312,16 +376,17 @@ describe('Feindliche Clients über echten WebSocket', () => {
     raw.sendHello(ticket('rob', 'Rob', 'crew'), PROTOCOL_VERSION, InputDevice.Gamepad);
     expect(await raw.waitFor(() => raw.welcome() !== undefined)).toBe(true);
     expect(raw.welcome()!.faction).toBe(Faction.Crew);
-    // Ein Cheat-Menü probiert alles durch, was das Protokoll hergibt.
+    // Ein Cheat-Menü probiert alles durch, was das Protokoll hergibt. Aktionen nur so oft, wie
+    // das Zeitbudget für Aktionen am Stück erlaubt (10), sonst verfallen sie ohne Antwort.
     for (let i = 0; i < 20; i++) {
       raw.sendInput({ buttons: 0xff, slot: 3, target: 0xffff, viewDelay: 255 });
-      raw.sendAction({ a: Faction.Police, b: 0xffffffff });
+      if (i % 2 === 0) raw.sendAction({ a: Faction.Police, b: 0xffffffff });
       await sleep(35);
     }
-    expect(await raw.waitFor(() => raw.actionResults().length === 20)).toBe(true);
+    expect(await raw.waitFor(() => raw.actionResults().length === 10)).toBe(true);
     expect(raw.closed).toBe(false);
     expect(server.shard.getPlayerByUid('rob')!.faction).toBe(Faction.Crew);
-    expect(raw.actionResults().every((result) => result.code === ActionError.Unsupported)).toBe(
+    expect(raw.actionResults().every((result) => result.code === ActionError.InvalidState)).toBe(
       true,
     );
     raw.close();
@@ -731,7 +796,7 @@ describe('Transport', () => {
   it('antwortet auf /healthz und lehnt andere Pfade ab', async () => {
     const health = await fetch(`http://127.0.0.1:${server.port}/healthz`);
     expect(health.status).toBe(200);
-    expect(await health.json()).toMatchObject({ ok: true, players: 0 });
+    expect(await health.json()).toMatchObject({ ok: true, players: 0, figures: 0 });
     const other = await fetch(`http://127.0.0.1:${server.port}/admin`);
     expect(other.status).toBe(404);
     await expect(

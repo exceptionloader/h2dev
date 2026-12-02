@@ -1,0 +1,792 @@
+import type { ShotRecord, ShotSink, ViewAngles } from '@heatrush/anticheat';
+import {
+  Button,
+  EventType,
+  Faction,
+  PlayerStatus,
+  SelfFlag,
+  ShotImpact,
+  TICK_RATE,
+  VIEW_DELAY_UNITS_PER_TICK,
+  packLook,
+  type PlayerEntity,
+  type SelfState,
+  type ShotEvent,
+} from '@heatrush/protocol';
+import {
+  CAMERA,
+  MAX_BURST,
+  MAX_WEAPON_RANGE,
+  applyAngles,
+  cameraPosition,
+  chestPosition,
+  damageAt,
+  deviate,
+  muzzlePosition,
+  nextBurst,
+  rayVsCharacter,
+  recoilOffset,
+  spreadAngle,
+  viewDirection,
+  weaponInSlot,
+  type HitZone,
+  type Vec3,
+  type WeaponDef,
+} from '@heatrush/sim';
+import type { OutgoingEvent } from '../net/events';
+import type { Player } from '../world/player';
+import type { World } from '../world/world';
+import { PoseHistory, type Pose } from './history';
+import type { LifecycleSystem } from './lifecycle';
+import type { LeaveReason, System } from './system';
+import type { WantedSystem } from './wanted';
+
+/** Interpolationsverzögerung der Clients: 100 ms (Prompt 9). */
+export const VIEW_INTERPOLATION_TICKS = 3;
+/** So weit darf der gemeldete Sicht-Tick vom Server-Wert abweichen (Prompt 8.3). */
+export const VIEW_TOLERANCE_TICKS = 1;
+/**
+ * Harte Grenze der Rückspulzeit: 12 Ticks (400 ms) = 200 ms RTT + 100 ms Interpolation +
+ * 2 Ticks Eingabe-Puffer + 1 Tick Rundung (Prompt 8.3). Wer mehr Latenz hat, muss vorhalten.
+ */
+export const MAX_REWIND_TICKS = 12;
+/**
+ * Waffe ziehen nach einem Slot-Wechsel. So lang wie die längste Erholzeit einer Waffe, die
+ * einen Feuerstoß aufbaut (Pistole): Ein Wechsel hin und zurück setzt den Rückstoß also nie
+ * schneller zurück als einfaches Warten, und er verkürzt nie die Abklingzeit der Waffe davor.
+ */
+export const DRAW_TICKS = 12;
+/** So viele Blickwinkel vor dem Schuss stehen im Schuss-Datensatz (ShotRecord). */
+export const ANGLE_HISTORY = 8;
+
+/** Mittelpunkt und Radius einer Kugel, die alle Trefferzonen bei jeder Drehung enthält. */
+const BODY_CENTER_Y = 0.9;
+const BODY_RADIUS = 1;
+/** Kürzer ist keine Richtung (Zielpunkt liegt auf der Mündung). */
+const MIN_AIM_LENGTH = 1e-6;
+/** Obergrenze des Zählers, damit er nie überläuft. Jede Erholzeit ist viel kürzer. */
+const MAX_TICKS_SINCE_SHOT = 1 << 20;
+/**
+ * Status ohne Körper: Kugeln fliegen durch. Ergebene und Gefesselte "blockieren niemanden"
+ * (Prompt Kapitel 6). Sonst wäre ein ergebener Räuber, den die Polizei nicht verletzen darf, ein
+ * Kugelschild für seine Crew.
+ */
+const NO_BODY: ReadonlySet<PlayerStatus> = new Set([
+  PlayerStatus.Dead,
+  PlayerStatus.Surrendered,
+  PlayerStatus.Cuffed,
+  PlayerStatus.Jailed,
+]);
+/** Protokoll-Einheiten pro Bogenmaß (65536 = 2π). */
+const UNITS_PER_RADIAN = 32768 / Math.PI;
+
+/** Munition eines Slots. */
+export interface SlotAmmo {
+  /** Patronen im Magazin. */
+  ammo: number;
+  /** Patronen außerhalb des Magazins. */
+  reserve: number;
+}
+
+export interface CombatState {
+  /** Munition pro Slot der eigenen Ladung (Index = Slot aus LOADOUTS). */
+  slots: SlotAmmo[];
+  /** Aktiver Slot. Liegt immer in der Ladung: Ein Wunsch außerhalb wird nicht übernommen. */
+  slot: number;
+  /** Ticks bis zum nächsten möglichen Schuss (Feuerrate, Waffe ziehen). */
+  cooldownTicks: number;
+  /** Verbleibende Ticks des Nachladens, 0 = lädt nicht. */
+  reloadTicks: number;
+  /** Schüsse im laufenden Feuerstoß (bestimmt Rückstoß und Streuung des nächsten Schusses). */
+  burst: number;
+  ticksSinceShot: number;
+  /**
+   * Fire ist seit dem letzten Schuss ununterbrochen gedrückt. Halbautomatische Waffen schießen
+   * erst wieder nach dem Loslassen: ein Tastendruck, höchstens ein Schuss.
+   */
+  fireHeld: boolean;
+  /** Blickwinkel der letzten Ticks aus der Eingabe (Ring), ältester bei recentNext. */
+  readonly recentYaw: Uint16Array;
+  readonly recentPitch: Int16Array;
+  recentCount: number;
+  recentNext: number;
+  /** Abgegebene Schüsse seit dem Einstieg. */
+  shotsFired: number;
+  /**
+   * Schüsse, bei denen der gemeldete Sicht-Tick mehr als 1 Tick vom Server-Wert abwich und
+   * verworfen wurde. Kein Einzel-Flag, ein schwaches Signal für M7 (Prompt 8.3).
+   */
+  viewTickRejections: number;
+}
+
+declare module '../world/player' {
+  interface PlayerComponents {
+    combat: CombatState;
+  }
+}
+
+/**
+ * Was ein Treffer nach den Regeln aus Prompt Kapitel 6 bewirken darf (vom Server erzwungen).
+ * - none: kein Schaden, keine Betäubung (eigene Seite, Polizei gegen Heat 0, ...)
+ * - damage: Lebenspunkte abziehen
+ * - stun: betäuben (Taser)
+ */
+export type HitEffect = 'none' | 'damage' | 'stun';
+
+/**
+ * Regeln für Treffer zwischen Seiten. Ob das Ziel gerade Schaden nehmen kann (Spawn-Schutz,
+ * ergeben, gefesselt, tot), prüft danach lifecycle.
+ *
+ * @param targetHeat Heat des Ziels
+ * @param targetShotRecently Ziel hat in den letzten 30 Sekunden selbst geschossen
+ */
+export function hitEffect(
+  weapon: WeaponDef,
+  shooter: Faction,
+  target: Faction,
+  targetHeat: number,
+  targetShotRecently: boolean,
+): HitEffect {
+  // Keine Wirkung auf die eigene Seite. Für Räuber untereinander gilt das in M2 immer: Angreifbar
+  // wären nur Träger heißer Ware (Prompt Kapitel 3), und Beute gibt es erst ab M4.
+  if (shooter === target) return 'none';
+  const effect: HitEffect = weapon.stunTicks > 0 ? 'stun' : 'damage';
+  if (shooter !== Faction.Police) return effect;
+  // Polizei wirkt nur auf Gesuchte (Heat ab 1). Tödlich erst ab Heat 3 oder gegen jemanden, der
+  // in den letzten 30 Sekunden selbst geschossen hat. Darunter wirkt nur der Taser.
+  if (targetHeat < 1) return 'none';
+  if (weapon.lethal && targetHeat < 3 && !targetShotRecently) return 'none';
+  return effect;
+}
+
+/** Eine Figur, zurückgespult auf den Sicht-Tick des Schützen. */
+interface Body extends Pose {
+  player: Player;
+}
+
+/** Ein Strahl eines Schusses (Schrot: mehrere). */
+interface Pellet {
+  ex: number;
+  ey: number;
+  ez: number;
+  /** Richtung des Strahls (für die Richtung im Damage-Ereignis). */
+  dx: number;
+  dy: number;
+  dz: number;
+  impact: ShotImpact;
+  target: Player | null;
+  zone: HitZone | 0;
+  /** Mündung bis Einschlag in Metern, 0 ohne Einschlag. */
+  distance: number;
+}
+
+/** Ein Schuss dieses Ticks, berechnet gegen die zurückgespulte Welt, noch ohne Wirkung. */
+interface ShotPlan {
+  shooter: Player;
+  weapon: WeaponDef;
+  /** Feuerstoß-Zähler vor dem Schuss. */
+  burst: number;
+  viewTick: number;
+  reportedViewTick: number;
+  /** Blickwinkel der Ticks vor dem Schuss, ältester zuerst. */
+  previousAngles: ViewAngles[];
+  muzzle: Vec3;
+  pellets: Pellet[];
+}
+
+/** Sammelt die Wirkung eines Schusses auf ein Ziel (Schrot: mehrere Kugeln). */
+interface TargetHits {
+  target: Player;
+  damage: number;
+  zone: HitZone;
+  pellet: Pellet;
+}
+
+/** Verwirft Schuss-Datensätze (Standard, bis der Server eine Senke einträgt). */
+const DISCARD_SHOTS: ShotSink = { record: () => undefined };
+
+export interface CombatOptions {
+  /** Senke für Schuss-Datensätze (packages/anticheat). Standard: verwerfen. */
+  shots?: ShotSink;
+}
+
+/**
+ * Kampf (M2.md 3.4, Prompt 8.3). Besitzt player.comp.combat und die Positions-Historie aller
+ * Figuren. Der Client sendet nur Tasten, Blickrichtung, Slot und seine Bestätigung. Feuerrate,
+ * Munition, Nachladen, Rückstoß, Streuung, Sicht-Tick, Treffer und Schaden bestimmt nur der
+ * Server.
+ *
+ * Ablauf pro Tick: Historie festhalten, dann für jede Figur Waffe, Nachladen und Schuss
+ * berechnen (gegen die zurückgespulte Welt), dann erst die Wirkung aller Schüsse anwenden. So
+ * entscheidet nicht die Reihenfolge der Spieler, wer in einem gleichzeitigen Schusswechsel
+ * zuerst trifft: Beide Schüsse fallen.
+ */
+export class CombatSystem implements System {
+  readonly name = 'combat';
+  /** Hitbox-Historie über 15 Ticks (Prompt 8.3). */
+  readonly history = new PoseHistory();
+  /** Verworfene Sicht-Ticks aller Spieler (siehe CombatState.viewTickRejections). */
+  viewTickRejections = 0;
+  private world!: World;
+  private lifecycle!: LifecycleSystem;
+  private wanted!: WantedSystem;
+  private shotSink: ShotSink;
+  /**
+   * Munition von Figuren, die wegen eines Verstoßes entfernt wurden, nach Konto. Sonst wäre ein
+   * provozierter Rauswurf mit sofortiger Neuanmeldung ein Nachladen ohne Wartezeit.
+   */
+  private readonly carried = new Map<string, { slots: SlotAmmo[]; untilTick: number }>();
+  private readonly plans: ShotPlan[] = [];
+  /** Shot-Ereignisse für Zeugen, gesendet nach allen persönlichen Ereignissen des Ticks. */
+  private readonly witnessShots: OutgoingEvent[] = [];
+  private readonly bodies: Body[] = [];
+  private bodyCount = 0;
+  private readonly rayOrigin = { x: 0, y: 0, z: 0 };
+  private readonly rayDir = { x: 0, y: 0, z: 0 };
+
+  constructor(options: CombatOptions = {}) {
+    this.shotSink = options.shots ?? DISCARD_SHOTS;
+  }
+
+  /** Tauscht die Senke für Schuss-Datensätze (Server-Start, Tests). */
+  setShotSink(sink: ShotSink): void {
+    this.shotSink = sink;
+  }
+
+  init(world: World): void {
+    this.world = world;
+    this.lifecycle = world.system<LifecycleSystem>('lifecycle');
+    this.wanted = world.system<WantedSystem>('wanted');
+  }
+
+  onJoin(player: Player, resumed: boolean): void {
+    if (resumed) return;
+    player.comp.combat = {
+      slots: fullAmmo(player),
+      slot: 0,
+      cooldownTicks: 0,
+      reloadTicks: 0,
+      burst: 0,
+      ticksSinceShot: MAX_TICKS_SINCE_SHOT,
+      fireHeld: false,
+      recentYaw: new Uint16Array(ANGLE_HISTORY),
+      recentPitch: new Int16Array(ANGLE_HISTORY),
+      recentCount: 0,
+      recentNext: 0,
+      shotsFired: 0,
+      viewTickRejections: 0,
+    };
+    const carried = this.carried.get(player.uid);
+    if (!carried) return;
+    this.carried.delete(player.uid);
+    if (carried.untilTick <= this.world.tick) return;
+    const slots = player.comp.combat.slots;
+    carried.slots.forEach((saved, i) => {
+      const slot = slots[i];
+      if (!slot) return;
+      slot.ammo = Math.min(slot.ammo, saved.ammo);
+      slot.reserve = Math.min(slot.reserve, saved.reserve);
+    });
+  }
+
+  onLeave(player: Player, reason: LeaveReason): void {
+    this.history.forget(player.id);
+    if (reason !== 'kicked') return;
+    this.carried.set(player.uid, {
+      slots: player.comp.combat.slots.map((slot) => ({ ...slot })),
+      untilTick: this.world.tick + this.world.limits.reconnectHoldTicks,
+    });
+  }
+
+  /** Nach Tod und Zelle: volle Munition, kein Feuerstoß, kein Nachladen. */
+  onRespawn(player: Player): void {
+    const combat = player.comp.combat;
+    this.refill(player);
+    combat.cooldownTicks = 0;
+    combat.reloadTicks = 0;
+    combat.burst = 0;
+    combat.ticksSinceShot = MAX_TICKS_SINCE_SHOT;
+  }
+
+  tick(tick: number): void {
+    const world = this.world;
+    // 1. Historie: die Posen dieses Ticks, wie sie gleich im Snapshot stehen.
+    for (const player of world.players.values()) {
+      const present = !NO_BODY.has(player.comp.life.status);
+      this.history.record(tick, player.id, player.state, player.yaw, present);
+    }
+    // 2. Waffen und Schüsse, noch ohne Wirkung.
+    const plans = this.plans;
+    plans.length = 0;
+    for (const player of world.players.values()) {
+      const plan = this.updatePlayer(player, tick);
+      if (plan) plans.push(plan);
+    }
+    // 3. Wirkung aller Schüsse dieses Ticks.
+    for (const plan of plans) this.resolve(plan, tick);
+    plans.length = 0;
+    // Pro Client gehen höchstens 32 Ereignisse raus, ältere zuerst. Fremde Schüsse kommen
+    // deshalb zuletzt: In einem großen Gefecht verfällt eher eine fremde Schuss-Spur als der
+    // eigene Treffer, der eigene Schaden oder ein Tod.
+    for (const event of this.witnessShots) world.emit(event);
+    this.witnessShots.length = 0;
+    if (this.carried.size > 0 && tick % TICK_RATE === 0) {
+      for (const [uid, entry] of this.carried) {
+        if (entry.untilTick <= tick) this.carried.delete(uid);
+      }
+    }
+  }
+
+  writeSelf(player: Player, out: SelfState): void {
+    const combat = player.comp.combat;
+    const slot = combat.slots[combat.slot];
+    out.slot = combat.slot;
+    out.ammo = slot?.ammo ?? 0;
+    out.reserve = Math.min(0xffff, slot?.reserve ?? 0);
+    out.burst = Math.min(MAX_BURST, combat.burst);
+    if (combat.reloadTicks > 0) out.flags |= SelfFlag.Reloading;
+  }
+
+  writeEntity(_viewer: Player, target: Player, out: PlayerEntity): void {
+    // Andere sehen die Waffe, die der Server führt, nicht den Wunsch aus der Eingabe.
+    out.look = packLook(target.comp.combat.slot, target.faction);
+  }
+
+  // -------------------------------------------------------------------------
+  // Abfragen und Änderungen für andere Systeme
+  // -------------------------------------------------------------------------
+
+  /** Die Waffe im aktiven Slot. */
+  weaponOf(player: Player): WeaponDef {
+    const weapon = weaponInSlot(player.side, player.comp.combat.slot);
+    if (!weapon) throw new Error(`Slot ${player.comp.combat.slot} ohne Waffe`);
+    return weapon;
+  }
+
+  isReloading(player: Player): boolean {
+    return player.comp.combat.reloadTicks > 0;
+  }
+
+  /** Volle Munition in allen Slots (Respawn, später Ausrüsten zwischen den Einsätzen). */
+  refill(player: Player): void {
+    const full = fullAmmo(player);
+    const slots = player.comp.combat.slots;
+    full.forEach((slot, i) => {
+      slots[i] = slot;
+    });
+    slots.length = full.length;
+  }
+
+  // -------------------------------------------------------------------------
+  // Pro Figur und Tick
+  // -------------------------------------------------------------------------
+
+  private updatePlayer(player: Player, tick: number): ShotPlan | null {
+    const combat = player.comp.combat;
+    const input = player.input;
+    const fire = (input.buttons & Button.Fire) !== 0;
+    if (combat.cooldownTicks > 0) combat.cooldownTicks--;
+    if (combat.ticksSinceShot < MAX_TICKS_SINCE_SHOT) combat.ticksSinceShot++;
+    let weapon = this.weaponOf(player);
+    combat.burst = nextBurst(weapon, combat.burst, combat.ticksSinceShot, false);
+    let plan: ShotPlan | null = null;
+
+    if (player.comp.life.status === PlayerStatus.Alive) {
+      // 1. Slot-Wechsel. Nur Slots der eigenen Ladung, alles andere bleibt ein Wunsch.
+      if (input.slot !== combat.slot) {
+        const next = weaponInSlot(player.side, input.slot);
+        if (next) {
+          combat.slot = input.slot;
+          combat.reloadTicks = 0;
+          combat.cooldownTicks = Math.max(combat.cooldownTicks, DRAW_TICKS);
+          combat.burst = 0;
+          weapon = next;
+        }
+      }
+      const ammo = combat.slots[combat.slot]!;
+      // 2. Nachladen.
+      if (combat.reloadTicks > 0) {
+        combat.reloadTicks--;
+        if (combat.reloadTicks === 0) {
+          const moved = Math.min(weapon.magazine - ammo.ammo, ammo.reserve);
+          ammo.ammo += moved;
+          ammo.reserve -= moved;
+        }
+      } else if (
+        (input.buttons & Button.Reload) !== 0 &&
+        ammo.ammo < weapon.magazine &&
+        ammo.reserve > 0
+      ) {
+        combat.reloadTicks = weapon.reloadTicks;
+      }
+      // 3. Schuss.
+      const trigger = fire && (weapon.automatic || !combat.fireHeld);
+      if (trigger && combat.reloadTicks === 0 && combat.cooldownTicks === 0) {
+        if (ammo.ammo > 0) {
+          plan = this.fire(player, weapon, tick);
+          ammo.ammo--;
+        } else if (ammo.reserve > 0) {
+          // Leeres Magazin: Der Abzug lädt nach, statt nichts zu tun.
+          combat.reloadTicks = weapon.reloadTicks;
+        }
+      }
+    } else {
+      // Tot, betäubt, ergeben, gefesselt, in der Zelle: keine Waffe, kein Nachladen.
+      combat.reloadTicks = 0;
+    }
+    if (!fire) combat.fireHeld = false;
+    this.rememberAngles(combat, input.yaw, input.pitch);
+    return plan;
+  }
+
+  private rememberAngles(combat: CombatState, yaw: number, pitch: number): void {
+    combat.recentYaw[combat.recentNext] = yaw;
+    combat.recentPitch[combat.recentNext] = pitch;
+    combat.recentNext = (combat.recentNext + 1) % ANGLE_HISTORY;
+    if (combat.recentCount < ANGLE_HISTORY) combat.recentCount++;
+  }
+
+  private previousAngles(combat: CombatState): ViewAngles[] {
+    const angles: ViewAngles[] = [];
+    const start = (combat.recentNext - combat.recentCount + ANGLE_HISTORY) % ANGLE_HISTORY;
+    for (let i = 0; i < combat.recentCount; i++) {
+      const index = (start + i) % ANGLE_HISTORY;
+      angles.push({ yaw: combat.recentYaw[index]!, pitch: combat.recentPitch[index]! });
+    }
+    return angles;
+  }
+
+  /**
+   * Sicht-Tick (Prompt 8.3): Server-Wert = bestätigter Snapshot − 3 Ticks. Der gemeldete Wert
+   * gilt nur, wenn er höchstens 1 Tick davon abweicht. Nie älter als tick − 12, nie neuer als
+   * der laufende Tick.
+   */
+  private viewTickOf(player: Player, tick: number): { used: number; reported: number } {
+    const input = player.input;
+    const serverView = input.ackTick - VIEW_INTERPOLATION_TICKS;
+    const reported = input.ackTick - input.viewDelay / VIEW_DELAY_UNITS_PER_TICK;
+    let used = reported;
+    if (Math.abs(reported - serverView) > VIEW_TOLERANCE_TICKS) {
+      used = serverView;
+      player.comp.combat.viewTickRejections++;
+      this.viewTickRejections++;
+    }
+    used = Math.min(tick, Math.max(tick - MAX_REWIND_TICKS, used, 0));
+    return { used, reported };
+  }
+
+  /** Berechnet einen Schuss gegen die zurückgespulte Welt. Wirkung erst in resolve(). */
+  private fire(shooter: Player, weapon: WeaponDef, tick: number): ShotPlan {
+    const combat = shooter.comp.combat;
+    const world = this.world;
+    const sim = world.sim;
+    const input = shooter.input;
+    const burst = combat.burst;
+    combat.burst = nextBurst(weapon, burst, combat.ticksSinceShot, true);
+    combat.ticksSinceShot = 0;
+    combat.cooldownTicks = weapon.fireIntervalTicks;
+    combat.fireHeld = true;
+    combat.shotsFired++;
+    // Wer schießt, verliert den Spawn-Schutz und gilt als "hat geschossen" (Heat).
+    this.lifecycle.breakProtection(shooter);
+    this.wanted.onShot(shooter, weapon.lethal);
+
+    const view = this.viewTickOf(shooter, tick);
+    this.collectBodies(shooter, view.used);
+
+    // Zielpunkt: Strahl von der Kamera, die der Server selbst rechnet, durch das Fadenkreuz.
+    // Der Rückstoß ist Teil des Schusses und verschiebt Kamera und Fadenkreuz.
+    const recoil = recoilOffset(weapon, burst);
+    const aim = applyAngles(input.yaw, input.pitch, recoil.yaw, recoil.pitch);
+    const aiming = (input.buttons & Button.Aim) !== 0;
+    const feet = shooter.state;
+    const camera = cameraPosition(sim, feet, aim.yaw, aim.pitch, aiming);
+    const look = viewDirection(aim.yaw, aim.pitch);
+    // Was näher an der Kamera liegt als die eigene Figur, zählt nicht.
+    const skip = Math.max(
+      0,
+      (feet.x - camera.x) * look.x +
+        (feet.y + CAMERA.pivotHeight - camera.y) * look.y +
+        (feet.z - camera.z) * look.z,
+    );
+    const sx = camera.x + look.x * skip;
+    const sy = camera.y + look.y * skip;
+    const sz = camera.z + look.z * skip;
+    const wall = sim.raycast(sx, sy, sz, look.x, look.y, look.z, MAX_WEAPON_RANGE);
+    let aimDistance = wall ? wall.distance : MAX_WEAPON_RANGE;
+    const aimBody = this.nearestBody(sx, sy, sz, look.x, look.y, look.z, aimDistance);
+    if (aimBody) aimDistance = aimBody.distance;
+    const aimX = sx + look.x * aimDistance;
+    const aimY = sy + look.y * aimDistance;
+    const aimZ = sz + look.z * aimDistance;
+
+    const muzzle = muzzlePosition(feet, shooter.yaw);
+    const plan: ShotPlan = {
+      shooter,
+      weapon,
+      burst,
+      viewTick: view.used,
+      reportedViewTick: view.reported,
+      // Der Blickwinkel dieses Ticks kommt erst nach dem Schuss in den Ring.
+      previousAngles: this.previousAngles(combat),
+      muzzle,
+      pellets: [],
+    };
+
+    // Liegt zwischen Brust und Mündung Geometrie (Figur steht an der Wand), trifft der Schuss
+    // diese Wand. So steckt niemand die Mündung durch eine Wand.
+    const chest = chestPosition(feet);
+    const cx = muzzle.x - chest.x;
+    const cy = muzzle.y - chest.y;
+    const cz = muzzle.z - chest.z;
+    const reach = Math.sqrt(cx * cx + cy * cy + cz * cz);
+    const blocked = sim.raycast(chest.x, chest.y, chest.z, cx, cy, cz, reach);
+    if (blocked) {
+      const t = blocked.distance / reach;
+      plan.pellets.push({
+        ex: chest.x + cx * t,
+        ey: chest.y + cy * t,
+        ez: chest.z + cz * t,
+        dx: cx / reach,
+        dy: cy / reach,
+        dz: cz / reach,
+        impact: ShotImpact.World,
+        target: null,
+        zone: 0,
+        distance: 0,
+      });
+      return plan;
+    }
+
+    // Schuss von der Mündung zum Zielpunkt, je Strahl um die geheime Streuung verdreht.
+    let ax = aimX - muzzle.x;
+    let ay = aimY - muzzle.y;
+    let az = aimZ - muzzle.z;
+    if (ax * ax + ay * ay + az * az < MIN_AIM_LENGTH * MIN_AIM_LENGTH) {
+      ax = look.x;
+      ay = look.y;
+      az = look.z;
+    }
+    const spread = spreadAngle(weapon, burst);
+    const range = weapon.range;
+    for (let i = 0; i < weapon.pellets; i++) {
+      // Zwei Zahlen aus dem Server-Zufall. Kein Client kennt sie vor dem Schuss.
+      const dir = deviate(
+        { x: ax, y: ay, z: az },
+        spread,
+        world.random.next(),
+        world.random.next(),
+      );
+      const hit = sim.raycast(muzzle.x, muzzle.y, muzzle.z, dir.x, dir.y, dir.z, range);
+      let distance = hit ? hit.distance : range;
+      let impact: ShotImpact = hit ? ShotImpact.World : ShotImpact.None;
+      let target: Player | null = null;
+      let zone: HitZone | 0 = 0;
+      const body = this.nearestBody(muzzle.x, muzzle.y, muzzle.z, dir.x, dir.y, dir.z, distance);
+      if (body) {
+        distance = body.distance;
+        impact = ShotImpact.Character;
+        target = body.player;
+        zone = body.zone;
+      }
+      plan.pellets.push({
+        ex: muzzle.x + dir.x * distance,
+        ey: muzzle.y + dir.y * distance,
+        ez: muzzle.z + dir.z * distance,
+        dx: dir.x,
+        dy: dir.y,
+        dz: dir.z,
+        impact,
+        target,
+        zone,
+        distance: impact === ShotImpact.None ? 0 : distance,
+      });
+    }
+    return plan;
+  }
+
+  /** Alle anderen Figuren mit Körper, zurückgespult auf viewTick. */
+  private collectBodies(shooter: Player, viewTick: number): void {
+    let count = 0;
+    for (const other of this.world.players.values()) {
+      if (other === shooter) continue;
+      let body = this.bodies[count];
+      if (!body) {
+        body = { player: other, x: 0, y: 0, z: 0, yaw: 0 };
+        this.bodies[count] = body;
+      }
+      if (!this.history.sample(other.id, viewTick, body)) continue;
+      body.player = other;
+      count++;
+    }
+    this.bodyCount = count;
+  }
+
+  /** Nächste zurückgespulte Figur auf dem Strahl bis maxDistance (einschließlich). */
+  private nearestBody(
+    ox: number,
+    oy: number,
+    oz: number,
+    dx: number,
+    dy: number,
+    dz: number,
+    maxDistance: number,
+  ): { player: Player; zone: HitZone; distance: number } | null {
+    const origin = this.rayOrigin;
+    origin.x = ox;
+    origin.y = oy;
+    origin.z = oz;
+    const dir = this.rayDir;
+    dir.x = dx;
+    dir.y = dy;
+    dir.z = dz;
+    let best: { player: Player; zone: HitZone; distance: number } | null = null;
+    let limit = maxDistance;
+    for (let i = 0; i < this.bodyCount; i++) {
+      const body = this.bodies[i]!;
+      // Grobprüfung: Liegt die Kugel um die Figur weiter von der Strecke weg, trifft nichts.
+      const px = body.x - ox;
+      const py = body.y + BODY_CENTER_Y - oy;
+      const pz = body.z - oz;
+      const t = Math.max(0, Math.min(limit, px * dx + py * dy + pz * dz));
+      const qx = px - dx * t;
+      const qy = py - dy * t;
+      const qz = pz - dz * t;
+      if (qx * qx + qy * qy + qz * qz > BODY_RADIUS * BODY_RADIUS) continue;
+      const hit = rayVsCharacter(origin, dir, body, body.yaw, limit);
+      if (!hit || (best !== null && hit.distance >= limit)) continue;
+      best = { player: body.player, zone: hit.zone, distance: hit.distance };
+      limit = hit.distance;
+    }
+    return best;
+  }
+
+  // -------------------------------------------------------------------------
+  // Wirkung
+  // -------------------------------------------------------------------------
+
+  private resolve(plan: ShotPlan, tick: number): void {
+    const { shooter, weapon, muzzle } = plan;
+    const world = this.world;
+
+    // Ereignis Shot: an den Schützen jeder Strahl mit seinem echten Einschlag, an die Zeugen
+    // einer pro Schuss (der erste, der eine Figur trifft). Das spart Platz im Ereignis-Paket.
+    let shown = plan.pellets[0]!;
+    for (const pellet of plan.pellets) {
+      world.emit({
+        event: shotEvent(shooter, weapon, muzzle, pellet),
+        to: { kind: 'player', id: shooter.id },
+      });
+      if (shown.impact !== ShotImpact.Character && pellet.impact === ShotImpact.Character) {
+        shown = pellet;
+      }
+    }
+    this.witnessShots.push({
+      event: shotEvent(shooter, weapon, muzzle, shown),
+      to: { kind: 'witnesses', of: [shooter.id] },
+    });
+
+    // Treffer pro Ziel zusammenfassen (Schrot: mehrere Kugeln, ein Ereignis pro Ziel).
+    const hits: TargetHits[] = [];
+    for (const pellet of plan.pellets) {
+      const target = pellet.target;
+      if (!target || pellet.zone === 0) continue;
+      const damage = damageAt(weapon, pellet.zone, pellet.distance);
+      const entry = hits.find((candidate) => candidate.target === target);
+      if (entry) {
+        entry.damage += damage;
+        if (pellet.zone < entry.zone) entry.zone = pellet.zone;
+      } else {
+        hits.push({ target, damage, zone: pellet.zone, pellet });
+      }
+    }
+
+    for (const hit of hits) {
+      const target = hit.target;
+      // Wer einen Polizisten trifft, ist gesucht, auch wenn der Treffer nichts bewirkt.
+      this.wanted.onHit(shooter, target);
+      const effect = hitEffect(
+        weapon,
+        shooter.faction,
+        target.faction,
+        this.wanted.heatOf(target),
+        this.wanted.shotRecently(target),
+      );
+      if (effect === 'none') continue;
+      const fromYaw = yawFrom(hit.pellet);
+      if (effect === 'stun') {
+        if (!this.lifecycle.canTakeDamage(target)) continue;
+        if (!this.lifecycle.stun(target, weapon.stunTicks)) continue;
+        this.confirm(shooter, target, hit.zone, false, 0, fromYaw);
+        continue;
+      }
+      const result = this.lifecycle.applyDamage(target, hit.damage, shooter);
+      if (result.applied <= 0) continue;
+      this.confirm(shooter, target, hit.zone, result.killed, result.applied, fromYaw);
+    }
+
+    const record: ShotRecord = {
+      tick,
+      shooter: shooter.uid,
+      weapon: weapon.id,
+      burst: plan.burst,
+      yaw: shooter.input.yaw,
+      pitch: shooter.input.pitch,
+      previousAngles: plan.previousAngles,
+      viewTick: plan.viewTick,
+      reportedViewTick: plan.reportedViewTick,
+      zone: shown.zone,
+      distance: shown.distance,
+      device: shooter.device,
+    };
+    this.shotSink.record(record);
+  }
+
+  /** HitConfirm an den Schützen, Damage an den Getroffenen (nur Richtung, nie Position). */
+  private confirm(
+    shooter: Player,
+    target: Player,
+    zone: HitZone,
+    lethal: boolean,
+    amount: number,
+    fromYaw: number,
+  ): void {
+    this.world.emit({
+      event: { type: EventType.HitConfirm, zone, lethal },
+      to: { kind: 'player', id: shooter.id },
+    });
+    this.world.emit({
+      event: { type: EventType.Damage, amount: Math.min(0xff, amount), fromYaw },
+      to: { kind: 'player', id: target.id },
+    });
+  }
+}
+
+function fullAmmo(player: Player): SlotAmmo[] {
+  const slots: SlotAmmo[] = [];
+  for (let slot = 0; ; slot++) {
+    const weapon = weaponInSlot(player.side, slot);
+    if (!weapon) return slots;
+    slots.push({ ammo: weapon.magazine, reserve: weapon.reserve });
+  }
+}
+
+function shotEvent(shooter: Player, weapon: WeaponDef, muzzle: Vec3, pellet: Pellet): ShotEvent {
+  return {
+    type: EventType.Shot,
+    shooter: shooter.id,
+    weapon: weapon.id,
+    ox: muzzle.x,
+    oy: muzzle.y,
+    oz: muzzle.z,
+    ex: pellet.ex,
+    ey: pellet.ey,
+    ez: pellet.ez,
+    impact: pellet.impact,
+  };
+}
+
+/** Richtung, aus der der Schuss kam (entgegen der Flugrichtung), als Yaw in Protokoll-Einheiten. */
+function yawFrom(pellet: Pellet): number {
+  return Math.round(Math.atan2(-pellet.dx, -pellet.dz) * UNITS_PER_RADIAN) & 0xffff;
+}

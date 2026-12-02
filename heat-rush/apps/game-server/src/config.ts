@@ -15,6 +15,11 @@ export interface GameServerConfig {
    * nicht darauf, dass der API-Server richtig konfiguriert ist.
    */
   requireDiscordTickets: boolean;
+  /**
+   * Datei für Schuss-Datensätze (JSON-Zeilen, wird angehängt). Ohne Angabe gehen sie als
+   * eigene Zeilen nach stdout, getrennt von der Telemetrie an ihrem Typ heatrush-shot-v1.
+   */
+  shotLogFile?: string;
 }
 
 /** Erlaubte Werte für NODE_ENV. Alles andere ist ein Tippfehler und bricht den Start ab. */
@@ -98,5 +103,6 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): GameServerConf
     levelId: intFromEnv(env, 'LEVEL_ID', 1, 0, 65535),
     allowedOrigins,
     requireDiscordTickets: production,
+    ...(env.SHOT_LOG ? { shotLogFile: env.SHOT_LOG } : {}),
   };
 }

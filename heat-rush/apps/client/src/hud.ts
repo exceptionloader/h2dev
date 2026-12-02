@@ -74,10 +74,45 @@ export type StatsExtra = Pick<
   'device' | 'yaw' | 'pitch' | 'slot' | 'target' | 'camera' | 'selfVisible' | 'touchLayout'
 >;
 
+/** Kampf-Anzeige für automatisierte Tests: Zähler und was gerade zu sehen ist. */
+export interface CombatDebug {
+  ownShots: number;
+  dryFires: number;
+  burst: number;
+  blocked: boolean;
+  events: number;
+  respawnRequests: number;
+  actionErrors: number;
+  ownTracers: number;
+  otherTracers: number;
+  flashes: number;
+  impacts: number;
+  hitMarkers: number;
+  headMarkers: number;
+  lethalMarkers: number;
+  damage: number;
+  feed: number;
+  visible: { downed: boolean; respawnEnabled: boolean; damageMarks: number; feed: string[] };
+}
+
 declare global {
   interface Window {
     /** Nur in Entwicklungs-Builds gesetzt, für automatisierte Smoke-Tests. */
-    __heatrush?: { readonly client: GameClient | null; getStats(): HudStats };
+    __heatrush?: {
+      readonly client: GameClient | null;
+      getStats(): HudStats;
+      getCombat(): CombatDebug;
+      /** Blickrichtung setzen (Bogenmaß), weil headless keine Maus gefangen werden kann. */
+      aim(yaw: number, pitch: number): void;
+      /** Eine gehaltene Aktion drücken oder loslassen, wie über eine Taste. */
+      hold(
+        action: 'fire' | 'moveForward' | 'aim' | 'reload' | 'surrender' | 'interact',
+        down: boolean,
+      ): void;
+      selectSlot(slot: number): void;
+      /** Wiedereinstieg wie über den Knopf. */
+      respawn(): void;
+    };
   }
 }
 
@@ -199,6 +234,8 @@ export interface HudFrame {
   selectedSlot: number;
   /** Name der Figur unter dem Fadenkreuz in Reichweite, null ohne Ziel. */
   targetName: string | null;
+  /** Schussbahn von der Mündung zum Zielpunkt blockiert (der Schuss träfe die Deckung). */
+  blocked: boolean;
   fovY: number;
   viewportHeight: number;
 }
@@ -245,6 +282,7 @@ export class Hud {
   private readonly crosshair = el('div', 'crosshair');
   private readonly target = el('div', 'hud-target');
   private readonly targetText: TextCell;
+  private readonly blockedLabel = el('div', 'hud-blocked');
 
   private lastRefreshMs = -Infinity;
   private shownSide: Side | null | undefined;
@@ -308,6 +346,9 @@ export class Hud {
     }
     this.crosshair.setAttribute('aria-hidden', 'true');
     this.targetText = new TextCell(this.target);
+    // Nicht nur Form und Farbe: Eine blockierte Schussbahn steht auch als Text da.
+    bindText(this.blockedLabel, msg('combat.blocked'));
+    this.blockedLabel.hidden = true;
 
     this.root.append(
       vitals,
@@ -317,6 +358,7 @@ export class Hud {
       this.banner,
       this.crosshair,
       this.target,
+      this.blockedLabel,
     );
     this.root.hidden = true;
   }
@@ -353,8 +395,10 @@ export class Hud {
       seconds === null ? statusName : t('hud.statusTime', { status: statusName, seconds });
     this.statusLine.set(statusText);
     const alive = status === PlayerStatus.Alive;
-    this.banner.hidden = alive;
-    this.bannerText.set(alive ? '' : statusText);
+    // K. o. und Zelle haben einen eigenen Bildschirm mit Restzeit (combat-hud.ts).
+    const ownScreen = status === PlayerStatus.Dead || status === PlayerStatus.Jailed;
+    this.banner.hidden = alive || ownScreen;
+    this.bannerText.set(alive || ownScreen ? '' : statusText);
     this.root.dataset.status = String(status);
 
     const heat = heatLevel(self?.heat ?? 0);
@@ -387,6 +431,9 @@ export class Hud {
       this.crosshair.style.setProperty('--gap', `${gap}px`);
     }
     this.crosshair.hidden = !alive;
+    const blocked = alive && frame.blocked;
+    this.crosshair.classList.toggle('blocked', blocked);
+    this.blockedLabel.hidden = !blocked;
     const hasTarget = frame.targetName !== null && alive;
     this.crosshair.classList.toggle('on-target', hasTarget);
     this.target.hidden = !hasTarget;

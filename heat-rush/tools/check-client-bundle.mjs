@@ -21,6 +21,11 @@ const FORBIDDEN = [
   'inputBucketCapacity',
   'maxCredits',
   'dev-login',
+  // packages/anticheat (Schuss-Aufzeichnung)
+  'heatrush-shot-v',
+  // apps/game-server (Grenzwerte für Reconnect und Aktionen)
+  'reconnectHoldTicks',
+  'actionBucketCapacity',
 ];
 
 function walk(dir) {

@@ -1,3 +1,5 @@
+import { createWriteStream } from 'node:fs';
+import { JsonLinesShotSink } from '@heatrush/anticheat';
 import { loadConfig, type GameServerConfig } from './config';
 import { installFatalHandlers } from './fatal';
 import { startGameServer, type GameServer } from './server';
@@ -20,7 +22,21 @@ installFatalHandlers({
   tick: () => server?.shard.currentTick ?? 0,
 });
 
-server = await startGameServer(config);
+// Erste Schuss-Telemetrie (M2): jeder Schuss als JSON-Zeile, ausgewertet ab M7.
+const shotLog = config.shotLogFile ? createWriteStream(config.shotLogFile, { flags: 'a' }) : null;
+let shotLogFailed = false;
+// Eine volle Platte oder ein falscher Pfad kostet nur die Aufzeichnung, nie den Shard.
+shotLog?.on('error', (error) => {
+  if (shotLogFailed) return;
+  shotLogFailed = true;
+  console.error(JSON.stringify({ ts: Date.now(), type: 'shot_log_failed', error: error.message }));
+});
+const shots = new JsonLinesShotSink((chunk) => {
+  if (!shotLog) process.stdout.write(chunk);
+  else if (!shotLogFailed) shotLog.write(chunk);
+});
+
+server = await startGameServer({ ...config, shots });
 const running = server;
 
 let closing = false;

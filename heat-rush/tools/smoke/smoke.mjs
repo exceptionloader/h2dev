@@ -3,7 +3,9 @@
  * Rauchtest im echten Browser: startet API, Game-Server und Client und prüft in zwei Phasen.
  *
  * Phase 1 (Entwickler-Login): zwei Browserfenster, eins als Crew, eins als Polizei. Bewegung,
- * gegenseitige Sicht und die Seiten.
+ * gegenseitige Sicht und die Seiten. Danach Kampf (M2): Anna (Crew) schießt, Ben (Polizei)
+ * tasert sie, legt ihr Handschellen an, und Anna sieht den Zellen-Bildschirm. Gesteuert wird
+ * über den Entwickler-Zugang window.__heatrush (aim, hold, selectSlot), wie mit Maus und Tasten.
  *
  * Phase 2 (nachgebautes Discord): Der API-Server läuft mit AUTH_MODE=discord, die Discord-HTTP-API
  * ersetzt mock-discord-http.mjs. Eine Seite spielt den Discord-Client und bettet das Spiel als
@@ -16,6 +18,7 @@
  *   pnpm add -Dw playwright && pnpm exec playwright install chromium
  * Das ändert package.json und pnpm-lock.yaml lokal. Diese Änderung nicht committen.
  * Aufruf: node tools/smoke/smoke.mjs [--screenshot pfad.png]
+ * Mit --screenshot entsteht zusätzlich pfad-zelle.png: Annas Zellen-Bildschirm.
  */
 import { spawn } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
@@ -208,6 +211,178 @@ function mockDiscordPage() {
 </script>`;
 }
 
+const PlayerStatus = { Alive: 0, Stunned: 2, Cuffed: 5, Jailed: 6 };
+const TASER_SLOT = 1;
+
+/**
+ * Zielt mit der Schulterkamera auf die dargestellte Figur id, height Meter über ihren Füßen.
+ * Die Kamera sitzt 2,2 m hinter und 0,5 m rechts vom Drehpunkt (packages/sim, CAMERA). Weil
+ * der Strahl an der Kamera beginnt, wird die Richtung einige Male nachgerechnet. Liefert den
+ * Abstand am Boden oder null, wenn die Figur nicht zu sehen ist.
+ */
+async function aimAt(page, id, height) {
+  return page.evaluate(
+    ([targetId, targetHeight]) => {
+      const { client, aim } = window.__heatrush;
+      const self = client.predictedState;
+      const other = client.getRemoteEntities(performance.now()).find((e) => e.id === targetId);
+      if (!other) return null;
+      let yaw = Math.atan2(other.x - self.x, other.z - self.z);
+      let pitch = 0;
+      for (let i = 0; i < 6; i++) {
+        const dir = {
+          x: Math.sin(yaw) * Math.cos(pitch),
+          y: Math.sin(pitch),
+          z: Math.cos(yaw) * Math.cos(pitch),
+        };
+        const camera = {
+          x: self.x + Math.cos(yaw) * 0.5 - dir.x * 2.2,
+          y: self.y + 1.6 - dir.y * 2.2,
+          z: self.z - Math.sin(yaw) * 0.5 - dir.z * 2.2,
+        };
+        const dx = other.x - camera.x;
+        const dz = other.z - camera.z;
+        yaw = Math.atan2(dx, dz);
+        pitch = Math.atan2(other.y + targetHeight - camera.y, Math.hypot(dx, dz));
+      }
+      aim(yaw, pitch);
+      return Math.hypot(other.x - self.x, other.z - self.z);
+    },
+    [id, height],
+  );
+}
+
+const hold = (page, action, down) =>
+  page.evaluate(([a, d]) => window.__heatrush.hold(a, d), [action, down]);
+
+/** Drückt eine Aktion kurz (lange genug für mindestens einen Tick, auch bei wenigen FPS). */
+async function tap(page, action) {
+  await hold(page, action, true);
+  await page.waitForTimeout(200);
+  await hold(page, action, false);
+}
+
+const selfOf = (page) => page.evaluate(() => window.__heatrush.client.self);
+
+/** Geht auf die Figur id zu, bis der Abstand höchstens distance Meter beträgt. */
+async function walkTo(page, id, distance) {
+  const deadline = Date.now() + 20_000;
+  let gap = await aimAt(page, id, 1.2);
+  await hold(page, 'moveForward', true);
+  while (gap !== null && gap > distance && Date.now() < deadline) {
+    await page.waitForTimeout(40);
+    gap = await aimAt(page, id, 1.2);
+  }
+  await hold(page, 'moveForward', false);
+  return gap;
+}
+
+/**
+ * Kampf über die echte Oberfläche: Anna schießt (Heat), Ben tasert sie, legt Handschellen an,
+ * Anna sieht den Zellen-Bildschirm. Ben steht am Spawn der Polizei, Anna läuft zu ihm hin.
+ */
+async function combatPhase(anna, ben, read) {
+  console.log('Phase 1b: Kampf und Verhaftung');
+  const annaId = await anna.evaluate(() => window.__heatrush.client.playerId);
+  const benId = await ben.evaluate(() => window.__heatrush.client.playerId);
+
+  // Ein Schuss mit der Pistole in die Luft: Wer eine tödliche Waffe abfeuert, ist gesucht.
+  await anna.bringToFront();
+  await anna.evaluate(() => window.__heatrush.aim(0, 0.6));
+  await tap(anna, 'fire');
+  await waitFor(async () => ((await selfOf(anna))?.heat ?? 0) >= 3, 'Anna hat Heat 3', 5000);
+  check(true, 'Anna hat geschossen und ist gesucht (Heat 3)');
+
+  const gap = await walkTo(anna, benId, 5);
+  check(gap !== null && gap <= 5.5, `Anna steht vor Ben (${gap?.toFixed(1)} m)`);
+
+  // Ben zieht den Taser (Slot 2, Ziehen dauert 12 Ticks) und trifft. Ein Fehlschuss leert das
+  // Magazin: Der nächste Druck lädt nach, der übernächste schießt.
+  await ben.bringToFront();
+  await ben.evaluate((slot) => window.__heatrush.selectSlot(slot), TASER_SLOT);
+  await ben.waitForTimeout(800);
+  let stunned = false;
+  for (let attempt = 0; attempt < 3 && !stunned; attempt++) {
+    await aimAt(ben, annaId, 1.2);
+    await tap(ben, 'fire');
+    const deadline = Date.now() + 1500;
+    while (!stunned && Date.now() < deadline) {
+      stunned = (await selfOf(anna))?.status === PlayerStatus.Stunned;
+      if (!stunned) await ben.waitForTimeout(50);
+    }
+    if (!stunned) {
+      await tap(ben, 'fire');
+      await ben.waitForTimeout(2800);
+    }
+  }
+  check(stunned, 'Ben hat Anna mit dem Taser betäubt');
+  // Meldungen stehen nur 6 Sekunden: Jede wird geprüft, solange sie steht. feed zählt alle
+  // Meldungen seit dem Start, visible.feed sind die gerade sichtbaren.
+  const feedOf = (page) =>
+    page.evaluate(() => {
+      const combat = window.__heatrush.getCombat();
+      return { count: combat.feed, lines: combat.visible.feed };
+    });
+  await waitFor(
+    async () => (await feedOf(ben)).lines.some((line) => line.includes('Anna')),
+    'Ben sieht die Betäubung in der Meldungsliste',
+    3000,
+  );
+  const afterStun = await feedOf(ben);
+  check(true, `Ben sieht die Betäubung in der Meldungsliste (${afterStun.lines.join(' | ')})`);
+
+  await walkTo(ben, annaId, 1.4);
+  await aimAt(ben, annaId, 1.1);
+  await hold(ben, 'interact', true);
+  await waitFor(
+    async () => ((await selfOf(anna))?.status ?? 0) >= PlayerStatus.Cuffed,
+    'Anna ist gefesselt',
+    5000,
+  );
+  await hold(ben, 'interact', false);
+  check(true, 'Ben hat Anna Handschellen angelegt (2 Sekunden Interact)');
+  await waitFor(
+    async () => {
+      const now = await feedOf(ben);
+      return now.count > afterStun.count && now.lines.some((line) => line.includes('Anna'));
+    },
+    'Ben sieht die Verhaftung in der Meldungsliste',
+    3000,
+  );
+  check(
+    true,
+    `Ben sieht die Verhaftung in der Meldungsliste (${(await feedOf(ben)).lines.join(' | ')})`,
+  );
+
+  await waitFor(
+    () =>
+      anna.evaluate(() => {
+        const screen = window.document.querySelector('.downed');
+        return (
+          window.__heatrush.client.self?.status === 6 &&
+          screen !== null &&
+          !screen.hidden &&
+          screen.dataset.kind === 'jailed'
+        );
+      }),
+    'Anna sieht den Zellen-Bildschirm',
+    5000,
+  );
+  if (screenshotPath) {
+    const jailShot = screenshotPath.replace(/(\.png)?$/, '-zelle.png');
+    await anna.bringToFront();
+    await anna.screenshot({ path: jailShot });
+    console.log(`  Bildschirmfoto Zelle: ${jailShot}`);
+  }
+  const jailed = await selfOf(anna);
+  check(
+    jailed.status === PlayerStatus.Jailed && jailed.statusTicks > 1200,
+    `Anna sitzt in der Zelle und sieht den Zellen-Bildschirm (noch ${Math.ceil(jailed.statusTicks / 30)} s)`,
+  );
+  const annaView = await read(anna);
+  check(annaView.status === 'playing', 'Anna bleibt verbunden');
+}
+
 async function main() {
   let api = startServer('api', 'api');
   startServer('game', 'game-server');
@@ -338,6 +513,8 @@ async function main() {
     annaView.self?.health === 100 && annaView.self?.status === 0,
     'Anna kennt ihren eigenen Zustand vom Server (Leben 100, lebt)',
   );
+
+  await combatPhase(anna, ben, read);
 
   if (screenshotPath) {
     await ben.bringToFront();

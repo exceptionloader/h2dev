@@ -154,6 +154,11 @@ export class TouchState {
     this.stickSprint = false;
   }
 
+  /** Schaltet Zielen aus (K. o., Zelle): Nach dem Wiedereinstieg beginnt die Figur ohne Zoom. */
+  releaseAim(): void {
+    this.aimToggle = false;
+  }
+
   /** Lässt alles los (Fokus verloren, Einstellungen geöffnet). Der Zielen-Schalter bleibt. */
   reset(): void {
     this.releasePointers();

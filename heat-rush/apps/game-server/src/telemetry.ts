@@ -14,8 +14,24 @@ export type ViolationKind =
   | 'ack_invalid';
 
 export type TelemetryEvent =
-  | { type: 'join'; tick: number; uid: string; playerId: number }
+  /** resumed: Die Verbindung hat eine Figur übernommen, die schon in der Welt stand. */
+  | { type: 'join'; tick: number; uid: string; playerId: number; resumed: boolean }
+  /** Die Verbindung ist weg, die Figur bleibt für die Reconnect-Frist stehen. */
+  | { type: 'disconnect'; tick: number; uid: string; playerId: number; reason: string }
+  /** Die Figur hat die Welt verlassen. */
   | { type: 'leave'; tick: number; uid: string; playerId: number; reason: string }
+  /** by: Shard-ID dessen, der den tödlichen Schaden gemacht hat, 0 = niemand. */
+  | { type: 'death'; tick: number; uid: string; playerId: number; by: number }
+  /** Serverseitiger Teleport an einen Spawn. from: Status davor (PlayerStatus). */
+  | { type: 'respawn'; tick: number; uid: string; playerId: number; from: number }
+  /** Verhaftung. by: Shard-ID des Polizisten, 0 = niemand. kind: ArrestKind. */
+  | { type: 'arrest'; tick: number; uid: string; playerId: number; by: number; kind: number }
+  /** Serverseitiger Teleport in die Zelle (Prompt 8.4: Teleport nur mit Protokolleintrag). */
+  | { type: 'jail'; tick: number; uid: string; playerId: number; kind: number; ticks: number }
+  /** Aktion im falschen Zustand: kein Verstoß, aber ein Signal (Prompt 8.5). */
+  | { type: 'action_rejected'; tick: number; uid: string; kind: number; code: number }
+  /** Mehr Ereignisse in einem Tick, als in ein Paket passen. */
+  | { type: 'events_dropped'; tick: number; uid: string; count: number }
   | { type: 'kick'; tick: number; uid: string | null; reason: number; detail: string }
   | {
       type: 'violation';

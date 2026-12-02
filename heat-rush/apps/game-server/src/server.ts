@@ -1,18 +1,33 @@
 import { createServer, type IncomingMessage, type Server as HttpServer } from 'node:http';
 import type { AddressInfo } from 'node:net';
+import type { ShotSink } from '@heatrush/anticheat';
 import { getLevel } from '@heatrush/content';
 import { MAX_CLIENT_MESSAGE_BYTES, TICK_MS } from '@heatrush/protocol';
 import { SimWorld } from '@heatrush/sim';
 import { WebSocketServer, type RawData, type WebSocket } from 'ws';
 import type { GameServerConfig } from './config';
 import type { Limits } from './limits';
-import { Shard, type Connection, type InterestPolicy } from './shard';
+import type { Connection } from './net/connection';
+import type { InterestPolicy } from './net/interest';
+import { Shard } from './shard';
+import type { CombatSystem } from './systems/combat';
 import { ConsoleTelemetry, type TelemetrySink } from './telemetry';
+import type { RandomSource } from './world/random';
+
+/** Senke für Schuss-Datensätze. flush() schreibt Gesammeltes, aufgerufen nach jedem Tick. */
+export type ServerShotSink = ShotSink & { flush?(): void };
 
 export interface GameServerOptions extends GameServerConfig {
   telemetry?: TelemetrySink;
   limits?: Partial<Limits>;
   interest?: InterestPolicy;
+  /**
+   * Schuss-Datensätze (packages/anticheat). Ohne Angabe verwirft der Server sie. flush() läuft
+   * nach jedem Tick und beim Beenden, nie innerhalb eines Ticks (kein Datenträger im Tick).
+   */
+  shots?: ServerShotSink;
+  /** Zufallsquelle der Welt. Standard: kryptografisch. Nur Tests setzen eine eigene. */
+  random?: RandomSource;
   /** false: Der Aufrufer ruft shard.tick() selbst auf (Tests). Standard: true. */
   autoTick?: boolean;
 }
@@ -163,7 +178,7 @@ export async function startGameServer(options: GameServerOptions): Promise<GameS
 
   let tickLoop: TickLoop | null = null;
   const shard = new Shard({
-    world,
+    sim: world,
     sessionSecret: options.sessionSecret,
     maxPlayers: options.maxPlayers,
     telemetry,
@@ -171,13 +186,23 @@ export async function startGameServer(options: GameServerOptions): Promise<GameS
     requireDiscordTickets: options.requireDiscordTickets,
     ...(options.limits ? { limits: options.limits } : {}),
     ...(options.interest ? { interest: options.interest } : {}),
+    ...(options.random ? { random: options.random } : {}),
   });
+  const shots = options.shots;
+  if (shots) shard.world.system<CombatSystem>('combat').setShotSink(shots);
 
   const http: HttpServer = createServer((request, response) => {
     if (request.method === 'GET' && request.url === '/healthz') {
       response.writeHead(200, { 'content-type': 'application/json', 'cache-control': 'no-store' });
+      // players: verbundene Spieler. figures: Figuren in der Welt, auch die, die nach einem
+      // Abbruch noch für die Reconnect-Frist stehen (sie belegen einen Platz).
       response.end(
-        JSON.stringify({ ok: true, players: shard.playerCount, tick: shard.currentTick }),
+        JSON.stringify({
+          ok: true,
+          players: shard.connectedCount,
+          figures: shard.playerCount,
+          tick: shard.currentTick,
+        }),
       );
       return;
     }
@@ -218,7 +243,11 @@ export async function startGameServer(options: GameServerOptions): Promise<GameS
 
   if (options.autoTick !== false) {
     tickLoop = startTickLoop({
-      tick: () => shard.tick(),
+      tick: () => {
+        shard.tick();
+        // Nach dem Tick, nicht darin: Schreiben darf die Simulation nie aufhalten.
+        shots?.flush?.();
+      },
       onSlowTick: (durationMs) =>
         telemetry.emit({ type: 'tick_slow', tick: shard.currentTick, durationMs }),
       onSkip: (behindMs) =>
@@ -232,6 +261,7 @@ export async function startGameServer(options: GameServerOptions): Promise<GameS
     async close(): Promise<void> {
       tickLoop?.stop();
       shard.shutdown();
+      shots?.flush?.();
       for (const client of wss.clients) client.terminate();
       await new Promise<void>((resolve) => wss.close(() => resolve()));
       await new Promise<void>((resolve) => http.close(() => resolve()));

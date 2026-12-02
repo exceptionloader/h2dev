@@ -42,9 +42,13 @@ apps/game-server/src/
   systems/
     system.ts       Schnittstelle System
     movement.ts     Eingabe pro Tick, Bewegung (M1)
+    lifecycle.ts    Leben, Status, Tod, Respawn, Spawn-Schutz
+    wanted.ts       Heat-Vorstufe (M2), ab M4 heat.ts mit gleicher Schnittstelle
     <name>.ts       je ein System pro Spielmechanik (combat, arrest, heat, ...)
   net/
+    connection.ts   Connection: was der Shard von einer Verbindung braucht
     snapshot.ts     baut pro Betrachter Snapshot und Ereignis-Paket
+    events.ts       OutgoingEvent, Empfänger-Arten, Auswahl pro Betrachter
     interest.ts     InterestPolicy: wer bekommt welche Entität
 ```
 
@@ -99,20 +103,26 @@ fremde Komponenten nur lesend. Ändern darf es sie über Methoden des zuständig
 ```ts
 interface System {
   readonly name: string;
+  readonly actions?: readonly ActionKind[];       // Aktionsarten, die dieses System beantwortet (je Art genau ein System)
   init?(world: World): void;                      // einmal nach dem Erzeugen aller Systeme
-  onJoin?(player: Player): void;                  // Spieler betritt die Welt (auch nach Reconnect: resumed = true)
-  onLeave?(player: Player): void;                 // Spieler verlässt die Welt endgültig
-  onAction?(player: Player, action: ActionMessage): ActionResult | undefined;  // siehe 3.2
+  onJoin?(player: Player, resumed: boolean): void; // Verbindung übernimmt eine Figur (Reconnect: resumed = true, Komponente bleibt)
+  onLeave?(player: Player, reason: LeaveReason): void; // Figur verlässt die Welt endgültig ('kicked' | 'expired' | 'shutdown')
+  onRespawn?(player: Player): void;               // Figur ist neu eingestiegen (ruft lifecycle), Zustand zurücksetzen
+  onAction?(player: Player, action: ActionMessage): ActionCode | undefined;  // siehe 3.2, undefined = Unsupported
   tick?(tick: number): void;                      // einmal pro Tick, in fester Reihenfolge
   writeSelf?(player: Player, out: SelfState): void;            // eigener Zustand für den Snapshot
   writeEntity?(viewer: Player, target: Player, out: PlayerEntity): void;  // was andere von diesem Spieler sehen
 }
 ```
 
+`onRespawn` kam mit M2 dazu: Nach Tod und Zelle müssen mehrere Systeme ihren Zustand zurücksetzen (Heat 0,
+volle Munition). Ohne den Aufruf müsste jedes System Statuswechsel selbst beobachten.
+
 Reihenfolge pro Tick (in `shard.ts` festgelegt, neue Systeme werden dort eingetragen):
 
 1. `movement` – Eingabe dieses Ticks bestimmen (echt oder Ersatz), Bewegung simulieren
-2. Spielsysteme in fester Reihenfolge (`combat`, `arrest`, später `heat`, `loot`, ...)
+2. Spielsysteme in fester Reihenfolge (`lifecycle`, `wanted`, `combat`, `arrest`, später `heat`, `loot`, ...),
+   eingetragen in `createSystems()` in `shard.ts`
 3. `net` – Snapshots und Ereignisse an die Clients
 
 Ein System darf in `tick` nichts über die Reihenfolge anderer Systeme annehmen, außer dass `movement` schon
@@ -134,7 +144,9 @@ interface OutgoingEvent {
 ```
 
 Die Netzschicht entscheidet, wer ein Ereignis bekommt. `witnesses` benutzt dieselbe `InterestPolicy` wie die
-Snapshots. Damit gilt Fog-of-War (M3) automatisch auch für Ereignisse: Wer einen Spieler nicht übertragen
+Snapshots. Eine Figur ist nie Zeuge ihrer selbst: Was sie selbst erfahren soll, geht als eigenes Ereignis an
+`player`. Verteilt wird am Ende des Ticks, höchstens ein `Events`-Paket mit 32 Ereignissen pro Client (ältere
+zuerst, der Rest verfällt und wird gezählt), nach dem Snapshot desselben Ticks. Damit gilt Fog-of-War (M3) automatisch auch für Ereignisse: Wer einen Spieler nicht übertragen
 bekommt, erfährt auch nicht, dass er schießt. Ein Ereignis darf nie mehr verraten als der Snapshot.
 
 ## 3. Protokoll

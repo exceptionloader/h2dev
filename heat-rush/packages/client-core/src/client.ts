@@ -458,8 +458,12 @@ export class GameClient {
   /**
    * Einmal pro Frame aufrufen. Führt die fälligen Simulations-Ticks aus: Eingabe abtasten,
    * an den Server senden und lokal vorhersagen.
+   *
+   * @param sampleInput liefert die Eingabe für einen Tick. `tick` ist der Server-Tick, für den
+   *   sie gilt: Kosmetische Vorhersagen (eigener Schuss, Rückstoß) ordnen sich damit denselben
+   *   Ticks zu wie die Snapshots des Servers.
    */
-  update(nowMs: number, sampleInput: () => InputSample): void {
+  update(nowMs: number, sampleInput: (tick: number) => InputSample): void {
     if (this.currentStatus !== 'playing') {
       this.lastUpdateMs = nowMs;
       return;
@@ -498,7 +502,7 @@ export class GameClient {
     while (this.accumulatorMs >= TICK_MS && ticks < MAX_TICKS_PER_UPDATE) {
       this.accumulatorMs -= TICK_MS;
       ticks++;
-      this.runTick(nowMs, sampleInput());
+      this.runTick(nowMs, sampleInput(this.clientTick + 1));
     }
     // Nach einer sehr langen Pause bleibt ein Rest, der weder simuliert noch übersprungen wurde.
     // Die Tick-Uhr hängt dann hinterher und wird über die Rückmeldung des Servers neu gestellt.

@@ -100,3 +100,173 @@ All seven parts of M2-B are implemented and exported from packages/sim/src/index
 
 == ESLint ==
 no-restricted-properties now forbids Math.random in packages/sim/src/**, apps/game-server/src/** and apps/api/src/**, with a German message pointing to world.random and node:crypto. The existing trig restrictions for sim are unchanged. packages/sim/test/lint-rules.test.ts checks both through the ESLint API. Any new config block that sets no-restricted-properties for these paths must include NO_MATH_RANDOM, because ESLint does not merge the options.
+
+## Stufe 2: Kern, Kampf, Verhaftung, Client
+
+Rohnotizen der Arbeitspakete der Stufe 2 (Englisch), danach die Änderungen der Integration (M2-H).
+Maßgeblich ist der Code.
+
+### Kern: Welt, Systeme, Lebenszyklus, Reconnect
+
+Imports from apps/game-server/src/index.ts, or the module path in brackets.
+
+WORLD (world/world.ts): class World. Public: tick, level, sim: SimWorld, players: ReadonlyMap<number, Player> (includes figures whose connection dropped), systems (in tick order), random: RandomSource, telemetry, limits, now() (ms, telemetry only), emit(event: OutgoingEvent), system<T extends System>(name: string): T (throws if unknown), findSystem<T>(name): T | undefined, droppedEvents. Shard only: installSystems, advanceTick, addPlayer, removePlayer, drainEvents. Get the world in System.init(world).
+
+PLAYER (world/player.ts): class Player.
+- Identity: id, uid, name, instanceId, faction (Faction), side ('crew' | 'police'), spawnIndex, device.
+- Movement: state, yaw, pitch (the figure; they do not change while frozen), frozen (core field; lifecycle sets it to status !== Alive).
+- Input of the current tick: input: TickInput { moveX, moveZ, yaw, pitch, buttons, slot, target, viewDelay, ackTick, fresh }. fresh = true only for a real client input for exactly this tick. Getters buttons, slot, target, viewDelay read from input.
+- Connection: connected, disconnectedAtTick.
+- Net counters: lastAppliedTick, lateInputs, earlyInputs, rejectedActions, droppedActions, droppedEvents, rttMs.
+- comp: PlayerComponents.
+
+COMPONENT REGISTRATION: in your system file write `declare module '../world/player' { interface PlayerComponents { combat: CombatState } }`, then in onJoin(player, resumed) do `if (!resumed) player.comp.combat = {...}`. On resume the component stays as it is.
+
+SYSTEM (systems/system.ts): interface System {
+- readonly name: string
+- readonly actions?: readonly ActionKind[]
+- init?(world: World)
+- onJoin?(player, resumed: boolean)
+- onLeave?(player, reason: LeaveReason), where LeaveReason = 'kicked' | 'expired' | 'shutdown'
+- onRespawn?(player)
+- onAction?(player, action: ActionMessage): ActionCode | undefined (undefined is answered as Unsupported)
+- tick?(tick: number)
+- writeSelf?(player, out: SelfState)
+- writeEntity?(viewer, target, out: PlayerEntity)
+}
+Register a new system by appending it in `createSystems()` in shard.ts. The current order is [new MovementSystem(), new LifecycleSystem(), new WantedSystem()]; add combat and arrest after wanted. Tests can add systems with ShardOptions.extraSystems.
+
+EVENTS (net/events.ts): world.emit({ event: ServerEvent, to: EventRecipients }) with EventRecipients = { kind: 'player'; id } | { kind: 'witnesses'; of: readonly number[] } | { kind: 'faction'; faction: Faction } | { kind: 'all' }.
+- Delivery happens at the end of the tick, after the snapshot; at most MAX_EVENTS_PER_CLIENT_TICK = 32 per client and tick.
+- Events emitted between ticks (in onAction) go out with the next tick.
+- A figure is never a witness of itself, so the shooter's own Shot event must be sent with kind 'player'.
+- If a client's snapshot is skipped (ack pause or full send buffer), its events are skipped too.
+
+OTHER SYSTEMS:
+- Lifecycle: world.system<LifecycleSystem>('lifecycle'). Methods: statusOf, isAlive, isProtected, canTakeDamage, applyDamage(target, amount, source: Player | null): { applied, killed }, stun(target, ticks): boolean, setStatus(target, status, ticks = 0, reason: ArrestKind | 0 = 0): boolean, breakProtection(player), respawn(player).
+  - Exports: canTransition(from, to), MAX_HEALTH, RESPAWN_WAIT_TICKS (1800), AUTO_RESPAWN_DELAY_TICKS (300), SPAWN_PROTECTION_TICKS (240), JAIL_TICKS[ArrestKind], COMBAT_MEMORY_TICKS.
+  - LifeState = { health, status, statusTicks, protectedUntilTick, jailReason, autoRespawnTick, lastDamageFrom, lastDamageTick }.
+  - lifecycle emits Died and Stunned itself, so combat must not emit them again.
+  - Combat calls breakProtection on every shot.
+- Wanted: world.system<WantedSystem>('wanted'). Methods: heatOf, shotRecently, raiseTo, setHeat, onShot(shooter, lethal: boolean) (call on every shot), onHit(shooter, victim) (call on every hit).
+
+TRANSITIONS:
+- Alive -> Dead, Stunned or Surrendering.
+- Stunned -> Alive, Cuffed or Dead.
+- Surrendering -> Surrendered or Dead.
+- Surrendered -> Cuffed.
+- Cuffed -> Jailed.
+- Dead and Jailed leave only through respawn().
+- Stunned and Jailed need ticks > 0.
+- For Surrendering, Surrendered and Cuffed, lifecycle only counts statusTicks down; the arrest system acts when it reaches 0.
+
+SNAPSHOT: for Dead, SelfState.statusTicks counts the ticks until the Respawn action is allowed; 0 means allowed now.
+
+RANDOM (world/random.ts): RandomSource { next(): number in [0, 1); int(max): number }. Implementations: CryptoRandom (the default) and SeededRandom(seed). Set it with ShardOptions.random.
+
+SHARD:
+- ShardOptions.world was renamed to ShardOptions.sim (a SimWorld). New options: random and extraSystems.
+- Shard exposes world, playerCount (figures in the world), connectedCount, and getPlayerByUid(uid): Player | undefined (a live object).
+- New Limits: actionBucketCapacity = 10, actionBucketRefillPerTick = 5/30, reconnectHoldTicks = 1800.
+- New telemetry: 'join' has resumed: boolean; new events 'disconnect', 'death', 'respawn', 'action_rejected', 'events_dropped'.
+- /healthz returns { ok, players: connected, figures, tick }.
+
+HARNESS (test/helpers.ts): createHarness(options?: Partial<ShardOptions>), with SeededRandom(0x5eed) by default, returns:
+- shard, world (World), sim (SimWorld), telemetry, clock
+- system<T>(name), player(uid): Player
+- connect(), join(uid, name?, { side, device }), disconnect(conn)
+- input(conn, fields), action(conn, fields), ticks(n, perTick?), dispose()
+
+ANTICHEAT (@heatrush/anticheat, no dependencies):
+- ShotRecord { tick, shooter: string (account uid), weapon, burst, yaw, pitch, previousAngles: ViewAngles[] (at most 8, oldest first), viewTick, reportedViewTick, zone (0 = no figure hit, else 1..3), distance (m, 0 = no impact), device }.
+- ShotSink { record(shot) }. MemoryShotSink(capacity = 100000) exposes shots, evicted and invalid. JsonLinesShotSink(write, maxPending = 10000) has record() and flush(); the server must call flush() outside the tick.
+- Also exported: isValidShotRecord, toJsonLine, parseJsonLine, SHOT_RECORD_TYPE, SHOT_ANGLE_HISTORY.
+
+### Kampf
+
+apps/game-server/src/systems/combat.ts exports:
+- class CombatSystem (name 'combat', no actions). Constructor: (options?: { shots?: ShotSink }). Public members:
+  - setShotSink(sink)
+  - weaponOf(player): WeaponDef
+  - isReloading(player): boolean
+  - refill(player): full ammo in every slot
+  - readonly history: PoseHistory
+  - viewTickRejections: number (all players)
+- Types: CombatState, SlotAmmo { ammo, reserve }, HitEffect.
+- hitEffect(weapon, shooterFaction, targetFaction, targetHeat, targetShotRecently): 'none' | 'damage' | 'stun'
+- Constants: VIEW_INTERPOLATION_TICKS = 3, VIEW_TOLERANCE_TICKS = 1, MAX_REWIND_TICKS = 12, DRAW_TICKS = 12, ANGLE_HISTORY = 8.
+
+player.comp.combat (CombatState):
+- slots: SlotAmmo[], indexed by loadout slot
+- slot: validated, always inside the loadout
+- cooldownTicks, reloadTicks, burst, ticksSinceShot
+- fireHeld: true while Fire has been held since the last shot
+- recentYaw, recentPitch, recentCount, recentNext: ring of the last 8 input angles
+- shotsFired, viewTickRejections
+
+Other systems should read this component only. Arrest gets taser stuns through lifecycle.stun, so status becomes Stunned and lifecycle emits the Stunned event.
+
+apps/game-server/src/systems/history.ts exports:
+- HISTORY_TICKS = 15, TELEPORT_DISTANCE = 2, interface Pose { x, y, z, yaw }
+- class PoseHistory:
+  - record(tick, id, feet, yaw, present)
+  - forget(id)
+  - sample(id, viewTick, out): boolean (fractional viewTick allowed)
+
+Events:
+- Shot: every pellet goes to the shooter (kind 'player'). Witnesses get one per shot: the first pellet that hit a body, else the first pellet. Witness Shots are emitted after all other events of the tick, so a full 32-event packet drops foreign tracers first.
+- HitConfirm: only when damage or stun was applied, once per victim per shot. zone = best zone among that victim's pellets; lethal = killed.
+- Damage: once per victim per shot. amount = HP actually removed (0 for a taser stun). fromYaw = yaw of the reversed flight direction of the first pellet that hit (Math.atan2, server only).
+- Died and Stunned come from lifecycle.
+
+Client conventions (verified: apps/client/src/aim-check.ts already matches):
+- Input yaw/pitch is the mouse aim without the kick.
+- Camera and aim ray use applyAngles(input, recoilOffset(weapon, burst)).
+- The aim-ray skip is the projection of the pivot (feet + 1.6) onto the ray.
+- muzzlePosition uses the figure yaw, which is the unkicked input yaw.
+- SelfState.burst is the count after the last shot, so the displayed kick is recoilOffset(weapon, self.burst) and the crosshair spread is spreadAngle(weapon, self.burst).
+- SelfState.slot and PlayerEntity.look carry the validated slot.
+- Pressing Fire on an empty magazine with reserve starts a reload.
+- A slot switch blocks firing for 12 ticks and never shortens a running cooldown.
+
+ShotRecord: zone and distance refer to the same representative pellet as the witness Shot event. previousAngles are the 8 input angles of the ticks before the shot tick.
+
+tools/redteam/src/combat.ts exports:
+- types: CombatFrame, Point, Angles, AttackContext { frame, ackTick, aim }, CombatAttack { name, frame(ctx) }
+- anglesTo(from, to)
+- attacks: rapidFire(slot), holdFire(slot, aiming), slotOutsideLoadout(slot = 3), backtrack(viewDelay = 255), fakeLatency(extraTicks)
+- sendAttackFrame(RawClient, attack, frame, aim)
+
+Tests import it by relative path until index.ts re-exports it.
+
+### Verhaftung
+
+Module apps/game-server/src/systems/arrest.ts (not yet exported from src/index.ts; tests import it directly).
+Exports:
+- class ArrestSystem implements System, name 'arrest'. It has no actions and no writeSelf or writeEntity: status and statusTicks come from lifecycle.
+- Constants: SURRENDER_HOLD_TICKS = 60, SURRENDER_SIGHT_RANGE = 30, AUTO_ARREST_TICKS = 450, CUFF_HOLD_TICKS = 60, CUFF_RANGE = 2, CUFFED_TICKS = 30.
+- interface ArrestState { surrenderHeld; cuffTarget; cuffHeld; arrestKind: ArrestKind | 0; arrestedBy: number }, available as player.comp.arrest.
+- Public method nearestOfficerInSight(suspect, range = 30): Player | null. It returns the nearest police officer who is connected, has status Alive and has a free raycast head to head.
+Status flow:
+- Alive (hold counted inside arrest) -> Surrendering -> Surrendered, the last two in the same tick.
+- Surrendered or Stunned -> Cuffed (30 ticks, at the place of the arrest) -> Jailed (600 or 1350 ticks, teleported to a police spawn) -> lifecycle.respawn.
+- Surrendering is never visible on the wire. A client shows the 2 s hold progress itself from its own key state; the server deliberately sends no feedback during the hold, otherwise tapping Surrender would reveal whether police are watching.
+- Arrested { suspect, kind } goes to { kind: 'witnesses', of: [suspect.id] } in the tick the arrest starts, while the suspect still stands at the place of the arrest. The suspect does not get it; they see Cuffed and Jailed in their own snapshot.
+- The 'transmitted to sender' check uses officer.known (the IDs the last sent snapshot carried). In M2 everyone is transmitted.
+Client:
+- Cuffing means holding Interact with input.target = suspect entity id for 2 s within 2 m.
+- Surrendering means holding Surrender for 2 s; Fire must not be held.
+
+### Client: Kampf-Anzeigen und Ereignisse
+
+client-core: GameClient.update(nowMs, sampleInput: (tick: number) => InputSample). The tick is the server tick the input applies to (clientTick + 1), and skipped ticks are never sampled. New export EventQueue (events.ts): push(event, tick) as an arrow property, drain(): QueuedEvent[], clear(), size, dropped, capacity 256 (EVENT_QUEUE_CAPACITY). apps/client: combat-model.ts holds the pure logic: ShotPredictor, HoldTracker, surrenderHint, cuffTarget, hitMarkerKind, relativeYaw, DamageMarks, feedMessage, FeedLog, ACTION_ERROR_KEYS, actionErrorKey, downedScreen, ammoWarning, shotSegment, Shake. It also mirrors three public server values, DRAW_TICKS = 12 and SURRENDER_HOLD_TICKS = CUFF_HOLD_TICKS = 60; if the server changes them, only cosmetics drift. aim-check.ts provides traceAim. GameView gained readonly effects (CombatEffects) and CameraView.roll. HudFrame gained blocked. The DEV hook window.__heatrush gained getCombat(), aim(yaw, pitch), hold(action, down), selectSlot(slot) and respawn(), for headless tests only (removed from production builds). The client assumes Died, Arrested and Stunned for itself may never arrive, since a figure is never its own witness; the death and jail screen is driven only by self.status and self.statusTicks.
+
+### Integration (M2-H)
+
+- apps/game-server/src/index.ts now also exports systems/arrest, systems/combat and systems/history. tools/redteam/src/index.ts re-exports ./combat, so tests import the combat attacks from '@heatrush/redteam'.
+- apps/game-server depends on @heatrush/anticheat (package.json and pnpm-lock.yaml importer entries added by hand, no pnpm install was run).
+- GameServerOptions gained shots?: ServerShotSink (ShotSink & { flush?(): void }) and random?: RandomSource. startGameServer installs the sink with combat.setShotSink and calls flush() after every tick of the tick loop and on close(), never inside a tick. main.ts creates a JsonLinesShotSink that writes to stdout, or appends to the file named by the new optional config field shotLogFile (env SHOT_LOG).
+- New TelemetryEvent types: { type: 'arrest'; tick; uid; playerId; by; kind } from ArrestSystem.arrest(), and { type: 'jail'; tick; uid; playerId; kind; ticks } for every server-side teleport into the cell (moveToJail, including a penalty restored at join).
+- Combat: figures with status Surrendered or Cuffed have no body in the pose history any more (like Dead and Jailed): bullets pass through them (Prompt chapter 6, 'blockiert niemanden').
+- Test adaptions for the registered combat and arrest systems: world.test.ts system list, three tests in shard.test.ts ('Snapshot Version 2'). The arrest flow tests in arrest.test.ts now shoot and taser through Fire inputs (the former TODO(HR) is resolved).
+- docs/OFFEN.md lists every TODO(HR) placeholder.

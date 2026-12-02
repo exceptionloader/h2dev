@@ -17,7 +17,16 @@ import {
 } from '@heatrush/protocol';
 import { issueTicket, type TicketSide } from '@heatrush/session';
 import { SimWorld } from '@heatrush/sim';
-import { MemoryTelemetry, Shard, type Connection, type ShardOptions } from '../src/index';
+import {
+  MemoryTelemetry,
+  SeededRandom,
+  Shard,
+  type Connection,
+  type Player,
+  type ShardOptions,
+  type System,
+  type World,
+} from '../src/index';
 
 export const SECRET = 'test-secret-test-secret-test-secret-1234';
 
@@ -84,11 +93,20 @@ export interface JoinOptions {
 
 export interface Harness {
   shard: Shard;
-  world: SimWorld;
+  /** Die Spielwelt des Shards (Tick, Spieler, Systeme, Ereignis-Ausgang). */
+  world: World;
+  /** Geometrie und Bewegung des Levels. */
+  sim: SimWorld;
   telemetry: MemoryTelemetry;
   clock: { now: number };
+  /** Ein System des Shards, z. B. h.system<LifecycleSystem>('lifecycle'). */
+  system<T extends System>(name: string): T;
+  /** Die Figur eines Kontos. Wirft, wenn es keine gibt. */
+  player(uid: string): Player;
   connect(): FakeConnection;
   join(uid: string, name?: string, options?: JoinOptions): FakeConnection;
+  /** Die Verbindung bricht ab (ohne Rauswurf). Die Figur bleibt für die Reconnect-Frist. */
+  disconnect(conn: FakeConnection): void;
   /**
    * Sendet einen Eingabe-Frame und bestätigt den letzten Snapshot. Ohne tick gilt die Eingabe
    * für zwei Ticks nach dem aktuellen Server-Tick (wie bei einem ehrlichen Client mit Vorlauf).
@@ -100,24 +118,42 @@ export interface Harness {
   dispose(): void;
 }
 
+/**
+ * Shard ohne Sockets und ohne Uhr: Ticks laufen nur über ticks(). Der Zufall ist fest
+ * (SeededRandom), damit jeder Lauf gleich ausgeht.
+ */
 export async function createHarness(options: Partial<ShardOptions> = {}): Promise<Harness> {
-  const world = await SimWorld.create(GRAYBOX_LEVEL);
+  const sim = await SimWorld.create(GRAYBOX_LEVEL);
   const telemetry = new MemoryTelemetry();
   const clock = { now: 1_000_000 };
   const shard = new Shard({
-    world,
+    sim,
     sessionSecret: SECRET,
     maxPlayers: 80,
     telemetry,
     now: () => clock.now,
+    random: new SeededRandom(0x5eed),
     ...options,
   });
 
   const harness: Harness = {
     shard,
-    world,
+    world: shard.world,
+    sim,
     telemetry,
     clock,
+    system<T extends System>(name: string): T {
+      return shard.world.system<T>(name);
+    },
+    player(uid) {
+      const player = shard.getPlayerByUid(uid);
+      if (!player) throw new Error(`Keine Figur für Konto ${uid}`);
+      return player;
+    },
+    disconnect(conn) {
+      shard.onDisconnect(conn);
+      conn.closed = true;
+    },
     connect() {
       const conn = new FakeConnection();
       shard.onConnect(conn);
@@ -189,7 +225,7 @@ export async function createHarness(options: Partial<ShardOptions> = {}): Promis
       }
     },
     dispose() {
-      world.dispose();
+      sim.dispose();
     },
   };
   return harness;

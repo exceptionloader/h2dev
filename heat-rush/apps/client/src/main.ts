@@ -2,16 +2,20 @@ import './style.css';
 import type { DiscordSDK } from '@discord/embedded-app-sdk';
 import {
   GameClient,
+  pitchToRadians,
   quantizePitch,
   quantizeYaw,
   yawToRadians,
   type CloseCause,
+  type InputSample,
 } from '@heatrush/client-core';
 import { GRAYBOX_LEVEL, type Side } from '@heatrush/content';
 import { Faction, KickReason, PlayerStatus } from '@heatrush/protocol';
 import { LOADOUTS, SimWorld, viewDirection } from '@heatrush/sim';
 import { devSideFromUrl, login } from './auth';
 import { CameraRig, HIDE_SELF_DISTANCE, type CameraPose } from './camera';
+import { CombatController } from './combat';
+import { CombatHud } from './combat-hud';
 import { DeviceTracker, hasCoarsePointer, watchFirstInput } from './device';
 import { discordLocale, discordSdk, lockLandscape } from './discord';
 import { byId } from './dom';
@@ -132,13 +136,24 @@ async function boot(): Promise<void> {
   const debug = new DebugPanel();
   const rig = new CameraRig();
 
+  // Kampf: Vorhersage von Rückstoß und eigener Spur, Ereignisse des Servers, Anzeigen. Der
+  // Knopf "Wieder einsteigen" schickt nur den Wunsch, die Wartezeit prüft der Server.
+  const combatHud = new CombatHud(() => combat.requestRespawn(client));
+  const combat = new CombatController(world, combatHud, view.effects);
+
   // Esc gibt die gefangene Maus frei, ohne dass die Seite den Tastendruck sieht. Damit Esc
   // trotzdem die Einstellungen öffnet, öffnen sie sich, wenn die Maus im Spiel freikommt.
+  // Gibt das Spiel die Maus selbst frei (K. o.: der Knopf soll klickbar sein), bleiben sie zu.
   let wasLocked = false;
+  let releasingForDowned = false;
   document.addEventListener('pointerlockchange', () => {
     const locked = controls.pointerLocked;
     const released = wasLocked && !locked;
     wasLocked = locked;
+    if (released && releasingForDowned) {
+      releasingForDowned = false;
+      return;
+    }
     if (released && document.hasFocus() && !document.hidden && client?.status === 'playing') {
       panel.openAfterPointerRelease();
     }
@@ -166,7 +181,13 @@ async function boot(): Promise<void> {
   let target = 0;
   let pose: CameraPose | null = null;
   let selfVisible = false;
-  const sampleInput = () => controls.sample(target);
+  let shownStatus: PlayerStatus | null = null;
+  const sampleInput = (tick: number): InputSample => {
+    const sample = controls.sample(target);
+    // Genau die Eingabe, die an den Server geht: Daraus entstehen Spur und Rückstoß-Kick.
+    if (client) combat.onTick(tick, sample, client);
+    return sample;
+  };
   const readStats = () =>
     collectStats(client, view.engine.getFps(), {
       device: tracker.device,
@@ -199,9 +220,13 @@ async function boot(): Promise<void> {
         world,
         // Ab hier steht das Gerät für diese Sitzung fest, auch nach einem Neuverbinden.
         device: tracker.decide(),
+        onEvent: combat.events.push,
+        onActionResult: (_requestId, code) => combat.onActionResult(code, performance.now()),
         onStatus: (status) => {
           if (status !== 'playing') return;
           reachedGame = true;
+          combat.reset();
+          shownStatus = null;
           controls.reset(yawToRadians(created.spawnYaw));
           const ownSide = sideOf(created.faction);
           if (ownSide) controls.state.setSlotCount(LOADOUTS[ownSide].length);
@@ -246,13 +271,44 @@ async function boot(): Promise<void> {
       // Dieselben gerundeten Winkel wie im Eingabe-Frame: Damit rechnet auch der Server.
       const yaw = quantizeYaw(controls.yaw);
       const pitch = quantizePitch(controls.pitch);
-      const camera = rig.update(world, local, yaw, pitch, alive && controls.state.aiming, elapsed);
+      const aiming = alive && controls.state.aiming;
+      // Die Kamera bekommt den Rückstoß dazu, wie beim Schuss auf dem Server. So zeigt das
+      // Fadenkreuz dorthin, wohin der nächste Schuss geht.
+      const aim = combat.view(active, yaw, pitch);
+      const camera = rig.update(world, local, aim.yaw, aim.pitch, aiming, elapsed);
       pose = camera;
       selfVisible = camera.pivotDistance >= HIDE_SELF_DISTANCE;
       const remotes = active.getRemoteEntities(now);
       target = alive
-        ? findTarget(world, camera, viewDirection(yaw, pitch), local, remotes, active.playerId)
+        ? findTarget(
+            world,
+            camera,
+            viewDirection(aim.yaw, aim.pitch),
+            local,
+            remotes,
+            active.playerId,
+          )
         : 0;
+      const fight = combat.frame({
+        nowMs: now,
+        client: active,
+        feet: local,
+        yaw,
+        pitch,
+        aiming,
+        remotes,
+        shakeAllowed: settings.current.screenShake,
+      });
+      if (status !== shownStatus) {
+        // K. o.: Maus freigeben, damit sich "Wieder einsteigen" anklicken lässt. Zielen per
+        // Touch-Schalter endet mit dem Leben.
+        if (status === PlayerStatus.Dead && document.pointerLockElement) {
+          releasingForDowned = true;
+          document.exitPointerLock();
+        }
+        if (status !== PlayerStatus.Alive) touch.state.releaseAim();
+        shownStatus = status;
+      }
       view.update(
         {
           x: local.x,
@@ -265,7 +321,14 @@ async function boot(): Promise<void> {
           slot: controls.state.slot,
           visible: selfVisible,
         },
-        { x: camera.x, y: camera.y, z: camera.z, yaw: controls.yaw, pitch: controls.pitch },
+        {
+          x: camera.x + fight.shake.x,
+          y: camera.y + fight.shake.y,
+          z: camera.z,
+          yaw: yawToRadians(aim.yaw),
+          pitch: pitchToRadians(aim.pitch),
+          roll: fight.shake.roll,
+        },
         remotes,
         active,
       );
@@ -274,6 +337,7 @@ async function boot(): Promise<void> {
         side: sideOf(faction),
         selectedSlot: controls.state.slot,
         targetName: target === 0 ? null : (active.getName(target) ?? ''),
+        blocked: fight.blocked,
         fovY: view.fovY,
         viewportHeight: window.innerHeight,
       };
@@ -282,9 +346,17 @@ async function boot(): Promise<void> {
       target = 0;
       selfVisible = false;
       view.update(null, null, [], null);
+      combat.idle();
     }
+    view.effects.update(now);
+    // Auf dem Bildschirm für K. o. und Zelle braucht es die Maus für den Knopf, nicht im Spiel.
+    const downed = shownStatus === PlayerStatus.Dead || shownStatus === PlayerStatus.Jailed;
     const showHint =
-      active?.status === 'playing' && !controls.pointerLocked && !touch.visible && !panel.open;
+      active?.status === 'playing' &&
+      !controls.pointerLocked &&
+      !touch.visible &&
+      !panel.open &&
+      !downed;
     if (hint.hidden === showHint) hint.hidden = !showHint;
     touch.render();
     view.render();
@@ -306,6 +378,19 @@ async function boot(): Promise<void> {
         return client;
       },
       getStats: readStats,
+      getCombat: () => ({
+        ...combat.stats,
+        ...view.effects.counts,
+        ...combatHud.counts,
+        visible: combatHud.visible,
+      }),
+      aim: (yaw, pitch) => {
+        controls.state.yaw = yaw;
+        controls.state.pitch = pitch;
+      },
+      hold: (action, down) => controls.state.setHeld(action, down),
+      selectSlot: (slot) => controls.state.selectSlot(slot),
+      respawn: () => combat.requestRespawn(client),
     };
   }
 

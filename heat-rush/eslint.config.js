@@ -35,6 +35,8 @@ export default tseslint.config(
               group: [
                 '@heatrush/session',
                 '@heatrush/session/*',
+                '@heatrush/anticheat',
+                '@heatrush/anticheat/*',
                 '@heatrush/game-server',
                 '@heatrush/api',
               ],
@@ -87,8 +89,12 @@ export default tseslint.config(
     },
   },
   {
-    // Zufall im Server kommt nur aus world.random (Game-Server) oder node:crypto (API).
-    files: ['apps/game-server/src/**/*.ts', 'apps/api/src/**/*.ts'],
+    // Zufall im Server kommt nur aus world.random (Game-Server) oder node:crypto (API, Anti-Cheat).
+    files: [
+      'apps/game-server/src/**/*.ts',
+      'apps/api/src/**/*.ts',
+      'packages/anticheat/src/**/*.ts',
+    ],
     rules: {
       'no-restricted-properties': ['error', NO_MATH_RANDOM],
     },

@@ -3,7 +3,7 @@ import { describe, expect, it } from 'vitest';
 import { createHarness } from './helpers';
 
 describe('Last', () => {
-  it('simuliert 80 aktive Spieler deutlich schneller als das Tick-Budget', async () => {
+  it('simuliert 80 aktive Spieler mit allen Systemen deutlich schneller als das Tick-Budget', async () => {
     const h = await createHarness({ maxPlayers: 80 });
     const conns = Array.from({ length: 80 }, (_, i) => h.join(`load-${i}`));
     let seed = 0x1234567;
@@ -33,15 +33,16 @@ describe('Last', () => {
     }
     durations.sort((a, b) => a - b);
     const average = durations.reduce((sum, value) => sum + value, 0) / durations.length;
+    const p50 = durations[Math.floor(durations.length * 0.5)]!;
     const p99 = durations[Math.floor(durations.length * 0.99)]!;
     console.log(
-      `80 Spieler: Tick im Mittel ${average.toFixed(2)} ms, 99. Perzentil ${p99.toFixed(2)} ms (Budget ${TICK_MS.toFixed(1)} ms)`,
+      `80 Spieler: Tick im Mittel ${average.toFixed(2)} ms, Median ${p50.toFixed(2)} ms, 99. Perzentil ${p99.toFixed(2)} ms (Budget ${TICK_MS.toFixed(1)} ms)`,
     );
 
     expect(h.shard.playerCount).toBe(80);
     expect(h.telemetry.violations()).toHaveLength(0);
     expect(h.telemetry.count('audit_fail')).toBe(0);
-    expect(h.world.rejectedMoves).toBe(0);
+    expect(h.sim.rejectedMoves).toBe(0);
     // Großzügige Grenze, damit der Test auch auf langsamen CI-Maschinen stabil bleibt.
     expect(average).toBeLessThan(TICK_MS / 2);
     h.dispose();

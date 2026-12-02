@@ -5,6 +5,7 @@ import {
   Button,
   ClientOp,
   EntityFlag,
+  EventType,
   Faction,
   InputDevice,
   KickReason,
@@ -15,6 +16,7 @@ import {
   PROTOCOL_VERSION,
   PlayerStatus,
   SNAPSHOT_RATE,
+  SelfFlag,
   StateFlag,
   TICK_DT,
   TICK_RATE,
@@ -307,9 +309,16 @@ describe('Nachrichten-Firewall', () => {
 
   it('ignoriert Nachrichten nach der Trennung', () => {
     const conn = h.join('1');
+    const start = { ...h.player('1').state };
     h.shard.onDisconnect(conn);
     expect(() => h.input(conn, { moveZ: 127 })).not.toThrow();
-    expect(h.shard.playerCount).toBe(0);
+    h.ticks(10, () => h.input(conn, { moveZ: 127 }));
+    // Die Figur bleibt für die Reconnect-Frist stehen, aber die alte Verbindung steuert nichts mehr.
+    expect(h.shard.playerCount).toBe(1);
+    expect(h.shard.connectedCount).toBe(0);
+    expect(h.player('1').state.x).toBeCloseTo(start.x, 6);
+    expect(h.player('1').state.z).toBeCloseTo(start.z, 6);
+    expect(h.player('1').lastAppliedTick).toBe(0);
   });
 });
 
@@ -873,7 +882,9 @@ describe('Snapshots', () => {
     expect(JSON.stringify(a.sent)).not.toContain('discord-id-b');
   });
 
-  it('schickt Stammdaten nur einmal und nach einem Wiedereintritt erneut', () => {
+  it('schickt Stammdaten nur einmal und nach einem Wiedereintritt erneut', async () => {
+    h.dispose();
+    h = await createHarness({ limits: { reconnectHoldTicks: 60 } });
     const a = h.join('a', 'Anna');
     let b = h.join('b', 'Ben');
     h.ticks(30, () => {
@@ -882,7 +893,10 @@ describe('Snapshots', () => {
     });
     expect(a.playerInfos()).toHaveLength(1);
     h.shard.onDisconnect(b);
+    // Die Figur ohne Verbindung bleibt sichtbar, bis die Reconnect-Frist abläuft.
     h.ticks(3, () => h.input(a));
+    expect(a.lastSnapshot()!.entities).toHaveLength(1);
+    h.ticks(60, () => h.input(a));
     expect(a.lastSnapshot()!.entities).toHaveLength(0);
     b = h.join('b', 'Ben');
     h.ticks(3, () => {
@@ -974,7 +988,7 @@ describe('Seite und Eingabegerät', () => {
     expect(crew.welcome()!.faction).toBe(Faction.Crew);
     expect(explicit.welcome()!.faction).toBe(Faction.Crew);
     expect(police.welcome()!.faction).toBe(Faction.Police);
-    // Reconnect gibt es noch nicht: Jede Anmeldung beginnt mit einer neuen Figur.
+    // Ein neues Konto bekommt eine neue Figur, nichts wird übernommen.
     expect(police.welcome()!.resumed).toBe(false);
   });
 
@@ -1310,9 +1324,12 @@ describe('Neue Eingabefelder', () => {
 });
 
 describe('Snapshot Version 2', () => {
-  it('schickt den eigenen Zustand mit festen Startwerten und dem gewählten Slot', () => {
+  it('schickt den eigenen Zustand mit Startwerten, Spawn-Schutz und dem gewählten Slot', () => {
     const conn = h.join('1');
     h.ticks(6, () => h.input(conn, { slot: 2, buttons: Button.Fire }));
+    // Leben, Status und Spawn-Schutz kommen aus lifecycle, Heat aus wanted, Slot und Munition
+    // aus combat. Slot 2 der Crew ist die Schrotflinte. Nach dem Wechsel dauert das Ziehen
+    // 12 Ticks: Kein Schuss in 6 Ticks, also bleibt auch der Spawn-Schutz.
     expect(conn.lastSnapshot()!.self).toEqual({
       state: h.shard.getPlayerByUid('1')!.state,
       health: 100,
@@ -1320,14 +1337,14 @@ describe('Snapshot Version 2', () => {
       statusTicks: 0,
       heat: 0,
       slot: 2,
-      ammo: 0,
-      reserve: 0,
+      ammo: 6,
+      reserve: 24,
       burst: 0,
-      flags: 0,
+      flags: SelfFlag.Protected,
     });
   });
 
-  it('zeigt anderen Blickwinkel, Bodenkontakt, Status und Aussehen', () => {
+  it('zeigt anderen Blickwinkel, Bodenkontakt, Status und Aussehen, aber keinen Slot außerhalb der Ladung', () => {
     const viewer = h.join('v', 'Vera');
     const target = h.join('t', 'Tom', { side: 'police' });
     const seen = () => viewer.lastSnapshot()!.entities[0]!;
@@ -1348,7 +1365,9 @@ describe('Snapshot Version 2', () => {
       pitch: 127,
       flags: EntityFlag.Grounded,
       status: PlayerStatus.Alive,
-      look: packLook(3, Faction.Police),
+      // Slot 3 gibt es in der Ladung der Polizei nicht. Andere sehen die Waffe, die der Server
+      // führt, nicht den Wunsch aus der Eingabe.
+      look: packLook(0, Faction.Police),
     });
 
     run(6, { pitch: -PITCH_LIMIT, slot: 0 });
@@ -1375,20 +1394,25 @@ describe('Snapshot Version 2', () => {
       if (entity.flags === 0) airborne++;
     });
     expect(h.shard.getPlayerByUid('j')!.state.flags & StateFlag.JumpHeld).toBe(StateFlag.JumpHeld);
-    // Sichtbar sind nur "am Boden" oder nichts. Zielen kommt erst mit dem Kampfsystem.
+    // Sichtbar sind nur "am Boden" oder nichts. Zielen zeigt nur die Taste Aim.
     expect([...flags].sort()).toEqual([0, EntityFlag.Grounded]);
     expect(airborne).toBeGreaterThan(5);
   });
 
-  it('schickt noch keine Ereignisse', () => {
+  it('schickt bei gehaltenem Abzug der Pistole genau einen Schuss an Schützen und Zeugen', () => {
     const a = h.join('a');
     const b = h.join('b');
     h.ticks(30, () => {
       h.input(a, { buttons: Button.Fire });
       h.input(b);
     });
-    expect(a.events()).toHaveLength(0);
-    expect(b.events()).toHaveLength(0);
+    // Halbautomatisch: Ein gehaltener Abzug schießt einmal, nicht 30-mal.
+    const own = a.events().flatMap((message) => message.events);
+    const witnessed = b.events().flatMap((message) => message.events);
+    expect(own).toHaveLength(1);
+    expect(own[0]).toMatchObject({ type: EventType.Shot, shooter: a.welcome()!.playerId });
+    // Der Zeuge sieht denselben Schuss. Gleiche Seite: kein Treffer-Ereignis, kein Schaden.
+    expect(witnessed).toEqual(own);
   });
 });
 
@@ -1399,10 +1423,10 @@ describe('Aktionen', () => {
     const first = h.action(conn);
     const second = h.action(conn, { requestId: 65535, a: 0xffffffff, b: 1 });
     expect(first).toBe(1);
-    // Noch verarbeitet kein System Aktionen: Die Antwort lautet "unsupported".
+    // Respawn ist nur für eine tote Figur erlaubt: Die Antwort nennt den falschen Zustand.
     expect(conn.actionResults()).toEqual([
-      { type: 'actionResult', requestId: 1, code: ActionError.Unsupported },
-      { type: 'actionResult', requestId: 65535, code: ActionError.Unsupported },
+      { type: 'actionResult', requestId: 1, code: ActionError.InvalidState },
+      { type: 'actionResult', requestId: 65535, code: ActionError.InvalidState },
     ]);
     expect(second).toBe(65535);
     expect(conn.closed).toBe(false);

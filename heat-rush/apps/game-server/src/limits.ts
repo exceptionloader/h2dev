@@ -52,6 +52,19 @@ export interface Limits {
    */
   inputBucketCapacity: number;
   inputBucketRefillPerTick: number;
+  /**
+   * Eigenes, kleines Zeitbudget für Aktionen (zusätzlich zum Budget für alle Nachrichten): Eine
+   * Aktion beschäftigt ein System, deshalb dürfen es nur wenige pro Sekunde sein. Was darüber
+   * liegt, wird ohne Antwort verworfen und zählt als Verstoß "rate_limit".
+   */
+  actionBucketCapacity: number;
+  actionBucketRefillPerTick: number;
+  /**
+   * So lange bleibt eine Figur nach einem Verbindungsabbruch in der Welt (steht still, ist
+   * angreifbar), damit niemand per Disconnect flieht. Meldet sich das Konto in dieser Zeit
+   * wieder an, übernimmt die neue Verbindung die Figur. Gilt nicht für Rauswürfe wegen Verstoß.
+   */
+  reconnectHoldTicks: number;
 
   /**
    * Ticks ohne Fortschritt bei den Bestätigungen, nach denen keine neuen Snapshots mehr
@@ -99,6 +112,9 @@ export const DEFAULT_LIMITS: Limits = {
   maxBacklogTicks: 30,
   inputBucketCapacity: 300,
   inputBucketRefillPerTick: 1.05,
+  actionBucketCapacity: 10,
+  actionBucketRefillPerTick: 5 / 30,
+  reconnectHoldTicks: 60 * 30,
   ackPauseTicks: 15,
   ackMaxLagTicks: 45,
   ackKickTicks: 150,

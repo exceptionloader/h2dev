@@ -14,6 +14,7 @@ import {
 /** Schlüssel mit diesen Anfängen gehören dem Client. Jeder davon muss im Client benutzt sein. */
 const CLIENT_PREFIXES = [
   'action.',
+  'combat.',
   'debug.',
   'device.',
   'error.',

@@ -30,6 +30,9 @@ import { randomBytes } from 'node:crypto';
 import { connect as connectTcp, type Socket } from 'node:net';
 import WebSocket from 'ws';
 
+// Feindliche Kampf-Clients (Schnellfeuer, Backtracking, vorgetäuschte Latenz, ...)
+export * from './combat';
+
 export interface RawClientOptions {
   url: string;
   origin?: string;
