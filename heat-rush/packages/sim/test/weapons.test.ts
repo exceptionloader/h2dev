@@ -176,9 +176,13 @@ describe('Waffenwerte', () => {
     expect(spreadAngle(RIFLE, 0)).toBeLessThan(0.1 * DEGREE);
   });
 
-  it('gibt dem Taser einen Schuss, 10 m Reichweite, keinen Schaden und 150 Ticks Betäubung', () => {
+  it('gibt dem Taser einen Schuss, 8 m Reichweite, keinen Schaden und 150 Ticks Betäubung', () => {
     expect(TASER.magazine).toBe(1);
-    expect(TASER.range).toBe(10);
+    expect(TASER.range).toBe(8);
+    // Kürzer als jede andere Waffe: Tasern geht nur aus der Nähe.
+    for (const weapon of Object.values(WEAPONS)) {
+      if (weapon.id !== WeaponId.Taser) expect(weapon.range).toBeGreaterThan(TASER.range);
+    }
     expect(TASER.stunTicks).toBe(150);
     expect(TASER.lethal).toBe(false);
     expect(TASER.automatic).toBe(false);

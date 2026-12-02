@@ -9,6 +9,36 @@ export interface GameServerConfig {
   levelId: number;
   /** Erlaubte Origin-Header für den WebSocket-Handshake. null = keine Prüfung (nur Entwicklung). */
   allowedOrigins: string[] | null;
+  /**
+   * Nur Tickets aus der Discord-Anmeldung annehmen: Konto-ID von Discord und geprüfte
+   * Activity-Instanz. In Produktion immer an. Der Shard ist die Autorität und verlässt sich
+   * nicht darauf, dass der API-Server richtig konfiguriert ist.
+   */
+  requireDiscordTickets: boolean;
+}
+
+/** Erlaubte Werte für NODE_ENV. Alles andere ist ein Tippfehler und bricht den Start ab. */
+const NODE_ENVS: ReadonlySet<string> = new Set(['', 'development', 'test', 'production']);
+
+/**
+ * Liest NODE_ENV ohne Rücksicht auf Groß- und Kleinschreibung und Leerzeichen. Ein Wert wie
+ * "Production" oder "prod" schaltete sonst still alle Schutzmaßnahmen für Produktion ab.
+ */
+export function readNodeEnv(env: NodeJS.ProcessEnv): string {
+  const value = (env.NODE_ENV ?? '').trim().toLowerCase();
+  if (!NODE_ENVS.has(value)) {
+    throw new Error(
+      `NODE_ENV="${String(env.NODE_ENV).slice(0, 40)}" ist unbekannt (erlaubt: development, test, production oder leer)`,
+    );
+  }
+  return value;
+}
+
+/** true, wenn value genau ein Origin ist (Schema, Host, Port), ohne Pfad und ohne "/" am Ende. */
+function isExactOrigin(value: string): boolean {
+  if (!URL.canParse(value)) return false;
+  const url = new URL(value);
+  return (url.protocol === 'https:' || url.protocol === 'http:') && url.origin === value;
 }
 
 function intFromEnv(
@@ -29,7 +59,7 @@ function intFromEnv(
 
 /** Liest die Konfiguration aus Umgebungsvariablen und bricht bei unsicheren Werten ab. */
 export function loadConfig(env: NodeJS.ProcessEnv = process.env): GameServerConfig {
-  const production = env.NODE_ENV === 'production';
+  const production = readNodeEnv(env) === 'production';
   const sessionSecret = env.SESSION_SECRET ?? '';
   if (sessionSecret.length < MIN_SECRET_LENGTH) {
     throw new Error(`SESSION_SECRET fehlt oder ist kürzer als ${MIN_SECRET_LENGTH} Zeichen`);
@@ -42,6 +72,15 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): GameServerConf
       .split(',')
       .map((origin) => origin.trim())
       .filter((origin) => origin.length > 0);
+    for (const origin of allowedOrigins) {
+      // Der Handshake vergleicht exakt. Ein Schrägstrich am Ende oder ein Pfad sperrte sonst
+      // unbemerkt alle Spieler aus, während der Server scheinbar normal läuft.
+      if (!isExactOrigin(origin)) {
+        throw new Error(
+          `ALLOWED_ORIGINS enthält keinen gültigen Origin: "${origin}" (erwartet wird z. B. https://<APP_ID>.discordsays.com, ohne Pfad und ohne Schrägstrich am Ende)`,
+        );
+      }
+    }
   } else if (production) {
     throw new Error(
       'ALLOWED_ORIGINS muss in Produktion gesetzt sein (z. B. https://<APP_ID>.discordsays.com)',
@@ -58,5 +97,6 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): GameServerConf
     maxPlayers: intFromEnv(env, 'MAX_PLAYERS', 80, 1, 256),
     levelId: intFromEnv(env, 'LEVEL_ID', 1, 0, 65535),
     allowedOrigins,
+    requireDiscordTickets: production,
   };
 }

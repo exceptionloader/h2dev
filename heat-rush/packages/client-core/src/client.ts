@@ -48,10 +48,12 @@ export interface InputSample {
   target: number;
 }
 
-/** Stammdaten eines anderen Spielers, wie der Server sie mitgeteilt hat. */
+/**
+ * Stammdaten eines anderen Spielers, wie der Server sie mitgeteilt hat. Die Seite gehört nicht
+ * dazu: Ob jemand Polizist ist, zeigt nur seine Uniform (unpackLook(entity.look).faction).
+ */
 export interface PlayerInfo {
   name: string;
-  faction: Faction;
 }
 
 export type ClientStatus = 'connecting' | 'authenticating' | 'playing' | 'closed';
@@ -141,6 +143,8 @@ const SNAP_DISTANCE = 3;
 /**
  * Kommt so lange kein Snapshot an, gilt die Verbindung als gestört. Der Client erzeugt dann
  * keine neuen Eingaben mehr. Sie kämen ohnehin zu spät beim Server an und würden verfallen.
+ * Ausnahme: Solange ein empfangener Snapshot noch nicht bestätigt ist, sendet der Client weiter
+ * (siehe update()).
  */
 const STALL_TIMEOUT_MS = 500;
 
@@ -151,9 +155,14 @@ const LEAD_TARGET_MAX = 4;
 const LEAD_RELAX_MS = 10_000;
 /** Das Simulationstempo wird um höchstens diesen Anteil nachgeregelt. */
 const MAX_RATE_ADJUST = 0.02;
-/** Ab dieser Abweichung (in Ticks) wird die Tick-Uhr hart neu gestellt statt nachgeregelt. */
-const HARD_RESYNC_TICKS = 6;
-/** So viele Snapshots in Folge muss die Abweichung bestehen (einzelne Ausreißer zählen nicht). */
+/**
+ * Liegt der gemeldete Vorlauf über diesem Wert oder unter 0, wird die Tick-Uhr hart neu gestellt
+ * statt nachgeregelt. Unter 0 kommt jede Eingabe zu spät an und verfällt. Der Server nimmt
+ * höchstens 8 Ticks Vorlauf an: Die Grenze muss darunter bleiben, sonst verfiele in der Lücke
+ * dazwischen jede Eingabe als "zu früh", während die Uhr nur um 2 % nachgeregelt würde.
+ */
+const LEAD_HARD_MAX = 6;
+/** So viele Meldungen in Folge muss die Abweichung bestehen (einzelne Ausreißer zählen nicht). */
 const HARD_RESYNC_SNAPSHOTS = 3;
 
 /** Gemeldete Darstellungsverzögerung, solange die Interpolation noch nichts weiß: 3 Ticks. */
@@ -219,6 +228,12 @@ export class GameClient {
   private offTargetSnapshots = 0;
   /** Rückmeldungen zählen erst wieder, wenn der Server Eingaben ab diesem Tick gesehen hat. */
   private leadBarrierTick = 0;
+  /** Neueste eigene Eingabe, deren Empfang der Server bisher gemeldet hat (Tick-Nummer). */
+  private serverInputTick = 0;
+  /** Snapshot-Tick der letzten Meldung, mit der neue Eingaben beim Server angekommen waren. */
+  private lastFreshSnapshotTick = 0;
+  /** Snapshot-Tick, den die zuletzt gesendete Eingabe bestätigt hat. */
+  private lastAckSentTick = 0;
 
   // Sichtbarer Versatz nach einer Korrektur, wird zeitlich ausgeblendet
   private offsetX = 0;
@@ -299,7 +314,7 @@ export class GameClient {
     return this.infos.get(id)?.name;
   }
 
-  /** Name und Seite eines anderen Spielers, solange er übertragen wird. */
+  /** Stammdaten (Name) eines anderen Spielers, solange er übertragen wird. */
   getPlayerInfo(id: number): Readonly<PlayerInfo> | undefined {
     return this.infos.get(id);
   }
@@ -389,7 +404,7 @@ export class GameClient {
         if (this.currentStatus === 'playing') this.handleSnapshot(message);
         break;
       case 'playerInfo':
-        this.infos.set(message.id, { name: message.name, faction: message.faction });
+        this.infos.set(message.id, { name: message.name });
         break;
       case 'kick':
         this.finish({ kind: 'kicked', reason: message.reason });
@@ -454,7 +469,13 @@ export class GameClient {
     this.lastUpdateMs = nowMs;
 
     if (this.lastSnapshotAtMs === null) this.lastSnapshotAtMs = nowMs;
-    this.stats.stalled = nowMs - this.lastSnapshotAtMs > STALL_TIMEOUT_MS;
+    // Still wird der Client nur, wenn er alles bestätigt hat, was bei ihm angekommen ist. Die
+    // Bestätigung steckt in den Eingaben, und der Server pausiert seine Snapshots, wenn sie
+    // ausbleibt. Schwiege der Client auch mit einem unbestätigten Snapshot, warteten nach einer
+    // Lücke (Tab im Hintergrund, langer Frame) beide Seiten für immer aufeinander.
+    this.stats.stalled =
+      nowMs - this.lastSnapshotAtMs > STALL_TIMEOUT_MS &&
+      this.stats.lastSnapshotTick === this.lastAckSentTick;
     if (this.stats.stalled) {
       // Die Tick-Uhr bleibt stehen. Nach dem Hänger meldet der Server einen zu kleinen Vorlauf,
       // und die Uhr wird neu gestellt.
@@ -463,14 +484,24 @@ export class GameClient {
     }
     this.accumulatorMs += elapsed * this.rateScale;
 
+    // Mehr Zeit vergangen, als in einem Frame simuliert wird (langer Frame, Tab im Hintergrund):
+    // Die überzähligen Ticks werden als Tick-Nummern übersprungen. Der Server ersetzt sie ohnehin
+    // selbst. Bliebe stattdessen die Tick-Uhr zurück, kämen danach alle Eingaben zu spät an.
+    const due = Math.floor(this.accumulatorMs / TICK_MS);
+    if (due > MAX_TICKS_PER_UPDATE) {
+      const skip = Math.min(due - MAX_TICKS_PER_UPDATE, MAX_PENDING_INPUTS / 2);
+      this.accumulatorMs -= skip * TICK_MS;
+      this.skipTicks(skip, nowMs);
+    }
+
     let ticks = 0;
     while (this.accumulatorMs >= TICK_MS && ticks < MAX_TICKS_PER_UPDATE) {
       this.accumulatorMs -= TICK_MS;
       ticks++;
       this.runTick(nowMs, sampleInput());
     }
-    // Nach einer langen Pause (Tab im Hintergrund) nicht alles nachholen. Die Tick-Uhr hängt
-    // dann hinterher und wird über die Rückmeldung des Servers neu gestellt.
+    // Nach einer sehr langen Pause bleibt ein Rest, der weder simuliert noch übersprungen wurde.
+    // Die Tick-Uhr hängt dann hinterher und wird über die Rückmeldung des Servers neu gestellt.
     if (this.accumulatorMs >= TICK_MS) this.accumulatorMs = this.accumulatorMs % TICK_MS;
   }
 
@@ -498,6 +529,7 @@ export class GameClient {
       }),
     );
     this.stats.inputsSent++;
+    this.lastAckSentTick = this.stats.lastSnapshotTick;
     this.lastRealInput = input;
     this.skippedSinceReal = 0;
     this.advance(input, nowMs, false);
@@ -543,6 +575,21 @@ export class GameClient {
   }
 
   /**
+   * Überspringt `count` Tick-Nummern, ohne Eingaben dafür zu senden. Der Server ersetzt diese
+   * Ticks nach einer festen Regel (substituteInput). Die Vorhersage rechnet dieselbe Regel nach,
+   * damit sie weiter zum Server passt.
+   */
+  private skipTicks(count: number, nowMs: number): void {
+    for (let i = 0; i < count; i++) {
+      this.clientTick++;
+      this.skippedSinceReal++;
+      this.advance(substituteInput(this.lastRealInput, this.skippedSinceReal), nowMs, true);
+    }
+    // Ohne Übergang weiterrechnen: Die übersprungenen Ticks sollen nicht sichtbar "nachlaufen".
+    this.previous = this.predicted;
+  }
+
+  /**
    * Stellt die Tick-Uhr um `shift` Ticks vor (positiv) oder hält sie an (negativ).
    *
    * Vorstellen heißt: Tick-Nummern überspringen. Der Server bekommt für diese Ticks keine
@@ -553,14 +600,7 @@ export class GameClient {
   private resync(shift: number, nowMs: number): void {
     this.stats.resyncs++;
     if (shift > 0) {
-      const steps = Math.min(shift, MAX_PENDING_INPUTS / 2);
-      for (let i = 0; i < steps; i++) {
-        this.clientTick++;
-        this.skippedSinceReal++;
-        this.advance(substituteInput(this.lastRealInput, this.skippedSinceReal), nowMs, true);
-      }
-      // Ohne Übergang weiterrechnen: Die übersprungenen Ticks sollen nicht sichtbar "nachlaufen".
-      this.previous = this.predicted;
+      this.skipTicks(Math.min(shift, MAX_PENDING_INPUTS / 2), nowMs);
     } else if (shift < 0) {
       this.accumulatorMs += shift * TICK_MS;
     }
@@ -587,16 +627,35 @@ export class GameClient {
     }
     this.stats.leadTarget = this.leadTarget;
 
+    // Eine Meldung ohne neu angekommene Eingaben sagt nichts über die Tick-Uhr: Der Vorlauf
+    // sinkt dann nur, weil gerade nichts ankommt (eigener langer Frame, kurzer Hänger der
+    // Leitung). Die fehlenden Eingaben sind in dem Moment schon unterwegs. Wer darauf die Uhr
+    // vorstellt, landet danach zu weit vorn.
+    const receivedTick = snapshot.tick + snapshot.lead;
+    const fresh = receivedTick > this.serverInputTick;
+    if (fresh) {
+      this.serverInputTick = receivedTick;
+      this.lastFreshSnapshotTick = snapshot.tick;
+    }
+
     const error = this.leadTarget - snapshot.lead;
-    if (Math.abs(error) >= HARD_RESYNC_TICKS) {
-      this.offTargetSnapshots++;
+    if (snapshot.lead < 0 || snapshot.lead > LEAD_HARD_MAX) {
+      if (fresh) this.offTargetSnapshots++;
       if (this.offTargetSnapshots >= HARD_RESYNC_SNAPSHOTS) {
-        this.resync(error, nowMs);
+        // Vor nur bis zum kleinsten Vorlauf, den Rest regelt das Tempo. Ein Latenzsprung ist oft
+        // nach Sekundenbruchteilen vorbei: Wer bis zum vollen Ziel vorspringt, liegt danach über
+        // der Grenze des Servers, und seine Eingaben verfallen als zu früh.
+        this.resync(snapshot.lead < 0 ? LEAD_TARGET_MIN - snapshot.lead : error, nowMs);
         return;
       }
     } else {
       this.offTargetSnapshots = 0;
     }
+
+    // Seit mehr als einem Frame voller Ticks ist keine neue Eingabe angekommen (Tab im
+    // Hintergrund, Hänger): Die Meldung taugt auch nicht für die Feinregelung. Viele solcher
+    // Meldungen zwischen zwei Schüben schöben das Tempo sonst dauerhaft nach oben.
+    if (!fresh && snapshot.tick - this.lastFreshSnapshotTick > MAX_TICKS_PER_UPDATE) return;
 
     this.leadSmoothed =
       this.leadSmoothed === null ? snapshot.lead : this.leadSmoothed * 0.9 + snapshot.lead * 0.1;

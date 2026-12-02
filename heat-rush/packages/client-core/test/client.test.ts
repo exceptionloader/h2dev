@@ -23,6 +23,7 @@ import {
   decodeClientMessage,
   encodeServerMessage,
   packLook,
+  unpackLook,
   type ActionCode,
   type ActionMessage,
   type CharacterState,
@@ -138,7 +139,11 @@ interface Rig {
   clock: { now: number };
   start: CharacterState;
   welcome(overrides?: Partial<Extract<ServerMessage, { type: 'welcome' }>>): void;
-  snapshot(tick: number, self?: Partial<SelfState>, entities?: PlayerEntity[]): void;
+  /**
+   * Liefert einen Snapshot aus. Ohne `lead` meldet er keinen Vorlauf: Dann regelt der Client
+   * sein Tempo nicht nach, und die Tests bleiben auf den Tick genau steuerbar.
+   */
+  snapshot(tick: number, self?: Partial<SelfState>, entities?: PlayerEntity[], lead?: number): void;
   /** Lässt die Uhr des Clients laufen und führt genau `count` Simulations-Ticks aus. */
   ticks(count: number, sample?: InputSample): void;
 }
@@ -176,17 +181,9 @@ function createRig(options: Partial<GameClientOptions> = {}): Rig {
       });
       client.update(clock.now, () => NEUTRAL);
     },
-    snapshot(tick, self = {}, entities = []) {
+    snapshot(tick, self = {}, entities = [], lead = LEAD_UNKNOWN) {
       if (self.state) confirmed = self.state;
-      socket.deliver({
-        type: 'snapshot',
-        tick,
-        // Ohne bekannten Vorlauf regelt der Client sein Tempo nicht nach: Die Tests bleiben
-        // dadurch auf den Tick genau steuerbar.
-        lead: LEAD_UNKNOWN,
-        self: selfState(confirmed, self),
-        entities,
-      });
+      socket.deliver({ type: 'snapshot', tick, lead, self: selfState(confirmed, self), entities });
     },
     ticks(count, sample = NEUTRAL) {
       for (let i = 0; i < count; i++) {
@@ -393,6 +390,198 @@ describe('Eingabe-Frames', () => {
   });
 });
 
+describe('Hänger und lange Frames', () => {
+  const update = (rig: Rig, afterMs: number, sample: InputSample = NEUTRAL): void => {
+    rig.clock.now += afterMs;
+    rig.client.update(rig.clock.now, () => sample);
+  };
+
+  it('schweigt nach 500 ms ohne Snapshot, aber nie mit einem unbestätigten Snapshot', () => {
+    const rig = createRig();
+    rig.welcome();
+    rig.snapshot(WELCOME_TICK + 1);
+    rig.ticks(3);
+    // Es kommt nichts mehr an: Nach 500 ms erzeugt der Client keine Eingaben mehr.
+    update(rig, 600);
+    expect(rig.client.stats.stalled).toBe(true);
+    const sent = rig.socket.inputs().length;
+    update(rig, 100);
+    expect(rig.socket.inputs()).toHaveLength(sent);
+
+    // Ein Snapshot kommt an, aber update() läuft lange nicht (Tab im Hintergrund). Beim
+    // nächsten Aufruf ist dieser Snapshot schon älter als 500 ms.
+    rig.snapshot(WELCOME_TICK + 5);
+    update(rig, 1100);
+    // Er ist noch unbestätigt: Schwiege der Client jetzt, pausierte der Server seine Snapshots
+    // mangels Bestätigung, und beide warteten für immer aufeinander.
+    expect(rig.client.stats.stalled).toBe(false);
+    expect(rig.socket.inputs().length).toBeGreaterThan(sent);
+    expect(rig.socket.inputs().at(-1)!.ackTick).toBe(WELCOME_TICK + 5);
+
+    // Jetzt ist alles bestätigt. Ohne neue Snapshots schweigt der Client wieder.
+    const sentAfterAck = rig.socket.inputs().length;
+    update(rig, 600);
+    expect(rig.client.stats.stalled).toBe(true);
+    expect(rig.socket.inputs()).toHaveLength(sentAfterAck);
+  });
+
+  it('überspringt nach einem langen Frame die Ticks, die es nicht mehr simuliert', () => {
+    const rig = createRig();
+    rig.welcome();
+    rig.ticks(3, FORWARD);
+    expect(rig.socket.inputs().at(-1)!.tick).toBe(FIRST_INPUT_TICK + 2);
+    // Ein Frame dauert zehn Ticks. Simuliert werden höchstens fünf pro Frame.
+    update(rig, 10 * TICK_MS + 0.01, FORWARD);
+    const ticks = rig.socket.inputs().map((input) => input.tick);
+    // Die fünf gesendeten Eingaben gelten für die jüngsten fünf Ticks. Die Tick-Uhr ist nicht
+    // zurückgefallen: Die Nummern dazwischen wurden übersprungen.
+    expect(ticks.slice(-5)).toEqual([8, 9, 10, 11, 12].map((offset) => FIRST_INPUT_TICK + offset));
+    expect(ticks).toHaveLength(8);
+    // Das ist kein Neustellen der Uhr: Sie lief richtig, nur der Frame war lang. Die Regelung
+    // des Vorlaufs läuft deshalb unverändert weiter.
+    expect(rig.client.stats.resyncs).toBe(0);
+
+    // Für die übersprungenen Ticks rechnet die Vorhersage dieselbe Ersatzregel wie der Server:
+    // dreimal die letzte Eingabe, danach ohne Tasten.
+    const forward: SimInput = { moveX: 0, moveZ: 127, yaw: 0, buttons: Button.Sprint };
+    const idle: SimInput = { moveX: 0, moveZ: 0, yaw: 0, buttons: 0 };
+    let server = rig.start;
+    for (const input of [
+      ...Array<SimInput>(3).fill(forward), // echte Eingaben
+      ...Array<SimInput>(3).fill(forward), // wiederholt
+      ...Array<SimInput>(2).fill(idle), // ohne Tasten
+      ...Array<SimInput>(5).fill(forward), // echte Eingaben nach dem langen Frame
+    ]) {
+      server = world.step(server, input);
+    }
+    expect(rig.client.predictedState).toEqual(server);
+    rig.snapshot(FIRST_INPUT_TICK + 12, { state: server });
+    expect(rig.client.stats.corrections).toBe(0);
+  });
+
+  it('wertet die Rückmeldungen des Servers auch dann aus, wenn jeder Frame Ticks überspringt', () => {
+    const rig = createRig();
+    rig.welcome();
+    rig.ticks(1);
+    // 5 FPS: Jeder Frame dauert sechs Ticks, einer davon wird übersprungen. Der Server meldet
+    // dazu durchgehend, dass die Eingaben zwei Ticks zu spät ankommen.
+    let serverTick = FIRST_INPUT_TICK + 2;
+    const newestPerFrame: number[] = [];
+    for (let frame = 0; frame < 5; frame++) {
+      update(rig, 6 * TICK_MS + 0.01);
+      const newest = rig.socket.inputs().at(-1)!.tick;
+      newestPerFrame.push(newest);
+      serverTick = Math.max(serverTick + 1, newest + 2);
+      rig.snapshot(serverTick, {}, [], newest - serverTick);
+    }
+    // Nach der dritten Meldung in Folge wird die Uhr um 4 Ticks vorgestellt (bis zum kleinsten
+    // Vorlauf 2, gemeldet -2). Würde jeder lange Frame die Regelung zurücksetzen, käme es nie
+    // dazu, und bei niedriger Bildrate verfiele dauerhaft jede Eingabe.
+    const steps = newestPerFrame.slice(1).map((tick, i) => tick - newestPerFrame[i]!);
+    expect(steps).toEqual([6, 6, 6 + 4, 6]);
+    expect(rig.client.stats.resyncs).toBe(1);
+  });
+
+  it('überspringt bei normalen Frames nichts', () => {
+    const rig = createRig();
+    rig.welcome();
+    for (let i = 0; i < 20; i++) {
+      rig.snapshot(WELCOME_TICK + 1 + i);
+      update(rig, 5 * TICK_MS + 0.01);
+    }
+    const ticks = rig.socket.inputs().map((input) => input.tick);
+    expect(ticks).toEqual(Array.from({ length: 100 }, (_, i) => FIRST_INPUT_TICK + i));
+    expect(rig.client.stats.resyncs).toBe(0);
+  });
+});
+
+describe('Regelung des Vorlaufs', () => {
+  /** Meldet dem Client, dass der Server zum Tick `tick` Eingaben bis `receivedTick` hat. */
+  const report = (rig: Rig, tick: number, receivedTick: number): void =>
+    rig.snapshot(tick, {}, [], receivedTick - tick);
+
+  const playing = (): Rig => {
+    const rig = createRig();
+    rig.welcome();
+    rig.ticks(6);
+    expect(rig.socket.inputs().at(-1)!.tick).toBe(FIRST_INPUT_TICK + 5);
+    return rig;
+  };
+  const LAST_SENT = FIRST_INPUT_TICK + 5;
+
+  it('stellt die Uhr nicht vor, wenn der Vorlauf nur sinkt, weil gerade nichts ankommt', () => {
+    const rig = playing();
+    // Die Leitung hängt (oder der eigene Frame dauert lange): Der Server hat weiter nur die
+    // Eingaben bis LAST_SENT und meldet deshalb einen immer kleineren Vorlauf.
+    for (let tick = LAST_SENT + 1; tick <= LAST_SENT + 10; tick++) report(rig, tick, LAST_SENT);
+    expect(rig.client.stats.lead).toBe(-10);
+    // Diese Meldungen sagen nichts über die Tick-Uhr: Die fehlenden Eingaben sind unterwegs.
+    expect(rig.client.stats.resyncs).toBe(0);
+    rig.ticks(1);
+    expect(rig.socket.inputs().at(-1)!.tick).toBe(LAST_SENT + 1);
+  });
+
+  it('stellt die Uhr vor, wenn neue Eingaben dreimal in Folge zu spät ankommen', () => {
+    const rig = playing();
+    // Jede Meldung zeigt eine neu angekommene Eingabe, aber immer zwei Ticks zu spät.
+    report(rig, LAST_SENT - 1, LAST_SENT - 3);
+    report(rig, LAST_SENT, LAST_SENT - 2);
+    expect(rig.client.stats.resyncs).toBe(0);
+    report(rig, LAST_SENT + 1, LAST_SENT - 1);
+    // Mit Vorlauf -2 verfällt jede Eingabe. Nachregeln um 2 % dauerte Sekunden.
+    expect(rig.client.stats.resyncs).toBe(1);
+    // Der angestrebte Vorlauf ist wegen der Verspätung auf 3 gestiegen. Vorgestellt wird aber
+    // nur bis zum kleinsten Vorlauf von 2: 2 - (-2) = 4 Ticks vor. Den Rest regelt das Tempo.
+    expect(rig.client.stats.leadTarget).toBe(3);
+    rig.ticks(1);
+    expect(rig.socket.inputs().at(-1)!.tick).toBe(LAST_SENT + 4 + 1);
+  });
+
+  it('hält die Uhr an, wenn der Vorlauf über 6 liegt, also bevor der Server Eingaben ablehnt', () => {
+    const rig = playing();
+    // Vorlauf 7: noch innerhalb der 8 Ticks, die der Server annimmt, aber nah an der Grenze.
+    report(rig, LAST_SENT - 9, LAST_SENT - 2);
+    report(rig, LAST_SENT - 8, LAST_SENT - 1);
+    expect(rig.client.stats.resyncs).toBe(0);
+    report(rig, LAST_SENT - 7, LAST_SENT);
+    expect(rig.client.stats.resyncs).toBe(1);
+    // Zurückstellen geht nicht (Tick-Nummern steigen nur): Der Client wartet 7 - 2 = 5 Ticks.
+    const sent = rig.socket.inputs().length;
+    for (let i = 0; i < 5; i++) {
+      rig.clock.now += TICK_MS;
+      rig.client.update(rig.clock.now, () => NEUTRAL);
+    }
+    expect(rig.socket.inputs()).toHaveLength(sent);
+    rig.ticks(1);
+    expect(rig.socket.inputs().at(-1)!.tick).toBe(LAST_SENT + 1);
+  });
+
+  it('regelt bei einem Vorlauf von 0 bis 6 nur das Tempo nach', () => {
+    for (const lead of [0, 1, 4, 6]) {
+      const rig = playing();
+      for (let i = 0; i < 6; i++) report(rig, LAST_SENT - 5 + i - lead, LAST_SENT - 5 + i);
+      expect(rig.client.stats.lead, String(lead)).toBe(lead);
+      expect(rig.client.stats.resyncs, String(lead)).toBe(0);
+    }
+  });
+
+  it('zählt einen einzelnen Ausreißer nicht', () => {
+    const rig = playing();
+    report(rig, LAST_SENT - 3, LAST_SENT - 5);
+    report(rig, LAST_SENT - 2, LAST_SENT - 4);
+    // Dazwischen eine Meldung im grünen Bereich: Die Zählung beginnt von vorn.
+    report(rig, LAST_SENT - 1, LAST_SENT);
+    rig.ticks(3);
+    report(rig, LAST_SENT + 3, LAST_SENT + 1);
+    report(rig, LAST_SENT + 4, LAST_SENT + 2);
+    expect(rig.client.stats.lead).toBe(-2);
+    expect(rig.client.stats.resyncs).toBe(0);
+    // Die dritte verspätete Meldung in Folge stellt die Uhr dann doch.
+    report(rig, LAST_SENT + 5, LAST_SENT + 3);
+    expect(rig.client.stats.resyncs).toBe(1);
+  });
+});
+
 describe('Eigener Zustand', () => {
   it('liefert den eigenen Zustand aus dem letzten Snapshot', () => {
     const rig = createRig();
@@ -549,21 +738,33 @@ describe('Andere Spieler', () => {
     expect(rig.client.getRemoteEntities((t0 + 3) * TICK_MS)[0]!.pitch).toBe(0);
   });
 
-  it('merkt sich Namen und Seite und vergisst beides, wenn jemand nicht mehr übertragen wird', () => {
+  it('merkt sich Namen und vergisst sie, wenn jemand nicht mehr übertragen wird', () => {
     const rig = createRig();
     rig.welcome();
-    rig.socket.deliver({ type: 'playerInfo', id: 9, faction: Faction.Police, name: 'Paul' });
-    rig.socket.deliver({ type: 'playerInfo', id: 10, faction: Faction.Crew, name: 'Rita' });
+    rig.socket.deliver({ type: 'playerInfo', id: 9, name: 'Paul' });
+    rig.socket.deliver({ type: 'playerInfo', id: 10, name: 'Rita' });
     rig.snapshot(WELCOME_TICK + 1, {}, [entity({ id: 9 }), entity({ id: 10 })]);
     expect(rig.client.getName(9)).toBe('Paul');
-    expect(rig.client.getPlayerInfo(9)).toEqual({ name: 'Paul', faction: Faction.Police });
-    expect(rig.client.getPlayerInfo(10)).toEqual({ name: 'Rita', faction: Faction.Crew });
+    expect(rig.client.getPlayerInfo(9)).toEqual({ name: 'Paul' });
+    expect(rig.client.getPlayerInfo(10)).toEqual({ name: 'Rita' });
     expect(rig.client.getPlayerInfo(11)).toBeUndefined();
 
     rig.snapshot(WELCOME_TICK + 2, {}, [entity({ id: 10 })]);
     expect(rig.client.getPlayerInfo(9)).toBeUndefined();
     expect(rig.client.getName(9)).toBeUndefined();
     expect(rig.client.getName(10)).toBe('Rita');
+  });
+
+  it('kennt die Seite anderer nur aus dem, was man sieht (Uniform), nicht aus den Stammdaten', () => {
+    const rig = createRig();
+    rig.welcome();
+    rig.socket.deliver({ type: 'playerInfo', id: 9, name: 'Paul' });
+    const t0 = WELCOME_TICK + 1;
+    rig.clock.now = t0 * TICK_MS;
+    rig.snapshot(t0, {}, [entity({ id: 9, look: packLook(1, Faction.Police) })]);
+    expect(Object.keys(rig.client.getPlayerInfo(9)!)).toEqual(['name']);
+    const seen = rig.client.getRemoteEntities(t0 * TICK_MS)[0]!;
+    expect(unpackLook(seen.look)).toEqual({ slot: 1, faction: Faction.Police });
   });
 });
 

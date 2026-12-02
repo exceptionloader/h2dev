@@ -1,6 +1,7 @@
 import { createHmac } from 'node:crypto';
 import { describe, expect, it } from 'vitest';
 import {
+  DEFAULT_TICKET_TTL_MS,
   TICKET_SIDES,
   TICKET_VERSION,
   TicketReplayGuard,
@@ -43,8 +44,54 @@ describe('Sitzungs-Tickets', () => {
     if (result.ok) {
       expect(result.claims.uid).toBe('1234567890');
       expect(result.claims.name).toBe('Mara');
-      expect(result.claims.exp).toBe(61_000);
+      expect(result.claims.exp).toBe(31_000);
     }
+  });
+
+  it('gilt ohne Angabe 30 Sekunden und keine Millisekunde länger', () => {
+    expect(DEFAULT_TICKET_TTL_MS).toBe(30_000);
+    const ticket = issueTicket({ uid: '1', name: 'A', secret, now: 5000 });
+    expect(verifyTicket(ticket, secret, 5000 + 29_999).ok).toBe(true);
+    expect(verifyTicket(ticket, secret, 5000 + 30_000)).toEqual({ ok: false, error: 'expired' });
+    // Ein Ticket mit der früheren Laufzeit von 60 Sekunden gäbe es nur noch auf Wunsch.
+    expect(verifyTicket(ticket, secret, 5000 + 59_999)).toEqual({ ok: false, error: 'expired' });
+  });
+
+  it('nimmt kein Ticket einer anderen Format-Version an (Version 1 kannte keine Seite)', () => {
+    expect(TICKET_VERSION).toBe(2);
+    const payload = Buffer.from(JSON.stringify(validClaims), 'utf8').toString('base64url');
+    const signatureFor = (version: number): string =>
+      createHmac('sha256', secret)
+        .update(`heatrush-ticket-v${version}.${payload}`)
+        .digest('base64url');
+    // Gegenprobe: Mit der aktuellen Version stimmt die Signatur.
+    expect(verifyTicket(`${payload}.${signatureFor(TICKET_VERSION)}`, secret, 1).ok).toBe(true);
+    // Ein API-Server mit altem Stand signiert mit Version 1: wird abgelehnt, obwohl Geheimnis
+    // und Inhalt stimmen.
+    for (const version of [1, 3]) {
+      expect(verifyTicket(`${payload}.${signatureFor(version)}`, secret, 1)).toEqual({
+        ok: false,
+        error: 'bad_signature',
+      });
+    }
+  });
+
+  it('bleibt auch mit allen Angaben in voller Länge deutlich unter 960 Bytes', () => {
+    // Längste Werte, die verifyTicket annimmt: 64 Zeichen Konto-ID, 32 Zeichen Name (hier Emoji
+    // mit je 4 Bytes), Seite, 128 Zeichen Instanz-ID.
+    const ticket = issueTicket({
+      uid: '9'.repeat(64),
+      name: '🚓'.repeat(32),
+      secret,
+      side: 'police',
+      instanceId: 'i'.repeat(128),
+    });
+    const result = verifyTicket(ticket, secret);
+    expect(result.ok && result.claims.name).toBe('🚓'.repeat(32));
+    expect(result.ok && result.claims.iid).toBe('i'.repeat(128));
+    const bytes = Buffer.byteLength(ticket, 'utf8');
+    expect(bytes).toBeGreaterThan(500);
+    expect(bytes).toBeLessThanOrEqual(700);
   });
 
   it('lehnt abgelaufene Tickets ab', () => {

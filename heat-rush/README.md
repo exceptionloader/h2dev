@@ -8,7 +8,7 @@ bewegen und einander sehen. Waffen, Heists und die Stadt Port Solano folgen in M
 
 ## Schnellstart (lokal, ohne Discord)
 
-Voraussetzungen: Node.js 22 oder neuer, pnpm 10.
+Voraussetzungen: Node.js 22.9 oder neuer, pnpm 10.
 
 ```bash
 pnpm install
@@ -22,28 +22,47 @@ pnpm dev
 
 | Prozess       | Adresse                | Aufgabe                                       |
 | ------------- | ---------------------- | --------------------------------------------- |
-| Client (Vite) | http://localhost:5173  | Spiel im Browser                              |
+| Client (Vite) | http://127.0.0.1:5173  | Spiel im Browser (nur vom eigenen Rechner)    |
 | API           | http://127.0.0.1:3001  | Anmeldung, stellt Sitzungs-Tickets aus        |
 | Game-Server   | ws://127.0.0.1:3002/ws | Autoritative Spielwelt (30 Ticks pro Sekunde) |
 
-Öffne http://localhost:5173/?name=Mara in zwei Browserfenstern (zweites Fenster mit anderem Namen).
+Öffne http://127.0.0.1:5173/?name=Mara in zwei Browserfenstern (zweites Fenster mit anderem Namen).
 Steuerung: WASD laufen, Shift sprinten, Leertaste springen, Maus umsehen (ins Bild klicken), F3 Debug-Anzeige.
 
 Wie du das Spiel in Discord startest, steht in [`docs/M1.md`](docs/M1.md).
 
 ## Befehle
 
-| Befehl              | Wirkung                                              |
-| ------------------- | ---------------------------------------------------- |
-| `pnpm dev`          | Alle drei Prozesse im Entwicklungsmodus              |
-| `pnpm test`         | Alle Tests (Vitest)                                  |
-| `pnpm typecheck`    | TypeScript-Prüfung aller Pakete                      |
-| `pnpm lint`         | ESLint                                               |
-| `pnpm build`        | Produktions-Builds (Client, API, Game-Server)        |
-| `pnpm check:bundle` | Prüft, dass kein Server-Code im Client-Bundle steckt |
-| `pnpm smoke` | Rauchtest im echten Browser (braucht Playwright mit Chromium) |
-| `pnpm determinism` | Vergleicht die Simulation in Node und in Browsern (braucht Playwright) |
-| `pnpm verify`           | Alles zusammen, wie in der CI                        |
+| Befehl              | Wirkung                                                                  |
+| ------------------- | ------------------------------------------------------------------------ |
+| `pnpm dev`          | Alle drei Prozesse im Entwicklungsmodus                                  |
+| `pnpm test`         | Alle Tests (Vitest)                                                      |
+| `pnpm typecheck`    | TypeScript-Prüfung aller Pakete                                          |
+| `pnpm lint`         | ESLint                                                                   |
+| `pnpm format:check` | Prettier-Prüfung                                                         |
+| `pnpm build`        | Produktions-Builds (Client, API, Game-Server)                            |
+| `pnpm check:bundle` | Prüft, dass kein Server-Code im Client-Bundle steckt                     |
+| `pnpm smoke`        | Rauchtest im echten Browser, auch mit nachgebautem Discord (Playwright)  |
+| `pnpm determinism`  | Vergleicht die Simulation in Node und in Browsern (Playwright)           |
+| `pnpm verify`       | Alles außer den Browser-Prüfungen: Format, Typen, Linter, Tests, Builds, Bundle-Prüfung |
+
+`pnpm smoke` und `pnpm determinism` brauchen Playwright. Es gehört nicht zu den
+Projekt-Abhängigkeiten. Lokal installieren mit
+
+```bash
+pnpm add -Dw playwright && pnpm exec playwright install chromium   # für determinism auch: firefox webkit
+```
+
+Das ändert `package.json` und `pnpm-lock.yaml`. Diese Änderung nicht committen.
+
+## Betrieb
+
+Gebaute Server (`pnpm build`, dann `pnpm --filter @heatrush/api start` und
+`pnpm --filter @heatrush/game-server start`) sind immer Produktionsserver, auch ohne `NODE_ENV`: Die
+Entwickler-Anmeldung startet nicht, die Instanzprüfung lässt sich nicht abschalten,
+`ALLOWED_ORIGINS` ist Pflicht, und der Game-Server nimmt nur Tickets aus der Discord-Anmeldung an.
+Für die Entwicklung gibt es `pnpm dev`. Benutze lokal ein anderes `SESSION_SECRET` als auf dem
+öffentlichen Server.
 
 ## Aufbau
 

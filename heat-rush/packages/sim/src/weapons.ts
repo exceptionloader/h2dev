@@ -194,7 +194,7 @@ export const WEAPONS: Readonly<Record<WeaponId, WeaponDef>> = Object.freeze({
     spreadMax: 8,
     stunTicks: 0,
   }),
-  // Ein Schuss, 10 m, kein Schaden: betäubt das Ziel für 5 Sekunden (Verhaftung nach Taser).
+  // Ein Schuss, 8 m, kein Schaden: betäubt das Ziel für 5 Sekunden (Verhaftung nach Taser).
   [WeaponId.Taser]: freezeWeapon({
     id: WeaponId.Taser,
     nameKey: 'weapon.taser',
@@ -206,10 +206,10 @@ export const WEAPONS: Readonly<Record<WeaponId, WeaponDef>> = Object.freeze({
     reloadTicks: 75,
     pellets: 1,
     damage: { head: 0, torso: 0, legs: 0 },
-    falloffStart: 10,
-    falloffEnd: 10,
+    falloffStart: 8,
+    falloffEnd: 8,
     minDamageFactor: 1,
-    range: 10,
+    range: 8,
     recoilPattern: [[0, 0]],
     recoilRecoveryTicks: 1,
     spreadBase: 70,

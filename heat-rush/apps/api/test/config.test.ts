@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { loadConfig } from '../src/index';
+import buildOptions from '../tsup.config';
 import { SECRET } from './helpers';
 
 const DISCORD_ENV = {
@@ -93,6 +94,25 @@ describe('loadConfig', () => {
     // Auch vollständige Discord-Zugangsdaten ändern daran nichts.
     expect(() => loadConfig({ ...DISCORD_ENV, ...env })).toThrow(/nie in Produktion/);
     expect(loadConfig({ ...DEV_ENV, NODE_ENV: 'development' }).authMode).toBe('dev');
+  });
+
+  it('baut einen Produktionsserver: Der Build setzt NODE_ENV fest auf production', () => {
+    // Ohne das liefe ein gebauter Server ohne NODE_ENV mit Entwickler-Anmeldung.
+    expect(buildOptions).toMatchObject({ env: { NODE_ENV: 'production' } });
+  });
+
+  it('liest NODE_ENV unabhängig von Schreibweise und lehnt unbekannte Werte ab', () => {
+    // Früher galt nur genau "production": Mit "Production" lief die Entwickler-Anmeldung.
+    for (const value of ['Production', ' production ', 'PRODUCTION\n']) {
+      const env = { ...DEV_ENV, NODE_ENV: value, ALLOWED_ORIGINS: ORIGIN };
+      expect(() => loadConfig(env), JSON.stringify(value)).toThrow(/nie in Produktion/);
+    }
+    for (const value of ['prod', 'staging', 'live', 'dev']) {
+      expect(() => loadConfig({ ...DEV_ENV, NODE_ENV: value }), value).toThrow(/NODE_ENV/);
+    }
+    for (const value of ['', 'development', 'Development', 'test']) {
+      expect(loadConfig({ ...DEV_ENV, NODE_ENV: value }).authMode, value).toBe('dev');
+    }
   });
 
   it('verlangt für die Instanzprüfung ein Bot-Token und lässt sie nur lokal abschalten', () => {

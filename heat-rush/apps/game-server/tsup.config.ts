@@ -9,4 +9,7 @@ export default defineConfig({
   // Die Workspace-Pakete (@heatrush/*) liegen nur als TypeScript-Quelltext vor und müssen
   // deshalb in das Bundle. Echte npm-Pakete (ws, Rapier) bleiben externe Abhängigkeiten.
   noExternal: [/^@heatrush\//],
+  // Ein gebauter Server ist immer ein Produktionsserver: Ersetzt process.env.NODE_ENV beim
+  // Bauen. Ohne das schaltete ein vergessenes NODE_ENV still alle Schutzmaßnahmen ab.
+  env: { NODE_ENV: 'production' },
 });

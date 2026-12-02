@@ -5,7 +5,7 @@
   "type": "module",
   "packageManager": "pnpm@10.28.0",
   "engines": {
-    "node": ">=22"
+    "node": ">=22.9"
   },
   "scripts": {
     "dev": "pnpm -r --parallel --filter \"./apps/*\" dev",
@@ -22,7 +22,7 @@
     "check:bundle": "node tools/check-client-bundle.mjs",
     "smoke": "node tools/smoke/smoke.mjs",
     "determinism": "node tools/determinism/run.mjs",
-    "verify": "pnpm typecheck && pnpm lint && pnpm test && pnpm --filter @heatrush/client build && pnpm check:bundle"
+    "verify": "pnpm format:check && pnpm typecheck && pnpm lint && pnpm test && pnpm build && pnpm check:bundle"
   },
   "devDependencies": {
     "@eslint/js": "^9.17.0",

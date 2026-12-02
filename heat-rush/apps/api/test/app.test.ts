@@ -1,5 +1,5 @@
 import { verifyTicket } from '@heatrush/session';
-import type { LightMyRequestResponse } from 'fastify';
+import type { InjectOptions, LightMyRequestResponse } from 'fastify';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { buildApp, gameNameFor, RATE_LIMIT_MAX } from '../src/index';
 import {
@@ -114,7 +114,8 @@ describe('POST /api/token', () => {
     if (result.ok) {
       expect(result.claims.uid).toBe(USER_ID);
       expect(result.claims.name).toBe(gameNameFor(USER_ID, SECRET));
-      expect(result.claims.exp).toBe(now + 60_000);
+      // Das Ticket gilt 30 Sekunden.
+      expect(result.claims.exp).toBe(now + 30_000);
     }
     expect(test.discord.codes).toEqual([CODE]);
     expect(test.discord.tokens).toEqual([ACCESS_TOKEN]);
@@ -260,7 +261,11 @@ describe('POST /api/dev-login', () => {
     app.inject({ method: 'POST', url: '/api/dev-login', payload });
 
   it('stellt im Entwicklermodus ein Ticket mit bereinigtem Namen aus', async () => {
-    const test = startApp({ authMode: 'dev', discordClientId: null, discordClientSecret: null });
+    const now = 1_700_000_000_000;
+    const test = startApp(
+      { authMode: 'dev', discordClientId: null, discordClientSecret: null },
+      { now: () => now },
+    );
     const response = await devLogin(test, { name: '  Ali\u0000ce‮\n ' });
     expect(response.statusCode).toBe(200);
     expect(response.headers['cache-control']).toBe('no-store');
@@ -268,12 +273,18 @@ describe('POST /api/dev-login', () => {
     expect(Object.keys(body).sort()).toEqual(['name', 'ticket']);
     expect(body.name).toBe('Alice');
 
-    const result = verifyTicket(body.ticket, SECRET);
+    const result = verifyTicket(body.ticket, SECRET, now);
     expect(result.ok).toBe(true);
     if (result.ok) {
       expect(result.claims.name).toBe('Alice');
       expect(result.claims.uid).toMatch(/^dev:[0-9a-f]{12}$/);
+      expect(result.claims.exp).toBe(now + 30_000);
     }
+    // Nach 30 Sekunden ist es wertlos.
+    expect(verifyTicket(body.ticket, SECRET, now + 30_000)).toEqual({
+      ok: false,
+      error: 'expired',
+    });
   });
 
   it('vergibt Standardnamen und jedes Mal eine neue uid', async () => {
@@ -333,8 +344,10 @@ describe('POST /api/dev-login', () => {
   });
 
   it('lässt sich mit NODE_ENV=production gar nicht erst bauen', () => {
-    vi.stubEnv('NODE_ENV', 'production');
-    expect(() => buildApp(configFor({ authMode: 'dev' }))).toThrow(/nie in Produktion/);
+    for (const value of ['production', ' Production ']) {
+      vi.stubEnv('NODE_ENV', value);
+      expect(() => buildApp(configFor({ authMode: 'dev' })), value).toThrow(/nie in Produktion/);
+    }
   });
 });
 
@@ -447,20 +460,58 @@ describe('Allgemeines Verhalten', () => {
     expectBaseHeaders(badUrl.headers);
   });
 
-  it('dämpft Fluten: Nach dem großzügigen Limit folgt 429', async () => {
-    const { app } = startApp();
-    for (let i = 0; i < RATE_LIMIT_MAX; i += 1) {
-      const response = await app.inject({ url: '/api/health' });
-      if (response.statusCode !== 200) throw new Error(`Anfrage ${i} wurde abgelehnt`);
+  /** Sendet count Anfragen und erwartet bei jeder den Status status. */
+  const flood = async (
+    app: TestApp['app'],
+    count: number,
+    status: number,
+    request: InjectOptions,
+  ): Promise<void> => {
+    for (let i = 0; i < count; i += 1) {
+      const response = await app.inject(request);
+      if (response.statusCode !== status) {
+        throw new Error(`Anfrage ${i}: ${response.statusCode} statt ${status}`);
+      }
     }
-    const limited = await app.inject({ url: '/api/health' });
+  };
+
+  it('dämpft Fluten von Anmeldungen: Nach dem großzügigen Limit folgt 429', async () => {
+    const { app } = startApp();
+    const login = { method: 'POST', url: '/api/token', payload: { code: CODE } } as const;
+    await flood(app, RATE_LIMIT_MAX, 200, login);
+    const limited = await app.inject(login);
     expect(limited.statusCode).toBe(429);
     expect(limited.json()).toEqual({ error: 'rate_limited' });
     expect(limited.headers['retry-after']).toBeDefined();
-    // Das Limit zählt pro Adresse über alle Routen, auch über unbekannte.
+    // Unbekannte Pfade haben ihren eigenen Zähler und ihr eigenes Limit.
+    await flood(app, RATE_LIMIT_MAX, 404, { url: '/gibt-es-nicht' });
     expect((await app.inject({ url: '/gibt-es-nicht' })).statusCode).toBe(429);
-    const token = await app.inject({ method: 'POST', url: '/api/token', payload: { code: CODE } });
-    expect(token.statusCode).toBe(429);
+  });
+
+  it('lässt sich das Anmelde-Limit nicht von anderen Anfragen aufbrauchen', async () => {
+    // Hinter einem Proxy kommen alle Anfragen von derselben Adresse. Ein einzelner Client darf
+    // mit billigen Anfragen nicht allen anderen die Anmeldung sperren.
+    const { app } = startApp();
+    await flood(app, RATE_LIMIT_MAX + 50, 200, { url: '/api/health' });
+    await flood(app, RATE_LIMIT_MAX, 404, { url: '/gibt-es-nicht' });
+    await flood(app, 50, 429, { url: '/gibt-es-nicht' });
+    // Anmeldungen mit ungültigem Inhalt scheitern an der Prüfung, bevor sie zählen.
+    await flood(app, RATE_LIMIT_MAX + 50, 400, {
+      method: 'POST',
+      url: '/api/token',
+      payload: { code: CODE, unbekannt: 1 },
+    });
+    const honest = await app.inject({ method: 'POST', url: '/api/token', payload: { code: CODE } });
+    expect(honest.statusCode).toBe(200);
+    expect((await app.inject({ url: '/api/health' })).statusCode).toBe(200);
+  });
+
+  it('gibt auch der Entwickler-Anmeldung ein eigenes Limit', async () => {
+    const { app } = startApp({ authMode: 'dev', discordClientId: null, discordClientSecret: null });
+    await flood(app, RATE_LIMIT_MAX, 404, { url: '/gibt-es-nicht' });
+    const login = { method: 'POST', url: '/api/dev-login', payload: {} } as const;
+    await flood(app, RATE_LIMIT_MAX, 200, login);
+    expect((await app.inject(login)).statusCode).toBe(429);
   });
 
   it('verlangt im Discord-Modus Zugangsdaten oder ein Gateway', () => {

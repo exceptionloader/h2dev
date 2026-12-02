@@ -9,7 +9,6 @@ import { Texture } from '@babylonjs/core/Materials/Textures/texture';
 import { Color3, Color4 } from '@babylonjs/core/Maths/math.color';
 import { Quaternion, Vector3, Vector4 } from '@babylonjs/core/Maths/math.vector';
 import { CreateBox } from '@babylonjs/core/Meshes/Builders/boxBuilder';
-import { CreateCapsule } from '@babylonjs/core/Meshes/Builders/capsuleBuilder';
 import { CreatePlane } from '@babylonjs/core/Meshes/Builders/planeBuilder';
 import { Mesh } from '@babylonjs/core/Meshes/mesh';
 import { TransformNode } from '@babylonjs/core/Meshes/transformNode';
@@ -20,9 +19,11 @@ import { Scene } from '@babylonjs/core/scene';
 // Neustart des Servers leer. Im Produktions-Build entfällt so außerdem das Nachladen.
 import '@babylonjs/core/Shaders/default.fragment';
 import '@babylonjs/core/Shaders/default.vertex';
-import { yawToRadians, type LocalRenderState, type RemoteEntity } from '@heatrush/client-core';
+import { pitchToRadians, yawToRadians, type RemoteEntity } from '@heatrush/client-core';
 import type { BoxDef, BoxKind, LevelDef } from '@heatrush/content';
-import { BODY } from '@heatrush/sim';
+import { Faction, PlayerStatus, unpackLook } from '@heatrush/protocol';
+import { BODY, HITBOXES, HitZone, MUZZLE, WeaponId, weaponInSlot } from '@heatrush/sim';
+import { sideOf } from './hud-model';
 
 const KIND_COLORS: Record<BoxKind, Color3> = {
   ground: new Color3(0.4, 0.42, 0.45),
@@ -32,31 +33,92 @@ const KIND_COLORS: Record<BoxKind, Color3> = {
   stairs: new Color3(0.8, 0.7, 0.3),
   platform: new Color3(0.32, 0.55, 0.72),
 };
-const LOCAL_COLOR = new Color3(0.15, 0.62, 0.95);
-const REMOTE_COLOR = new Color3(0.93, 0.3, 0.22);
 
 /** Kantenlänge einer Rasterzelle auf dem Boden in Metern (Maßstab fürs Auge). */
 const GRID_CELL = 2;
 const BODY_HEIGHT = BODY.halfHeight * 2;
-const CAMERA_DISTANCE = 5.5;
-/** Drehpunkt der Kamera, knapp über dem Kopf: So bleibt der Blick nach vorn frei. */
-const CAMERA_PIVOT = 1.9;
-/** Tiefer als so weit über den Füßen sinkt die Kamera nicht (grober Ersatz für Kollision). */
-const CAMERA_MIN_HEIGHT = 0.3;
+/** Vertikaler Öffnungswinkel der Kamera in Bogenmaß. Fester Wert, keine Einstellung. */
+const CAMERA_FOV = 0.9;
 const LABEL_WIDTH = 512;
 const LABEL_HEIGHT = 96;
 
+function hitbox(zone: HitZone): (typeof HITBOXES)[number] {
+  const box = HITBOXES.find((candidate) => candidate.zone === zone);
+  if (!box) throw new Error(`Trefferzone ${zone} fehlt`);
+  return box;
+}
+// Die Figur wird aus den Trefferquadern gebaut: Was man sieht, ist das, was getroffen wird.
+const LEGS = hitbox(HitZone.Legs);
+const TORSO = hitbox(HitZone.Torso);
+const HEAD = hitbox(HitZone.Head);
+/** Die Arme liegen innerhalb der Rumpfzone, der sichtbare Rumpf ist entsprechend schmaler. */
+const ARM_WIDTH = 0.09;
+const ARM_LENGTH = 0.6;
+const SHOULDER_Y = TORSO.maxY - 0.05;
+/** So weit nickt der Kopf höchstens mit dem Blick mit (Bogenmaß). */
+const MAX_HEAD_PITCH = 1;
+
+/** Länge, Höhe und Breite der Waffe als einfacher Quader, damit man den Slot erkennt. */
+const WEAPON_BOXES: Readonly<Record<WeaponId, readonly [number, number, number]>> = {
+  [WeaponId.Pistol]: [0.22, 0.12, 0.05],
+  [WeaponId.Smg]: [0.42, 0.14, 0.06],
+  [WeaponId.Shotgun]: [0.74, 0.1, 0.08],
+  [WeaponId.Rifle]: [0.9, 0.09, 0.05],
+  [WeaponId.Taser]: [0.18, 0.13, 0.07],
+};
+
 interface Avatar {
+  faction: Faction;
+  /** Füße der Figur. Das Namensschild hängt hier, damit es bei jeder Haltung aufrecht bleibt. */
   root: TransformNode;
-  body: Mesh;
+  /** Dreht mit dem Yaw. */
+  turn: TransformNode;
+  /** Haltung des ganzen Körpers (stehend, gebeugt, liegend). */
+  pose: TransformNode;
+  head: TransformNode;
+  armLeft: TransformNode;
+  armRight: TransformNode;
+  weaponMount: TransformNode;
+  weapon: Mesh;
+  shownWeapon: WeaponId | 0;
   label: Mesh | null;
   labelText: string;
+}
+
+/** Was die Darstellung von einer Figur wissen muss. Winkel in Bogenmaß. */
+export interface FigureState {
+  x: number;
+  y: number;
+  z: number;
+  yaw: number;
+  pitch: number;
+  status: PlayerStatus;
+  faction: Faction;
+  slot: number;
+}
+
+export interface LocalFigure extends FigureState {
+  /** false: Die Kamera sitzt zu nah, die eigene Figur würde das Bild füllen. */
+  visible: boolean;
+}
+
+export interface CameraView {
+  x: number;
+  y: number;
+  z: number;
+  yaw: number;
+  pitch: number;
 }
 
 /** Wer liefert Namen und die eigene ID? In der Praxis der GameClient. */
 export interface PlayerDirectory {
   readonly playerId: number | null;
   getName(id: number): string | undefined;
+}
+
+interface FactionLook {
+  jacket: StandardMaterial;
+  trousers: StandardMaterial;
 }
 
 function flatMaterial(scene: Scene, name: string, color: Color3): StandardMaterial {
@@ -66,14 +128,19 @@ function flatMaterial(scene: Scene, name: string, color: Color3): StandardMateri
   return material;
 }
 
-/** Darstellung: Graybox-Level, Spielfiguren und Verfolgerkamera. Kennt kein Netzwerk. */
+/** Darstellung: Graybox-Level, Spielfiguren und Schulterkamera. Kennt kein Netzwerk. */
 export class GameView {
   readonly engine: Engine;
   private readonly scene: Scene;
   private readonly camera: TargetCamera;
-  private readonly remoteMaterial: StandardMaterial;
-  private readonly visorMaterial: StandardMaterial;
-  private readonly localAvatar: Avatar;
+  private readonly looks: Record<Faction, FactionLook>;
+  private readonly skinMaterial: StandardMaterial;
+  private readonly darkMaterial: StandardMaterial;
+  private readonly badgeMaterial: StandardMaterial;
+  private readonly packMaterial: StandardMaterial;
+  private readonly weaponMaterial: StandardMaterial;
+  private readonly taserMaterial: StandardMaterial;
+  private localAvatar: Avatar | null = null;
   private readonly remotes = new Map<number, Avatar>();
   private readonly seen = new Set<number>();
 
@@ -96,53 +163,86 @@ export class GameView {
     // Übersicht über das Gelände, solange noch keine eigene Figur da ist.
     this.camera = new TargetCamera('camera', new Vector3(0, 16, -30), scene);
     this.camera.rotation.set(0.45, 0, 0);
-    this.camera.fov = 0.9;
-    this.camera.minZ = 0.1;
+    this.camera.fov = CAMERA_FOV;
+    // Die Kamera hält 0,2 m Abstand zu jeder Wand (CAMERA.radius). Die vordere Schnittebene
+    // muss deutlich näher liegen, sonst schneidet sie an den Bildecken in die Wand.
+    this.camera.minZ = 0.05;
     this.camera.maxZ = 500;
 
     this.buildLevel(level);
-    this.remoteMaterial = flatMaterial(scene, 'remote', REMOTE_COLOR);
-    this.visorMaterial = flatMaterial(scene, 'visor', new Color3(0.08, 0.09, 0.11));
-    this.localAvatar = this.createAvatar(flatMaterial(scene, 'local', LOCAL_COLOR), false);
-    this.localAvatar.root.setEnabled(false);
+    this.looks = {
+      // Farbe ist nur das zweite Merkmal. Das erste ist die Form: Mütze und Abzeichen bei der
+      // Polizei, Rucksack und Halstuch bei der Crew (siehe createAvatar).
+      [Faction.Crew]: {
+        jacket: flatMaterial(scene, 'crew-jacket', new Color3(0.86, 0.36, 0.18)),
+        trousers: flatMaterial(scene, 'crew-trousers', new Color3(0.3, 0.31, 0.34)),
+      },
+      [Faction.Police]: {
+        jacket: flatMaterial(scene, 'police-jacket', new Color3(0.13, 0.24, 0.52)),
+        trousers: flatMaterial(scene, 'police-trousers', new Color3(0.09, 0.12, 0.22)),
+      },
+    };
+    this.skinMaterial = flatMaterial(scene, 'skin', new Color3(0.86, 0.7, 0.56));
+    this.darkMaterial = flatMaterial(scene, 'dark', new Color3(0.08, 0.09, 0.11));
+    this.badgeMaterial = flatMaterial(scene, 'badge', new Color3(0.95, 0.8, 0.25));
+    this.packMaterial = flatMaterial(scene, 'pack', new Color3(0.42, 0.3, 0.2));
+    this.weaponMaterial = flatMaterial(scene, 'weapon', new Color3(0.14, 0.15, 0.17));
+    this.taserMaterial = flatMaterial(scene, 'taser', new Color3(0.95, 0.85, 0.2));
 
     new ResizeObserver(() => this.engine.resize()).observe(canvas);
   }
 
-  /** Stellt den Zustand eines Frames dar. Ohne eigene Figur (local = null) bleibt nur das Level. */
+  /** Vertikaler Öffnungswinkel der Kamera (für die Größe des Fadenkreuzes). */
+  get fovY(): number {
+    return this.camera.fov;
+  }
+
+  /**
+   * Stellt den Zustand eines Frames dar. Ohne eigene Figur (local = null) bleibt nur das Level
+   * mit der Übersichtskamera.
+   */
   update(
-    local: LocalRenderState | null,
-    yaw: number,
-    pitch: number,
+    local: LocalFigure | null,
+    camera: CameraView | null,
     remotes: readonly RemoteEntity[],
     directory: PlayerDirectory | null,
   ): void {
-    this.localAvatar.root.setEnabled(local !== null);
     if (local) {
-      this.localAvatar.root.position.set(local.x, local.y, local.z);
-      this.localAvatar.body.rotation.y = yaw;
-      this.placeCamera(local, yaw, pitch);
+      this.localAvatar = this.ensureAvatar(this.localAvatar, local.faction, false);
+      this.localAvatar.root.setEnabled(local.visible);
+      if (local.visible) this.pose(this.localAvatar, local);
+    } else {
+      this.localAvatar?.root.setEnabled(false);
+    }
+    if (camera) {
+      this.camera.position.set(camera.x, camera.y, camera.z);
+      // Babylon: positive Drehung um X blickt nach unten, Yaw 0 blickt nach +Z.
+      this.camera.rotation.set(-camera.pitch, camera.yaw, 0);
     }
 
     this.seen.clear();
     for (const entity of remotes) {
       if (entity.id === directory?.playerId) continue;
-      let avatar = this.remotes.get(entity.id);
-      if (!avatar) {
-        avatar = this.createAvatar(this.remoteMaterial, true);
-        this.remotes.set(entity.id, avatar);
-      }
-      avatar.root.position.set(entity.x, entity.y, entity.z);
-      avatar.body.rotation.y = yawToRadians(entity.yaw);
+      const look = unpackLook(entity.look);
+      const avatar = this.ensureAvatar(this.remotes.get(entity.id) ?? null, look.faction, true);
+      this.remotes.set(entity.id, avatar);
+      this.pose(avatar, {
+        x: entity.x,
+        y: entity.y,
+        z: entity.z,
+        yaw: yawToRadians(entity.yaw),
+        pitch: pitchToRadians(entity.pitch),
+        status: entity.status,
+        faction: look.faction,
+        slot: look.slot,
+      });
       // Der Name kommt getrennt vom Snapshot und kann deshalb erst später da sein.
       this.setLabel(avatar, directory?.getName(entity.id) ?? '');
       this.seen.add(entity.id);
     }
     for (const [id, avatar] of this.remotes) {
       if (this.seen.has(id)) continue;
-      // Material und Textur des Namensschilds gehören nur dieser Figur, der Rest ist geteilt.
-      avatar.label?.dispose(false, true);
-      avatar.root.dispose();
+      this.disposeAvatar(avatar);
       this.remotes.delete(id);
     }
   }
@@ -202,44 +302,262 @@ export class GameView {
     return texture;
   }
 
-  private createAvatar(material: StandardMaterial, withLabel: boolean): Avatar {
-    const root = new TransformNode('player', this.scene);
-    // Die Kapsel passt bei jeder Drehung in den Kollisionsquader (0,7 x 1,8 x 0,7 m).
-    const body = CreateCapsule(
-      'body',
-      { radius: BODY.halfWidth, height: BODY_HEIGHT, tessellation: 12 },
-      this.scene,
+  /** Quader als Teil einer Figur. Position ist der Mittelpunkt relativ zum Elternknoten. */
+  private part(
+    name: string,
+    parent: TransformNode,
+    material: StandardMaterial,
+    size: readonly [width: number, height: number, depth: number],
+    center: readonly [x: number, y: number, z: number],
+  ): Mesh {
+    const mesh = CreateBox(name, { width: size[0], height: size[1], depth: size[2] }, this.scene);
+    mesh.parent = parent;
+    mesh.position.set(center[0], center[1], center[2]);
+    mesh.material = material;
+    mesh.isPickable = false;
+    return mesh;
+  }
+
+  /** Liefert eine Figur der gewünschten Seite. Passt die vorhandene nicht, wird sie ersetzt. */
+  private ensureAvatar(existing: Avatar | null, faction: Faction, withLabel: boolean): Avatar {
+    if (existing && existing.faction === faction) return existing;
+    // Eine Spieler-ID kann nach einem Wechsel einem Spieler der anderen Seite gehören.
+    if (existing) this.disposeAvatar(existing);
+    return this.createAvatar(faction, withLabel);
+  }
+
+  private disposeAvatar(avatar: Avatar): void {
+    // Material und Textur des Namensschilds gehören nur dieser Figur, der Rest ist geteilt.
+    avatar.label?.dispose(false, true);
+    avatar.root.dispose();
+  }
+
+  /**
+   * Baut eine Figur aus Quadern. Polizei und Crew unterscheiden sich in der Form, nicht nur in
+   * der Farbe: Polizisten tragen eine Schirmmütze und ein Abzeichen auf der Brust, die Crew
+   * einen Rucksack und ein Tuch vor dem Gesicht.
+   */
+  private createAvatar(faction: Faction, withLabel: boolean): Avatar {
+    const scene = this.scene;
+    const look = this.looks[faction];
+    const root = new TransformNode('player', scene);
+    const turn = new TransformNode('turn', scene);
+    turn.parent = root;
+    const pose = new TransformNode('pose', scene);
+    pose.parent = turn;
+
+    const legWidth = LEGS.halfWidth - 0.01;
+    for (const side of [-1, 1]) {
+      this.part(
+        'leg',
+        pose,
+        look.trousers,
+        [legWidth, LEGS.maxY - LEGS.minY, LEGS.halfDepth * 2],
+        [(side * LEGS.halfWidth) / 2, (LEGS.minY + LEGS.maxY) / 2, 0],
+      );
+    }
+    const torsoHeight = TORSO.maxY - TORSO.minY;
+    const torsoCenterY = (TORSO.minY + TORSO.maxY) / 2;
+    this.part(
+      'torso',
+      pose,
+      look.jacket,
+      [(TORSO.halfWidth - ARM_WIDTH) * 2, torsoHeight, TORSO.halfDepth * 2],
+      [0, torsoCenterY, 0],
     );
-    body.parent = root;
-    body.position.y = BODY.halfHeight;
-    body.material = material;
+
+    const head = new TransformNode('head', scene);
+    head.parent = pose;
+    head.position.y = HEAD.minY;
+    const headHeight = HEAD.maxY - HEAD.minY;
+    const headWidth = HEAD.halfWidth * 2;
+    const headDepth = HEAD.halfDepth * 2;
+    this.part(
+      'skull',
+      head,
+      this.skinMaterial,
+      [headWidth, headHeight, headDepth],
+      [0, headHeight / 2, 0],
+    );
     // Ein dunkles "Visier" zeigt, wohin die Figur blickt.
-    const visor = CreateBox('visor', { width: 0.42, height: 0.16, depth: 0.16 }, this.scene);
-    visor.parent = body;
-    visor.position.set(0, 0.5, BODY.halfWidth - 0.03);
-    visor.material = this.visorMaterial;
+    this.part('visor', head, this.darkMaterial, [0.2, 0.06, 0.02], [0, 0.17, HEAD.halfDepth]);
+
+    const arm = (side: number): TransformNode => {
+      const shoulder = new TransformNode('shoulder', scene);
+      shoulder.parent = pose;
+      shoulder.position.set(side * (TORSO.halfWidth - ARM_WIDTH / 2), SHOULDER_Y, 0);
+      this.part(
+        'arm',
+        shoulder,
+        look.jacket,
+        [ARM_WIDTH, ARM_LENGTH, 0.12],
+        [0, -ARM_LENGTH / 2 + 0.05, 0],
+      );
+      return shoulder;
+    };
+    const armLeft = arm(-1);
+    const armRight = arm(1);
+
+    if (faction === Faction.Police) {
+      // Schirmmütze: Deckel auf dem Kopf und ein Schirm nach vorn.
+      this.part(
+        'cap',
+        head,
+        look.trousers,
+        [headWidth + 0.02, 0.07, headDepth + 0.02],
+        [0, headHeight - 0.035, 0],
+      );
+      this.part(
+        'brim',
+        head,
+        look.trousers,
+        [headWidth, 0.02, 0.1],
+        [0, headHeight - 0.07, HEAD.halfDepth + 0.05],
+      );
+      this.part(
+        'badge',
+        pose,
+        this.badgeMaterial,
+        [0.07, 0.08, 0.02],
+        [-0.08, TORSO.maxY - 0.17, TORSO.halfDepth],
+      );
+    } else {
+      this.part(
+        'pack',
+        pose,
+        this.packMaterial,
+        [0.28, 0.36, 0.1],
+        [0, torsoCenterY + 0.05, -TORSO.halfDepth - 0.05],
+      );
+      this.part(
+        'scarf',
+        head,
+        this.darkMaterial,
+        [headWidth + 0.02, 0.09, headDepth + 0.02],
+        [0, 0.055, 0],
+      );
+    }
+
+    // Die Waffe sitzt dort, wo der Server die Mündung rechnet (MUZZLE), und nickt mit dem Blick.
+    const weaponMount = new TransformNode('weapon-mount', scene);
+    weaponMount.parent = pose;
+    weaponMount.position.set(MUZZLE.right, MUZZLE.height, 0);
+    const weapon = CreateBox('weapon', { size: 1 }, scene);
+    weapon.parent = weaponMount;
+    weapon.material = this.weaponMaterial;
+    weapon.isPickable = false;
+    weapon.setEnabled(false);
 
     let label: Mesh | null = null;
     if (withLabel) {
-      label = CreatePlane('label', { width: 2, height: 0.375 }, this.scene);
+      label = CreatePlane('label', { width: 2, height: 0.375 }, scene);
       label.parent = root;
       label.position.y = BODY_HEIGHT + 0.4;
       label.billboardMode = Mesh.BILLBOARDMODE_ALL;
+      label.isPickable = false;
       const texture = new DynamicTexture(
         'label',
         { width: LABEL_WIDTH, height: LABEL_HEIGHT },
-        this.scene,
+        scene,
         true,
       );
       texture.hasAlpha = true;
-      const labelMaterial = new StandardMaterial('label', this.scene);
+      const labelMaterial = new StandardMaterial('label', scene);
       labelMaterial.diffuseTexture = texture;
       labelMaterial.emissiveColor = Color3.White();
       labelMaterial.disableLighting = true;
       label.material = labelMaterial;
       label.setEnabled(false);
     }
-    return { root, body, label, labelText: '' };
+    return {
+      faction,
+      root,
+      turn,
+      pose,
+      head,
+      armLeft,
+      armRight,
+      weaponMount,
+      weapon,
+      shownWeapon: 0,
+      label,
+      labelText: '',
+    };
+  }
+
+  /**
+   * Stellt eine Figur an ihren Platz und in die Haltung ihres Status. Die Haltungen sind
+   * Platzhalter bis zu den Animationen: Arme hoch (ergeben), Hände auf dem Rücken (gefesselt),
+   * gebeugt (betäubt), liegend (K. o.). Der Status ist so auch ohne Farbe zu erkennen.
+   */
+  private pose(avatar: Avatar, figure: FigureState): void {
+    avatar.root.position.set(figure.x, figure.y, figure.z);
+    avatar.turn.rotation.y = figure.yaw;
+
+    const pitch = Math.max(-MAX_HEAD_PITCH, Math.min(MAX_HEAD_PITCH, figure.pitch));
+    let lean = 0;
+    let offsetY = 0;
+    let offsetZ = 0;
+    let headPitch = -pitch;
+    let leftArm = 0;
+    let rightArm = 0;
+    let spread = 0;
+    let armed = false;
+    switch (figure.status) {
+      case PlayerStatus.Alive:
+        // Der rechte Arm hält die Waffe nach vorn und folgt dem Blick.
+        rightArm = -Math.PI / 2 - pitch;
+        armed = true;
+        break;
+      case PlayerStatus.Surrendering:
+        leftArm = rightArm = -2.2;
+        break;
+      case PlayerStatus.Surrendered:
+        leftArm = rightArm = -Math.PI;
+        spread = 0.25;
+        break;
+      case PlayerStatus.Cuffed:
+        leftArm = rightArm = 0.5;
+        spread = -0.25;
+        headPitch = 0.3;
+        break;
+      case PlayerStatus.Stunned:
+        lean = 0.5;
+        headPitch = 0.4;
+        leftArm = rightArm = -0.3;
+        break;
+      case PlayerStatus.Dead:
+        // Auf dem Rücken, die Mitte des Körpers über der Fußposition.
+        lean = -Math.PI / 2;
+        offsetY = TORSO.halfDepth;
+        offsetZ = BODY.halfHeight;
+        headPitch = 0;
+        spread = 0.4;
+        break;
+      case PlayerStatus.Jailed:
+        break;
+    }
+    avatar.pose.rotation.x = lean;
+    avatar.pose.position.set(0, offsetY, offsetZ);
+    avatar.head.rotation.x = headPitch;
+    avatar.armLeft.rotation.set(leftArm, 0, -spread);
+    avatar.armRight.rotation.set(rightArm, 0, spread);
+
+    const weapon = armed ? weaponInSlot(sideOf(figure.faction) ?? 'crew', figure.slot) : undefined;
+    const weaponId = weapon?.id ?? 0;
+    if (avatar.shownWeapon !== weaponId) {
+      avatar.shownWeapon = weaponId;
+      avatar.weapon.setEnabled(weaponId !== 0);
+      if (weaponId !== 0) {
+        const [length, height, width] = WEAPON_BOXES[weaponId];
+        avatar.weapon.scaling.set(width, height, length);
+        // Das vordere Ende liegt an der Mündung.
+        avatar.weapon.position.set(0, 0, MUZZLE.forward - length / 2);
+        avatar.weapon.material =
+          weaponId === WeaponId.Taser ? this.taserMaterial : this.weaponMaterial;
+      }
+    }
+    avatar.weaponMount.rotation.x = -pitch;
   }
 
   private setLabel(avatar: Avatar, text: string): void {
@@ -261,18 +579,5 @@ export class GameView {
     context.fillStyle = '#ffffff';
     context.fillText(text, LABEL_WIDTH / 2, LABEL_HEIGHT / 2 + 3, maxWidth);
     texture.update();
-  }
-
-  private placeCamera(local: LocalRenderState, yaw: number, pitch: number): void {
-    const horizontal = Math.cos(pitch) * CAMERA_DISTANCE;
-    const height = local.y + CAMERA_PIVOT - Math.sin(pitch) * CAMERA_DISTANCE;
-    this.camera.position.set(
-      local.x - Math.sin(yaw) * horizontal,
-      // Keine Kamerakollision in M1. Die Kamera taucht nur nicht unter die Füße der Figur.
-      Math.max(height, local.y + CAMERA_MIN_HEIGHT),
-      local.z - Math.cos(yaw) * horizontal,
-    );
-    // Babylon: positive Drehung um X blickt nach unten, Yaw 0 blickt nach +Z.
-    this.camera.rotation.set(-pitch, yaw, 0);
   }
 }

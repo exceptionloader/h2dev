@@ -1,3 +1,5 @@
+import type { Socket } from 'node:net';
+import { Worker } from 'node:worker_threads';
 import {
   GameClient,
   quantizePitch,
@@ -18,15 +20,21 @@ import {
   PITCH_LIMIT,
   PROTOCOL_VERSION,
   PlayerStatus,
+  encodeClientMessage,
   unpackLook,
   type ActionCode,
 } from '@heatrush/protocol';
-import { RawClient, malformedSamples } from '@heatrush/redteam';
+import { RawClient, brokenFrames, malformedSamples, rawUpgrade } from '@heatrush/redteam';
 import { issueTicket, type TicketSide } from '@heatrush/session';
 import { MOVE, SimWorld } from '@heatrush/sim';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import WebSocket from 'ws';
-import { MemoryTelemetry, startGameServer, type GameServer } from '../src/index';
+import {
+  MemoryTelemetry,
+  startGameServer,
+  type GameServer,
+  type GameServerOptions,
+} from '../src/index';
 import { SECRET } from './helpers';
 
 const sleep = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
@@ -73,6 +81,7 @@ beforeEach(async () => {
     maxPlayers: 16,
     levelId: GRAYBOX_LEVEL.id,
     allowedOrigins: null,
+    requireDiscordTickets: false,
     telemetry,
   });
   url = `ws://127.0.0.1:${server.port}/ws`;
@@ -220,10 +229,8 @@ describe('Ehrlicher Client über echten WebSocket', () => {
     expect(seen.flags & EntityFlag.Grounded).toBe(EntityFlag.Grounded);
     // Der Blickwinkel anderer kommt in 127 Schritten an: höchstens ein halber Schritt Abweichung.
     expect(Math.abs(seen.pitch - pitch)).toBeLessThanOrEqual(PITCH_LIMIT / 127 / 2 + 1);
-    expect(robber.client.getPlayerInfo(seen.id)).toEqual({
-      name: 'Clara',
-      faction: Faction.Police,
-    });
+    // Die Stammdaten nennen nur den Namen. Die Seite steht allein im Aussehen (siehe oben).
+    expect(robber.client.getPlayerInfo(seen.id)).toEqual({ name: 'Clara' });
 
     // Der eigene Zustand kommt vollständig vom Server.
     await waitUntil(() => cop.client.self?.slot === 2);
@@ -334,6 +341,37 @@ describe('Feindliche Clients über echten WebSocket', () => {
     expect(server.shard.playerCount).toBe(0);
   });
 
+  it('lässt das größte echte Ticket durch den Transport und schneidet bei 966 Bytes ab', async () => {
+    // Echtes Ticket mit allen Angaben in voller Länge, wie es der API-Server ausstellen kann.
+    const full = await RawClient.connect({ url });
+    full.sendHello(
+      issueTicket({
+        uid: '9'.repeat(64),
+        name: '🚓'.repeat(32),
+        secret: SECRET,
+        side: 'police',
+        instanceId: 'i'.repeat(128),
+      }),
+    );
+    expect(await full.waitFor(() => full.welcome() !== undefined)).toBe(true);
+    expect(full.welcome()!.faction).toBe(Faction.Police);
+    full.close();
+
+    // Genau an der Grenze nimmt der Transport die Nachricht noch an (der Shard lehnt das
+    // unsinnige Ticket dann ab), ein Byte darüber trennt schon der Transport.
+    expect(MAX_CLIENT_MESSAGE_BYTES).toBe(966);
+    const atLimit = await RawClient.connect({ url });
+    atLimit.sendHello('x'.repeat(MAX_CLIENT_MESSAGE_BYTES - 6));
+    expect(await atLimit.waitForClose()).toBe(true);
+    expect(atLimit.kick()?.reason).toBe(KickReason.AuthFailed);
+    const over = await RawClient.connect({ url });
+    over.sendRaw(new Uint8Array(MAX_CLIENT_MESSAGE_BYTES + 1));
+    expect(await over.waitForClose()).toBe(true);
+    // Vom Transport getrennt: Der Shard hat die Nachricht nie gesehen und nichts geantwortet.
+    expect(over.kick()).toBeUndefined();
+    expect(over.closeCode).toBe(1009);
+  });
+
   it('trennt bei Text-Frames und bei übergroßen Nachrichten', async () => {
     const text = await RawClient.connect({ url });
     text.sendText('{"cmd":"teleport","x":0,"y":100,"z":0}');
@@ -344,6 +382,11 @@ describe('Feindliche Clients über echten WebSocket', () => {
     big.sendRaw(new Uint8Array(MAX_CLIENT_MESSAGE_BYTES + 1));
     expect(await big.waitForClose()).toBe(true);
     expect(server.shard.pendingConnections).toBe(0);
+    // Abgelehnt hat schon der Transport (1009: zu groß), nicht erst der Decoder des Shards.
+    // Fiele die Grenze des Transports weg, schlüge diese Prüfung an.
+    expect(big.closeCode).toBe(1009);
+    expect(big.kick()).toBeUndefined();
+    expect(telemetry.violations('malformed')).toHaveLength(0);
   });
 
   it('bewegt einen Speedhack-Client nicht schneller als einen ehrlichen', async () => {
@@ -373,6 +416,271 @@ describe('Feindliche Clients über echten WebSocket', () => {
   });
 });
 
+/** Startet einen zweiten Server mit eigenen Grenzwerten und räumt ihn nach dem Test wieder ab. */
+async function withServer(
+  options: Partial<GameServerOptions>,
+  run: (extra: GameServer, extraTelemetry: MemoryTelemetry) => Promise<void>,
+): Promise<void> {
+  const extraTelemetry = new MemoryTelemetry();
+  const extra = await startGameServer({
+    host: '127.0.0.1',
+    port: 0,
+    path: '/ws',
+    sessionSecret: SECRET,
+    maxPlayers: 16,
+    levelId: GRAYBOX_LEVEL.id,
+    allowedOrigins: null,
+    requireDiscordTickets: false,
+    telemetry: extraTelemetry,
+    ...options,
+  });
+  try {
+    await run(extra, extraTelemetry);
+  } finally {
+    await extra.close();
+  }
+}
+
+/**
+ * Fängt Ausnahmen ab, die sonst den Prozess beenden würden. In Produktion beendet eine solche
+ * Ausnahme den Shard und trennt alle Spieler. Der Test soll das als klaren Fehlschlag zeigen.
+ */
+function captureUncaught(): { errors: unknown[]; restore(): void } {
+  const previous = process.listeners('uncaughtException');
+  process.removeAllListeners('uncaughtException');
+  const errors: unknown[] = [];
+  const capture = (error: unknown): void => {
+    errors.push(error);
+  };
+  process.on('uncaughtException', capture);
+  return {
+    errors,
+    restore() {
+      process.off('uncaughtException', capture);
+      for (const listener of previous) process.on('uncaughtException', listener);
+    },
+  };
+}
+
+async function healthz(port: number): Promise<{ ok: boolean; players: number; tick: number }> {
+  const response = await fetch(`http://127.0.0.1:${port}/healthz`);
+  expect(response.status).toBe(200);
+  return (await response.json()) as { ok: boolean; players: number; tick: number };
+}
+
+describe('Angriffe ohne Ticket über echten WebSocket', () => {
+  it('übersteht kaputte Frames auf einer Verbindung, die der Shard abgelehnt hat', async () => {
+    const uncaught = captureUncaught();
+    try {
+      // Ohne Warteplatz lehnt der Shard jede neue Verbindung sofort ab. Auch für eine solche
+      // Verbindung muss der Transport Fehler abfangen: Sie ist noch offen und kann senden.
+      await withServer({ limits: { maxPendingConnections: 0 } }, async (extra) => {
+        const sockets: Socket[] = [];
+        for (const frame of brokenFrames()) {
+          // Einmal sofort nach dem Handshake, einmal etwas später
+          const immediate = await rawUpgrade({ port: extra.port });
+          immediate.write(frame.bytes);
+          const late = await rawUpgrade({ port: extra.port });
+          sockets.push(immediate, late);
+          await sleep(60);
+          late.write(frame.bytes);
+        }
+        await sleep(300);
+        expect(uncaught.errors).toEqual([]);
+        const health = await healthz(extra.port);
+        expect(health.ok).toBe(true);
+        expect(health.tick).toBeGreaterThan(5);
+        expect(extra.shard.pendingConnections).toBe(0);
+        for (const socket of sockets) socket.destroy();
+      });
+    } finally {
+      uncaught.restore();
+    }
+  });
+
+  it('übersteht kaputte Frames, wenn alle Warteplätze von stummen Verbindungen belegt sind', async () => {
+    const uncaught = captureUncaught();
+    try {
+      await withServer({ limits: { maxPendingConnections: 3 } }, async (extra) => {
+        const silent: Socket[] = [];
+        for (let i = 0; i < 3; i++) silent.push(await rawUpgrade({ port: extra.port }));
+        await waitUntil(() => extra.shard.pendingConnections === 3);
+
+        // Weitere Verbindungen, die sofort oder etwas später Unsinn schicken
+        const attackers: Socket[] = [];
+        for (const frame of brokenFrames()) {
+          const immediate = await rawUpgrade({ port: extra.port });
+          immediate.write(frame.bytes);
+          const late = await rawUpgrade({ port: extra.port });
+          attackers.push(immediate, late);
+          await sleep(60);
+          late.write(frame.bytes);
+        }
+        // Auch die verdrängten Verbindungen sind noch offen und können Unsinn schicken.
+        for (const socket of silent) socket.write(brokenFrames()[0]!.bytes);
+        await sleep(300);
+
+        expect(uncaught.errors).toEqual([]);
+        expect((await healthz(extra.port)).ok).toBe(true);
+        expect(extra.shard.pendingConnections).toBeLessThanOrEqual(3);
+
+        // Der Shard nimmt weiter Spieler auf.
+        const honest = await RawClient.connect({ url: `ws://127.0.0.1:${extra.port}/ws` });
+        honest.sendHello(ticket('nach-dem-angriff'));
+        expect(await honest.waitFor(() => honest.welcome() !== undefined)).toBe(true);
+        honest.close();
+        for (const socket of [...silent, ...attackers]) socket.destroy();
+      });
+    } finally {
+      uncaught.restore();
+    }
+  });
+
+  it('lässt ehrliche Spieler herein, während ein Angreifer alle Warteplätze besetzt hält', async () => {
+    await withServer({ limits: { maxPendingConnections: 8 } }, async (extra) => {
+      const sockets: Socket[] = [];
+      const open = (): void => {
+        rawUpgrade({ port: extra.port }).then(
+          (socket) => sockets.push(socket),
+          () => undefined,
+        );
+      };
+      // Der Angreifer hält acht stumme Verbindungen und öffnet alle 5 ms eine weitere, um jeden
+      // frei werdenden Platz sofort wieder zu belegen. Er braucht dafür kein Ticket.
+      for (let i = 0; i < 8; i++) open();
+      const refill = setInterval(open, 5);
+      try {
+        await waitUntil(() => extra.shard.pendingConnections === 8);
+        let welcomed = 0;
+        for (let i = 0; i < 12; i++) {
+          const honest = await RawClient.connect({ url: `ws://127.0.0.1:${extra.port}/ws` });
+          honest.sendHello(ticket(`ehrlich-${i}`));
+          if (await honest.waitFor(() => honest.welcome() !== undefined, 1000)) welcomed++;
+          await sleep(20);
+        }
+        expect(welcomed).toBe(12);
+        expect(extra.shard.playerCount).toBe(12);
+        expect(extra.shard.pendingConnections).toBeLessThanOrEqual(8);
+      } finally {
+        clearInterval(refill);
+        for (const socket of sockets) socket.destroy();
+      }
+    });
+  });
+});
+
+describe('Server im Rückstand', () => {
+  interface SteadyClient {
+    kicked: number | null;
+    stop(): Promise<void>;
+  }
+
+  /** Ehrlicher Client mit fester Uhr in einem eigenen Thread (siehe fixtures/steady-client.mjs). */
+  async function startSteadyClient(uid: string, lead: number): Promise<SteadyClient> {
+    const worker = new Worker(new URL('./fixtures/steady-client.mjs', import.meta.url), {
+      workerData: {
+        url,
+        lead,
+        hello: encodeClientMessage({
+          type: 'hello',
+          protocolVersion: PROTOCOL_VERSION,
+          device: InputDevice.MouseKeyboard,
+          ticket: ticket(uid),
+        }),
+        input: encodeClientMessage({
+          type: 'input',
+          tick: 1,
+          ackTick: 0,
+          viewDelay: 48,
+          moveX: 0,
+          moveZ: 127,
+          yaw: 16384,
+          pitch: 0,
+          buttons: Button.Sprint,
+          slot: 0,
+          target: 0,
+        }),
+      },
+    });
+    const client: SteadyClient = {
+      kicked: null,
+      stop: async () => {
+        await worker.terminate();
+      },
+    };
+    await new Promise<void>((resolve, reject) => {
+      worker.once('error', reject);
+      worker.on('message', (message: { type: string; reason?: number }) => {
+        if (message.type === 'playing') resolve();
+        if (message.type === 'kick') client.kicked = message.reason ?? -1;
+      });
+    });
+    return client;
+  }
+
+  /** Hält die Ereignisschleife dieses Prozesses an (wie eine lange Garbage Collection). */
+  const block = (durationMs: number): void => {
+    const until = performance.now() + durationMs;
+    while (performance.now() < until) {
+      // absichtlich leer
+    }
+  };
+
+  it('rechnet einem ehrlichen Client den eigenen Stillstand nicht als zu frühe Eingaben an', async () => {
+    const steady = await startSteadyClient('fest', 2);
+    try {
+      await sleep(800);
+      const view = server.shard.getPlayerByUid('fest')!;
+      expect(view.earlyInputs).toBe(0);
+      // Der Prozess steht zweimal fast eine halbe Sekunde, der Client sendet derweil weiter.
+      for (let i = 0; i < 2; i++) {
+        block(450);
+        await sleep(600);
+      }
+      // Seine Eingaben waren nach der Uhr pünktlich: Nichts davon ist "zu früh", nichts ein Verstoß.
+      expect(view.earlyInputs).toBe(0);
+      expect(telemetry.violations()).toEqual([]);
+      expect(steady.kicked).toBeNull();
+      expect(server.shard.getPlayerByUid('fest')).toBeDefined();
+    } finally {
+      await steady.stop();
+    }
+  });
+
+  it('liest nach einem langsamen Tick erst die wartenden Eingaben, bevor es Ticks nachholt', async () => {
+    const steady = await startSteadyClient('fest', 2);
+    try {
+      await sleep(800);
+      const view = server.shard.getPlayerByUid('fest')!;
+      const lateBefore = view.lateInputs;
+      // Viermal dauert ein einzelner Tick 200 ms. Die Eingaben für die folgenden Ticks liegen
+      // danach schon im Socket. Holt der Server die Ticks nach, ohne sie vorher zu lesen,
+      // verfallen sie alle als "zu spät" (vor der Korrektur: drei pro langsamem Tick).
+      const shard = server.shard;
+      const original = shard.tick.bind(shard);
+      let slowTicks = 0;
+      let nextSlowAt = shard.currentTick + 5;
+      shard.tick = () => {
+        if (slowTicks < 4 && shard.currentTick >= nextSlowAt) {
+          slowTicks++;
+          nextSlowAt = shard.currentTick + 12;
+          block(200);
+        }
+        original();
+      };
+      await waitUntil(() => slowTicks === 4, 5000);
+      await sleep(500);
+      expect(telemetry.count('tick_slow')).toBeGreaterThanOrEqual(4);
+      expect(view.lateInputs - lateBefore).toBeLessThanOrEqual(4);
+      expect(view.earlyInputs).toBe(0);
+      expect(telemetry.violations()).toEqual([]);
+      expect(steady.kicked).toBeNull();
+    } finally {
+      await steady.stop();
+    }
+  });
+});
+
 describe('Transport', () => {
   it('lehnt fremde Origins ab, wenn eine Liste gesetzt ist', async () => {
     const strict = await startGameServer({
@@ -383,6 +691,7 @@ describe('Transport', () => {
       maxPlayers: 4,
       levelId: GRAYBOX_LEVEL.id,
       allowedOrigins: ['https://123.discordsays.com'],
+      requireDiscordTickets: false,
       telemetry: new MemoryTelemetry(),
     });
     const strictUrl = `ws://127.0.0.1:${strict.port}/ws`;
@@ -398,6 +707,25 @@ describe('Transport', () => {
     } finally {
       await strict.close();
     }
+  });
+
+  it('nimmt mit requireDiscordTickets keine Tickets der Entwickler-Anmeldung an', async () => {
+    await withServer({ requireDiscordTickets: true }, async (extra, extraTelemetry) => {
+      const extraUrl = `ws://127.0.0.1:${extra.port}/ws`;
+      const dev = await RawClient.connect({ url: extraUrl });
+      dev.sendHello(ticket('dev:0123456789ab', 'Gast'));
+      expect(await dev.waitForClose()).toBe(true);
+      expect(dev.kick()?.reason).toBe(KickReason.AuthFailed);
+      expect(extraTelemetry.events).toContainEqual(
+        expect.objectContaining({ type: 'auth_failed', error: 'not_discord_ticket' }),
+      );
+      const discord = await RawClient.connect({ url: extraUrl });
+      discord.sendHello(
+        issueTicket({ uid: '112233445566778899', name: 'Mara', secret: SECRET, instanceId: 'i-1' }),
+      );
+      expect(await discord.waitFor(() => discord.welcome() !== undefined)).toBe(true);
+      discord.close();
+    });
   });
 
   it('antwortet auf /healthz und lehnt andere Pfade ab', async () => {

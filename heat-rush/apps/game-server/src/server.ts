@@ -23,8 +23,100 @@ export interface GameServer {
   close(): Promise<void>;
 }
 
-/** Maximale Zahl von Ticks, die nach einer Verzögerung am Stück nachgeholt werden. */
-const MAX_CATCH_UP_TICKS = 5;
+/** Mehr Rückstand als diesen holt die Tick-Schleife nicht nach, sondern lässt ihn aus. */
+const MAX_CATCH_UP_MS = 1000;
+
+/** Uhr und Zeitgeber der Tick-Schleife. In Tests ersetzbar. */
+export interface TickLoopScheduler {
+  /** Monotone Uhr in Millisekunden. */
+  now(): number;
+  /** Ruft callback nach frühestens delayMs auf. Liefert eine Funktion zum Abbrechen. */
+  later(callback: () => void, delayMs: number): () => void;
+  /**
+   * Ruft callback in derselben Runde der Ereignisschleife auf, aber erst nachdem wartende
+   * Netzwerkdaten gelesen wurden (in Node: setImmediate). Liefert eine Funktion zum Abbrechen.
+   */
+  afterIo(callback: () => void): () => void;
+}
+
+const NODE_SCHEDULER: TickLoopScheduler = {
+  now: () => performance.now(),
+  later: (callback, delayMs) => {
+    const timer = setTimeout(callback, delayMs);
+    return () => clearTimeout(timer);
+  },
+  afterIo: (callback) => {
+    const immediate = setImmediate(callback);
+    return () => clearImmediate(immediate);
+  },
+};
+
+export interface TickLoopOptions {
+  /** Simuliert genau einen Tick. */
+  tick: () => void;
+  /** Ein Tick hat länger gedauert als sein Zeitfenster. */
+  onSlowTick?: (durationMs: number) => void;
+  /** Der Rückstand war zu groß und wurde ausgelassen statt nachgeholt. */
+  onSkip?: (behindMs: number) => void;
+  scheduler?: TickLoopScheduler;
+}
+
+export interface TickLoop {
+  /** Zahl der Ticks, die nach der Uhr fällig, aber noch nicht simuliert sind. */
+  ticksBehind(): number;
+  stop(): void;
+}
+
+/**
+ * Ruft tick() im festen Takt von TICK_MS auf.
+ *
+ * Nach einem Stillstand (Garbage Collection, überlasteter Host, langsamer Tick) holt die
+ * Schleife die fälligen Ticks nach, aber nur einen pro Runde der Ereignisschleife. Dazwischen
+ * liest Node die wartenden Sockets. Die Eingaben, die ehrliche Clients während des Stillstands
+ * pünktlich abgeschickt haben, liegen damit vor, bevor ihr Tick simuliert wird. Würden die Ticks
+ * am Stück nachgeholt, verfielen diese Eingaben als "zu spät".
+ */
+export function startTickLoop(options: TickLoopOptions): TickLoop {
+  const scheduler = options.scheduler ?? NODE_SCHEDULER;
+  let running = true;
+  let cancel: (() => void) | null = null;
+  let nextTickAt = scheduler.now() + TICK_MS;
+
+  const run = (): void => {
+    cancel = null;
+    if (!running) return;
+    let now = scheduler.now();
+    if (now - nextTickAt > MAX_CATCH_UP_MS) {
+      // Zu weit zurück: Den Rückstand auslassen, statt Sekunden im Zeitraffer nachzuspielen.
+      // Tick-Nummern werden dabei nicht übersprungen, nur die Uhr wird neu angesetzt.
+      options.onSkip?.(now - nextTickAt);
+      nextTickAt = now;
+    }
+    if (now >= nextTickAt) {
+      options.tick();
+      const finishedAt = scheduler.now();
+      if (finishedAt - now > TICK_MS) options.onSlowTick?.(finishedAt - now);
+      nextTickAt += TICK_MS;
+      now = finishedAt;
+    }
+    if (!running) return;
+    cancel = now >= nextTickAt ? scheduler.afterIo(run) : scheduler.later(run, nextTickAt - now);
+  };
+  cancel = scheduler.later(run, TICK_MS);
+
+  return {
+    ticksBehind() {
+      if (!running) return 0;
+      const late = scheduler.now() - nextTickAt;
+      return late < 0 ? 0 : Math.floor(late / TICK_MS) + 1;
+    },
+    stop() {
+      running = false;
+      cancel?.();
+      cancel = null;
+    },
+  };
+}
 
 class WsConnection implements Connection {
   constructor(private readonly socket: WebSocket) {}
@@ -69,11 +161,14 @@ export async function startGameServer(options: GameServerOptions): Promise<GameS
   const world = await SimWorld.create(level);
   const telemetry = options.telemetry ?? new ConsoleTelemetry();
 
+  let tickLoop: TickLoop | null = null;
   const shard = new Shard({
     world,
     sessionSecret: options.sessionSecret,
     maxPlayers: options.maxPlayers,
     telemetry,
+    ticksBehind: () => tickLoop?.ticksBehind() ?? 0,
+    requireDiscordTickets: options.requireDiscordTickets,
     ...(options.limits ? { limits: options.limits } : {}),
     ...(options.interest ? { interest: options.interest } : {}),
   });
@@ -100,14 +195,17 @@ export async function startGameServer(options: GameServerOptions): Promise<GameS
   });
 
   wss.on('connection', (socket) => {
+    // Zuerst und für JEDE Verbindung, auch für eine, die der Shard gleich ablehnt: Ein Fehler
+    // (kaputter Frame, zu große Nachricht) beendet die Verbindung, "close" folgt danach. Ohne
+    // diesen Listener wirft Node den Fehler als unbehandelte Ausnahme, und der ganze Prozess
+    // endet. Eine abgelehnte Verbindung ist noch offen und kann genau das auslösen.
+    socket.on('error', () => socket.terminate());
     const connection = new WsConnection(socket);
     if (!shard.onConnect(connection)) return;
     socket.on('message', (data, isBinary) => {
       shard.onMessage(connection, toBytes(data), isBinary);
     });
     socket.on('close', () => shard.onDisconnect(connection));
-    // Fehler (z. B. zu große Nachricht) beenden die Verbindung. "close" folgt danach.
-    socket.on('error', () => socket.terminate());
   });
 
   await new Promise<void>((resolve, reject) => {
@@ -118,41 +216,21 @@ export async function startGameServer(options: GameServerOptions): Promise<GameS
     });
   });
 
-  let timer: NodeJS.Timeout | null = null;
-  let running = true;
   if (options.autoTick !== false) {
-    let nextTickAt = performance.now() + TICK_MS;
-    const loop = (): void => {
-      if (!running) return;
-      let now = performance.now();
-      let done = 0;
-      while (now >= nextTickAt && done < MAX_CATCH_UP_TICKS) {
-        const startedAt = performance.now();
-        shard.tick();
-        const duration = performance.now() - startedAt;
-        if (duration > TICK_MS) {
-          telemetry.emit({ type: 'tick_slow', tick: shard.currentTick, durationMs: duration });
-        }
-        nextTickAt += TICK_MS;
-        done++;
-        now = performance.now();
-      }
-      if (now - nextTickAt > 1000) {
-        // Mehr als eine Sekunde im Rückstand: Ticks auslassen statt endlos aufzuholen.
-        telemetry.emit({ type: 'tick_skip', tick: shard.currentTick, behindMs: now - nextTickAt });
-        nextTickAt = now + TICK_MS;
-      }
-      timer = setTimeout(loop, Math.max(0, nextTickAt - performance.now()));
-    };
-    timer = setTimeout(loop, TICK_MS);
+    tickLoop = startTickLoop({
+      tick: () => shard.tick(),
+      onSlowTick: (durationMs) =>
+        telemetry.emit({ type: 'tick_slow', tick: shard.currentTick, durationMs }),
+      onSkip: (behindMs) =>
+        telemetry.emit({ type: 'tick_skip', tick: shard.currentTick, behindMs }),
+    });
   }
 
   return {
     port: (http.address() as AddressInfo).port,
     shard,
     async close(): Promise<void> {
-      running = false;
-      if (timer) clearTimeout(timer);
+      tickLoop?.stop();
       shard.shutdown();
       for (const client of wss.clients) client.terminate();
       await new Promise<void>((resolve) => wss.close(() => resolve()));

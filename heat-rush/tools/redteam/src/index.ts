@@ -26,6 +26,8 @@ import {
   type SnapshotMessage,
   type WelcomeMessage,
 } from '@heatrush/protocol';
+import { randomBytes } from 'node:crypto';
+import { connect as connectTcp, type Socket } from 'node:net';
 import WebSocket from 'ws';
 
 export interface RawClientOptions {
@@ -314,5 +316,81 @@ export function malformedSamples(): MalformedSample[] {
       bytes: patched(validAction, (v) => v.setUint8(3, 99)),
     },
     { name: 'Action mit Art 255', bytes: patched(validAction, (v) => v.setUint8(3, 255)) },
+  ];
+}
+
+export interface RawUpgradeOptions {
+  port: number;
+  host?: string;
+  path?: string;
+  origin?: string;
+}
+
+/**
+ * Baut eine rohe TCP-Verbindung auf und schickt den WebSocket-Handshake von Hand. Danach kann
+ * der Aufrufer beliebige Bytes senden, auch Frames, die keine WebSocket-Bibliothek je erzeugen
+ * würde (siehe brokenFrames). Wirft, wenn der Server den Handshake ablehnt.
+ *
+ * Wer so eine Verbindung offen lässt und nichts sendet, belegt beim Server einen Warteplatz,
+ * ohne je ein Ticket zu zeigen.
+ */
+export function rawUpgrade(options: RawUpgradeOptions): Promise<Socket> {
+  return new Promise((resolve, reject) => {
+    const socket = connectTcp(options.port, options.host ?? '127.0.0.1');
+    // Der Server darf die Verbindung jederzeit abreißen. Das ist für den Angreifer kein Fehler.
+    socket.on('error', () => undefined);
+    socket.once('error', reject);
+    let response = '';
+    const onData = (chunk: Buffer): void => {
+      response += chunk.toString('latin1');
+      if (!response.includes('\r\n\r\n')) return;
+      socket.off('data', onData);
+      socket.off('error', reject);
+      // Was der Server danach schickt, interessiert nicht, muss aber abfließen.
+      socket.resume();
+      if (response.startsWith('HTTP/1.1 101')) resolve(socket);
+      else {
+        socket.destroy();
+        reject(new Error(`Handshake abgelehnt: ${response.split('\r\n')[0]}`));
+      }
+    };
+    socket.on('data', onData);
+    socket.once('connect', () => {
+      socket.write(
+        `GET ${options.path ?? '/ws'} HTTP/1.1\r\nHost: redteam\r\n` +
+          'Upgrade: websocket\r\nConnection: Upgrade\r\n' +
+          `Sec-WebSocket-Key: ${randomBytes(16).toString('base64')}\r\n` +
+          'Sec-WebSocket-Version: 13\r\n' +
+          (options.origin === undefined ? '' : `Origin: ${options.origin}\r\n`) +
+          '\r\n',
+      );
+    });
+  });
+}
+
+/**
+ * WebSocket-Frames, die gegen das Protokoll (RFC 6455) oder die Größengrenze des Servers
+ * verstoßen. Die Transport-Bibliothek meldet dafür einen Fehler auf der Verbindung. Der Server
+ * muss diesen Fehler bei JEDER Verbindung abfangen, auch bei einer, die er schon abgelehnt
+ * hat: Sonst beendet ein einziger solcher Frame den ganzen Prozess.
+ */
+export function brokenFrames(): MalformedSample[] {
+  const mask = [0, 0, 0, 0];
+  return [
+    { name: 'reservierter Opcode 3', bytes: new Uint8Array([0x83, 0x80, ...mask]) },
+    {
+      // Nur der Kopf: Die angekündigte Länge reicht für die Ablehnung.
+      name: 'Kopf eines Binär-Frames mit 2000 Bytes (über der Grenze des Transports)',
+      bytes: new Uint8Array([0x82, 0xfe, 0x07, 0xd0, ...mask]),
+    },
+    { name: 'Frame ohne Maske (für Clients Pflicht)', bytes: new Uint8Array([0x82, 0x01, 0x00]) },
+    {
+      name: 'reserviertes Bit RSV1 ohne ausgehandelte Erweiterung',
+      bytes: new Uint8Array([0xc2, 0x80, ...mask]),
+    },
+    {
+      name: 'Ping mit 126 Bytes (Kontroll-Frames dürfen höchstens 125 haben)',
+      bytes: new Uint8Array([0x89, 0xfe, 0x00, 0x7e, ...mask]),
+    },
   ];
 }

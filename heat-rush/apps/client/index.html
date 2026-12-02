@@ -1,22 +1,33 @@
 <!doctype html>
-<html lang="de">
+<html lang="en">
   <head>
     <meta charset="UTF-8" />
-    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <!-- viewport-fit=cover: Das Bild reicht bis unter Notch und Systemleisten, die Bedienung
+         hält die Sicherheitsränder selbst ein (style.css). -->
+    <meta
+      name="viewport"
+      content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover"
+    />
     <title>HEAT RUSH</title>
   </head>
   <body>
+    <!-- Alle Texte setzt der Client aus den Sprachdateien (src/i18n.ts). Hier steht keiner. -->
     <canvas id="game" tabindex="0"></canvas>
-    <pre id="hud" hidden></pre>
-    <div id="hint" hidden>Klicke ins Spiel, um die Maus zu fangen. Esc gibt sie wieder frei.</div>
+    <div id="hud" hidden></div>
+    <pre id="debug" hidden></pre>
+    <div id="touch" hidden></div>
+    <div id="hint" hidden></div>
     <div id="overlay">
       <div class="panel">
         <h1>HEAT RUSH</h1>
-        <p id="overlay-text">Verbinde ...</p>
+        <p id="overlay-text"></p>
         <div id="overlay-extra"></div>
-        <button id="overlay-retry" type="button" hidden>Neu verbinden</button>
+        <button id="overlay-retry" type="button" hidden></button>
       </div>
     </div>
+    <div id="rotate"></div>
+    <button id="gear" type="button"></button>
+    <div id="settings" hidden></div>
     <!-- Keine externen Adressen: Im Discord-iframe ist nur der eigene Origin erlaubt. -->
     <script type="module" src="/src/main.ts"></script>
   </body>

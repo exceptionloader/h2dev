@@ -3,10 +3,14 @@
  * Determinismus-Test über Laufzeitumgebungen hinweg: Dieselbe Eingabefolge läuft in Node und in
  * jedem verfügbaren Browser (Chromium, Firefox, WebKit). Die Hash-Ketten müssen gleich sein.
  *
- * Braucht Playwright mit den gewünschten Browsern (nicht Teil der Projekt-Abhängigkeiten).
+ * Braucht Playwright mit den gewünschten Browsern (nicht Teil der Projekt-Abhängigkeiten):
+ *   pnpm add -Dw playwright && pnpm exec playwright install chromium firefox webkit
+ * Das ändert package.json und pnpm-lock.yaml lokal. Diese Änderung nicht committen.
  * Aufruf: node tools/determinism/run.mjs [ticks]
  * Fehlt ein Browser, wird er übersprungen und das im Ergebnis genannt. Nur Chromium zu prüfen
- * sagt wenig (gleiche JavaScript-Engine wie Node). In der CI gehören Firefox und WebKit dazu.
+ * sagt wenig (gleiche JavaScript-Engine wie Node). Deshalb lassen sich Browser zur Pflicht
+ * machen: DETERMINISM_REQUIRE=chromium,firefox,webkit. Startet einer davon nicht, schlägt der
+ * Test fehl, statt ihn still zu überspringen (so in der CI).
  */
 import { spawnSync } from 'node:child_process';
 import { mkdtempSync, readFileSync, readdirSync, rmSync } from 'node:fs';
@@ -19,11 +23,27 @@ const here = dirname(fileURLToPath(import.meta.url));
 const require = createRequire(import.meta.url);
 const ticks = Number(process.argv[2] ?? 10_000);
 
+const BROWSERS = ['chromium', 'firefox', 'webkit'];
+// Browser, die starten müssen. Ein Tippfehler darf die Pflicht nicht still aufheben.
+const required = (process.env.DETERMINISM_REQUIRE ?? '')
+  .split(',')
+  .map((entry) => entry.trim())
+  .filter(Boolean);
+for (const name of required) {
+  if (!BROWSERS.includes(name)) {
+    console.error(`DETERMINISM_REQUIRE nennt einen unbekannten Browser: ${name}`);
+    process.exit(2);
+  }
+}
+
 let playwright;
 try {
   playwright = require('playwright');
 } catch {
-  console.error('Playwright ist nicht installiert.');
+  console.error(
+    'Playwright ist nicht installiert. Lokal installieren (nicht committen):\n' +
+      '  pnpm add -Dw playwright && pnpm exec playwright install chromium firefox webkit',
+  );
   process.exit(2);
 }
 
@@ -69,12 +89,17 @@ rmSync(outDir, { recursive: true, force: true });
 // --- Browser
 let failed = false;
 let compared = 0;
-for (const name of ['chromium', 'firefox', 'webkit']) {
+for (const name of BROWSERS) {
   let browser;
   try {
     browser = await playwright[name].launch();
-  } catch {
-    console.log(`${name}: nicht installiert, übersprungen`);
+  } catch (error) {
+    if (required.includes(name)) {
+      failed = true;
+      console.error(`${name}: Pflicht-Browser startet nicht (${String(error).split('\n')[0]})`);
+    } else {
+      console.log(`${name}: nicht installiert, übersprungen`);
+    }
     continue;
   }
   try {
