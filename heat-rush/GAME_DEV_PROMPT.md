@@ -161,7 +161,7 @@ Die 6 Punkte: Küstenstraßen-Tunnel, Grenzbrücke Nord, Schmugglerboot im Hafen
 - **Kronenturm-Tresor:** Mehrphasig (Zugang, Hack, Zeitschloss abwarten und die Etage halten, Tresor, Flucht), 3–4 Spieler, mit Solo- und Duo-Variante bei kleinerer Beute.
 - **Golden Tide Zählraum:** Stealth-Option (Ausweis-Karten klauen) oder laut.
 - **Containerschiff „Marisol“:** Fracht aus Containern bergen, Fahrzeug-Extraction über Wasser.
-- **Geldtransporter-Konvoi:** Bewegliches Ziel, startet zu zufälligen Zeiten, Polizei-Eskorte.
+- **Geldtransporter-Konvoi:** Bewegliches Ziel, startet zu zufälligen Zeiten. Die Eskorte besteht aus NPC-Wachleuten. Sobald der Konvoi angegriffen wird, teilt die Einsatzzuteilung (Kapitel 6) zusätzlich echte Polizisten zu.
 - **Villa Lacroix Kunstraub:** Laser-Rätsel, schwere, langsame Beute (Gemälde in Transportkisten).
 
 **Kleine Delikte:** Kiosk, Tankstelle, Geldautomat aufbrechen, Autodiebstahl (Abgabe an einem Extraction-Punkt), Taschendiebstahl an NPCs, Lieferungen für Schmuggler.
@@ -170,7 +170,7 @@ Die 6 Punkte: Küstenstraßen-Tunnel, Grenzbrücke Nord, Schmugglerboot im Hafen
 
 - **Heat-System (Fahndungsstufe 0–5):** Steigt durch Zeugen, Kameras, Alarme und Schüsse. Höhere Stufe bedeutet, dass mehr Polizisten zugeteilt werden (siehe Einsatzzuteilung), Straßensperren entstehen und ab Stufe 5 ein Polizeihubschrauber (NPC-Spotter, schießt nicht) kreist. Heat sinkt nur außerhalb der Sicht von Kameras und Polizisten und durch Kleidungs- oder Fahrzeugwechsel. Der Spieler sieht nur die Stufe, nicht, warum sie sich hält oder sinkt (siehe 8.2, Abgeleitete Signale).
 - **Einsatzzuteilung (Dispatch):** Ein Alarm geht nicht an alle. Zugeteilt werden die nächsten freien Polizisten, Mitglieder einer Party gemeinsam: Anzahl der Täter × 1,5 (aufgerundet, mindestens 2), ab Heat 4 × 2, bei Heat 5 × 2,5. Nur zugeteilte Einheiten sehen den Standort und bekommen Prämien für diesen Einsatz. Bei großen Heists zählt die Crew-Größe beim Start.
-- **Beute & Extraction:** Beute hat Gewicht und Volumen. Schwere Beute macht langsamer. Getragene Beute geht bei Tod oder Verhaftung verloren. Polizisten, die Beute sicherstellen, bekommen Belohnung und Rangpunkte.
+- **Beute & Extraction:** Beute hat Gewicht und Volumen. Schwere Beute macht langsamer. Getragene Beute geht bei Tod oder Verhaftung verloren. Bei einer Verhaftung ist sie sofort sichergestellt. Beim Tod fällt sie als Tasche zu Boden: Die Polizei kann die Tasche sicherstellen, die eigene Crew kann sie aufheben. Niemand sonst kann sie aufheben. Nach 3 Minuten (Startwert) verfällt die Tasche. Polizisten, die Beute sicherstellen, bekommen Belohnung und Rangpunkte.
 - **Verhaften, Töten, Ergeben (der Server erzwingt diese Regeln):**
   - Polizisten können nur Spielern mit Heat 1 oder höher Schaden zufügen. Tödliche Waffen wirken erst ab Heat 3 oder gegen Spieler, die in den letzten 30 Sekunden selbst geschossen haben. Darunter wirken nur Taser, Nagelgurt und Rammen.
   - Damit Heat 0 kein Schutzschild wird: Wer Beute aus einem gemeldeten Delikt trägt, mit einem gesuchten Spieler im selben Fahrzeug sitzt oder einen Polizisten angreift oder rammt, hat sofort mindestens Heat 1.
@@ -185,6 +185,7 @@ Die 6 Punkte: Küstenstraßen-Tunnel, Grenzbrücke Nord, Schmugglerboot im Hafen
 - **Fahrzeuge:** Arcade-Handling, Schaden, Reifen platt. Polizeifahrzeuge können Straßensperren anfordern statt schneller zu sein.
 - **Waffen:** Wenige, klar unterscheidbare Waffen. Den tatsächlichen Schuss berechnet der Server: Streuung mit geheimem Server-Zufall, Rückstoß nach festem Muster pro Waffe (siehe 8.3).
 - **Fairness bei Seiten:** Startwert Räuber:Polizei = 70:30. Gesteuert wird über eine Messgröße: Von allen Beute-Läufen (ein Räuber nimmt Beute auf) sollen 40–55 % mit einer gelungenen Extraction enden. Liegt der Wert zwei Wochen lang außerhalb, wird das Verhältnis in Schritten von 5 Punkten nachgestellt (Grenzen 60:40 und 80:20). Ist die gewünschte Seite voll, zeigt die Lobby die geschätzte Wartezeit und bietet die andere Seite mit Bonus an. Niemand wird zwangsweise zugeteilt.
+- **Wenige Spieler online:** Der Matchmaker füllt laufende Shards auf, bevor er einen neuen startet. Die Mindestzahl an Spielern, ab der ein Shard startet, wird in M6 festgelegt und danach mit Messwerten nachgestellt.
 - **Kamera (verbindlich, vor M2 festlegen):** Zu Fuß **Third-Person-Schulterkamera** mit fester Geometrie: Drehpunkt auf Kopfhöhe der Figur, Kamera 2,2 m dahinter und 0,5 m nach rechts versetzt, beim Zielen 1,2 m dahinter. In Fahrzeugen Verfolgerkamera 6 m hinter und 2,5 m über dem Fahrzeug. Abstand, Zoom und Schulterseite sind feste Werte aus `packages/sim`, keine freien Client-Einstellungen. Wände schieben die Kamera nach vorn (Kamera-Kollision). Diese Rechnung liegt ebenfalls in `packages/sim`, damit Server und Client dieselbe Kameraposition berechnen. Wenn du stattdessen eine reine Ego-Perspektive zu Fuß vorschlägst (einfacheres und schärferes Fog-of-War), begründe das und frag mich vor M2.
 
 ### 6a. Bedienung, Einstieg, Ton, Sprache, Kommunikation
