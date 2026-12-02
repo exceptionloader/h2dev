@@ -1,0 +1,22 @@
+name: FlashFishing
+version: '${project.version}'
+main: dev.exceptionloader.flashfishing.FlashFishing
+api-version: '1.21'
+folia-supported: true
+softdepend: [Vault]
+authors: [h2]
+description: Angeln als eigenes Spielsystem für Flash
+
+permissions:
+  flashfishing.use:
+    description: Fischbuch, Rangliste und Wettbewerbsinfos
+    default: true
+  flashfishing.sell:
+    description: Fische über das Menü verkaufen
+    default: true
+  flashfishing.admin:
+    description: Reload, Wettbewerbe starten/stoppen, Fische vergeben
+    default: op
+    children:
+      flashfishing.use: true
+      flashfishing.sell: true
