@@ -11,7 +11,8 @@ import {
   type InputMessage,
 } from '@heatrush/protocol';
 import { INTERACT } from '@heatrush/sim';
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
+import { ensurePvs, type PreparedPvs } from '../../../tools/fogcheck/src/index';
 import {
   FOGTEST_SERVER,
   LOOT_TABLES,
@@ -43,7 +44,8 @@ async function setup(options: HarnessOptions = {}): Promise<void> {
   objects = h.system<ObjectsSystem>('objects');
 }
 
-afterEach(() => h.dispose());
+// Reine Rechentests bauen keinen Shard: Läuft einer allein (-t), gibt es noch keinen.
+afterEach(() => h?.dispose());
 
 function join(uid: string, side: 'crew' | 'police' = 'crew'): Actor {
   const conn = h.join(uid, uid, { side });
@@ -301,6 +303,193 @@ describe('Türen (docs/design/M3.md 4.8)', () => {
     expect(doorBounds(DOOR).halfExtents).toEqual({ x: 0.7, y: 1.1, z: 0.1 });
     expect(pointInDoor(DOOR, -32.6, 1.1, -51.8, 0.01)).toBe(true);
     expect(pointInDoor(DOOR, -32.6, 1.1, -51.6, 0.01)).toBe(false);
+  });
+});
+
+// ---------------------------------------------------------------------------
+
+/**
+ * Red-Team M3-RT-1 „Türzustand als Radar“ (Entwurf 7): Den Zustand einer Tür oder eines
+ * Containers bekommt jeder, dessen PVS-Zelle das Objekt in ihrer Objektliste hat. Gebacken wird
+ * diese Liste mit allen Türen offen und um einen Ring Nachbarzellen erweitert (Entwurf 4.3). So
+ * erreicht der Zustand auch Zellen ohne eigene Sicht auf das Objekt. Gemessen: Die Zelle des
+ * Beobachters hat 0 Punkte mit Sicht auf die Tür, die 8 Zellen ihres Rings 292.
+ */
+describe('Türzustand als Radar (Red-Team M3-RT-1, gebackene Tabelle)', () => {
+  let prepared: PreparedPvs;
+
+  beforeAll(async () => {
+    prepared = await ensurePvs(FOGTEST_LEVEL);
+  }, 180_000);
+
+  /** Blinder Ort im Erdgeschoss eines geschlossenen Hauses, 126 m von der Tür entfernt. */
+  const BLIND = { x: -150, z: -96 };
+  /**
+   * Tresor im Obergeschoss von Haus 1/1 an der Nordwand (gleicher Grundriss wie Haus 2/2, um
+   * 64 m versetzt). Die Zelle des Beobachters führt ihn in ihrer Liste, ohne Sicht auf ihn.
+   */
+  const FAR_SAFE = containerAt(-100, -76.8);
+
+  interface Radar {
+    /** Zustand beim Client des Beobachters vor dem ersten Vorgang (undefined: nie gemeldet). */
+    before: ObjectState | undefined;
+    /** Zustand des Objekts im Server nach jedem Vorgang. */
+    server: (ObjectState | undefined)[];
+    /** Derselbe Zustand, wie der Client des Beobachters ihn danach hält. */
+    watcher: (ObjectState | undefined)[];
+    /** Zustand beim Client des Beobachters nach jedem Tick der Vorgänge, nicht nur am Ende. */
+    during: (ObjectState | undefined)[];
+    /** Bekam der Beobachter den Öffnenden je als Figur? */
+    openerSeen: boolean;
+    distance: number;
+  }
+
+  interface Scene {
+    target: number;
+    center: readonly [number, number, number];
+    /** Standort des Öffnenden auf der Lauffläche floor. */
+    at: { x: number; z: number; floor: number };
+    /** Pro Vorgang: so lange Interact halten, dann so lange loslassen (Ticks). */
+    hold: number;
+    rest: number;
+    times: number;
+  }
+
+  /** Vor der Tür: ein Druck schaltet, danach die Abklingzeit abwarten. Viermal. */
+  const DOOR_SCENE: Scene = {
+    target: DOOR.id,
+    center: DOOR.center,
+    at: { x: OUTSIDE.x, z: OUTSIDE.z, floor: 0 },
+    hold: 1,
+    rest: INTERACT.doorCooldownTicks + 1,
+    times: 4,
+  };
+  /** Vor dem Tresor: die volle Dauer halten, einmal (ein Container geht nur einmal auf). */
+  const SAFE_SCENE: Scene = {
+    target: FAR_SAFE.id,
+    center: FAR_SAFE.position,
+    at: { x: FAR_SAFE.position[0], z: FAR_SAFE.position[2] - 1.4, floor: UPPER_FLOOR },
+    hold: INTERACT.containerTicks.large,
+    rest: 4,
+    times: 1,
+  };
+
+  /** Der Öffnende bedient das Objekt, der Beobachter am blinden Ort schaut nur zu. */
+  async function stageRadar(scene: Scene): Promise<Radar> {
+    // Echte Sichtbarkeit mit der gebackenen Tabelle: kein Drehbuch, das jeden alles sehen lässt.
+    h = await createHarness({ level: FOGTEST_LEVEL, pvs: prepared.pvs });
+    actors = [];
+    objects = h.system<ObjectsSystem>('objects');
+    const opener = join('opener');
+    const watcher = join('watcher');
+    place(opener, scene.at.x, scene.at.z, scene.at.floor);
+    place(watcher, BLIND.x, BLIND.z);
+    let openerSeen = false;
+    // Die Spur beginnt erst mit dem ersten Vorgang: Davor ist der Bezug (before) noch offen.
+    const during: (ObjectState | undefined)[] = [];
+    let tracking = false;
+    const step = (count: number, fields: Fields = {}): void => {
+      for (let i = 0; i < count; i++) {
+        run(1, [opener, fields]);
+        if (h.handleOf(watcher.conn, opener.player) !== 0) openerSeen = true;
+        if (tracking) during.push(reported(watcher, scene.target));
+      }
+    };
+    // Bis der Öffnende das Objekt gemeldet bekam: Erst dann darf er es anwählen.
+    step(8);
+    const radar: Radar = {
+      // Vor dem ersten Vorgang festgehalten: Der Stand nach dem ersten wäre schon verraten.
+      before: reported(watcher, scene.target),
+      server: [],
+      watcher: [],
+      during,
+      openerSeen: false,
+      distance: Math.hypot(BLIND.x - scene.center[0], BLIND.z - scene.center[2]),
+    };
+    tracking = true;
+    for (let time = 0; time < scene.times; time++) {
+      step(scene.hold, use(scene.target));
+      step(scene.rest);
+      radar.server.push(objects.stateOf(scene.target));
+      radar.watcher.push(reported(watcher, scene.target));
+    }
+    radar.openerSeen = openerSeen;
+    return radar;
+  }
+
+  /**
+   * Die Forderung: Der Client des Beobachters hält bis zum Schluss den Stand von vor dem ersten
+   * Vorgang, nach jedem Tick. Verglichen wird mit dem Stand davor, nicht mit dem nach dem ersten
+   * Vorgang: Sonst bestünde eine halbe Lösung, die nur den ersten Wechsel verrät.
+   */
+  function expectNoRadar(radar: Radar): void {
+    const stale = radar.watcher.map(() => radar.before);
+    expect(radar.watcher, 'Zustand beim Beobachter nach jedem Vorgang').toEqual(stale);
+    const changed = radar.during.filter((state) => state !== radar.before);
+    expect(changed, 'abweichender Zustand beim Beobachter in einem Tick').toEqual([]);
+  }
+
+  it('die Forderung erkennt auch einen Beobachter, der nur den ersten Wechsel mitbekommt', () => {
+    const { Open, Closed } = ObjectState;
+    const sealed: Radar = {
+      before: Closed,
+      server: [Open, Closed, Open, Closed],
+      watcher: [Closed, Closed, Closed, Closed],
+      during: [Closed, Closed, Closed, Closed, Closed, Closed],
+      openerSeen: false,
+      distance: 126,
+    };
+    expect(() => expectNoRadar(sealed)).not.toThrow();
+    // Nie gemeldet ist ebenso dicht.
+    const unknown = { ...sealed, before: undefined };
+    expect(() =>
+      expectNoRadar({ ...unknown, watcher: [undefined, undefined], during: [undefined] }),
+    ).not.toThrow();
+    // Lernt „zu → offen“ und dann nichts mehr: Das ist schon das Signal „jemand ist an Tür X“.
+    // Die Spur bleibt hier unauffällig, damit allein der Vergleich der Proben anschlagen muss.
+    expect(() => expectNoRadar({ ...sealed, watcher: [Open, Open, Open, Open] })).toThrow();
+    // Ein Wechsel hin und zurück zwischen zwei Proben fällt nur in der Spur nach jedem Tick auf.
+    expect(() => expectNoRadar({ ...sealed, during: [Closed, Open, Closed] })).toThrow();
+  });
+
+  it('Aufbau: Die Tür schaltet viermal, der Beobachter ist 126 m entfernt und sieht den Öffnenden nie', async () => {
+    const radar = await stageRadar(DOOR_SCENE);
+    expect(radar.server).toEqual([
+      ObjectState.Open,
+      ObjectState.Closed,
+      ObjectState.Open,
+      ObjectState.Closed,
+    ]);
+    expect(radar.during).toHaveLength(4 * (DOOR_SCENE.hold + DOOR_SCENE.rest));
+    expect(radar.distance).toBeGreaterThan(120);
+    expect(radar.openerSeen).toBe(false);
+  });
+
+  // TODO(HR): Bekannte Lücke bis M5 (docs/OFFEN.md, Abschnitt M3, Eintrag M3-RT-1). Heute folgt
+  // der Client des Beobachters jedem Wechsel (offen, zu, offen, zu), der Test scheitert also wie
+  // erwartet. Mit der Ring-Abstimmung in M5 bekommen Zustandswechsel nur noch die Zellen der
+  // Blickpunkte des Betrachters: Dann besteht der Test, it.fails schlägt an und wird zu it.
+  it.fails(
+    'ein Beobachter ohne Sicht auf die Tür bekommt keinen der vier Wechsel mit',
+    async () => {
+      expectNoRadar(await stageRadar(DOOR_SCENE));
+    },
+  );
+
+  it('Aufbau Container: Der Tresor geht auf, der Beobachter ist über 50 m entfernt und sieht den Öffnenden nie', async () => {
+    expect(FAR_SAFE.id).toBe(0xe001);
+    expect(CONTAINER_KINDS[FAR_SAFE.kind]!.size).toBe('large');
+    const radar = await stageRadar(SAFE_SCENE);
+    expect(radar.server).toEqual([ObjectState.Open]);
+    expect(radar.during).toHaveLength(SAFE_SCENE.hold + SAFE_SCENE.rest);
+    expect(radar.distance).toBeGreaterThan(50);
+    expect(radar.openerSeen).toBe(false);
+  });
+
+  // TODO(HR): Dieselbe Lücke bis M5 über denselben Weg (collectObjects mit Ring): Heute geht der
+  // Zustand des Tresors beim Beobachter von zu auf offen. Wird mit dem Test oben zu it.
+  it.fails('ein Beobachter ohne Sicht auf den Tresor bekommt sein Öffnen nicht mit', async () => {
+    expectNoRadar(await stageRadar(SAFE_SCENE));
   });
 });
 

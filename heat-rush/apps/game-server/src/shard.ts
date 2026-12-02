@@ -191,6 +191,14 @@ export interface ShardOptions {
 const DISCORD_USER_ID = /^\d{5,25}$/;
 
 /**
+ * So lange bleibt ein freigegebener Platz der Sichtbarkeitsberechnung gesperrt (1 Sekunde). Der
+ * VisFrame nennt pro Platz keine Generation: Der Durchlauf erkennt einen neuen Spieler auf einem
+ * alten Platz nur an einem Frame, in dem der Platz leer war. In einer Sekunde sieht er viele
+ * Frames. Ohne Sperre könnte ein Ergebnis der alten Figur kurz für die neue gelten.
+ */
+export const VIS_SLOT_REUSE_TICKS = TICK_RATE;
+
+/**
  * Ein Shard: Verbindungen, Anmeldung, Verstöße und die feste Reihenfolge der Systeme für bis zu
  * maxPlayers Figuren. Die Spielwelt selbst liegt in World, die Mechaniken in den Systemen.
  *
@@ -217,6 +225,8 @@ export class Shard {
   private readonly visFrame: VisFrame = createVisFrame();
   /** Belegte Plätze der Sichtbarkeitsberechnung (Player.visSlot). */
   private readonly usedSlots = new Uint8Array(VIS_SLOTS);
+  /** Frühester Tick, ab dem ein freigegebener Platz neu vergeben wird (VIS_SLOT_REUSE_TICKS). */
+  private readonly slotReusableAt = new Float64Array(VIS_SLOTS);
   /** Aktionsart -> zuständiges System. */
   private readonly actionRoutes = new Map<ActionKind, System>();
 
@@ -519,12 +529,26 @@ export class Shard {
     this.telemetry.emit({ type: 'join', tick, uid: player.uid, playerId: player.id, resumed });
   }
 
-  /** Kleinster freier Platz der Sichtbarkeitsberechnung. maxPlayers <= VIS_SLOTS sichert einen. */
+  /**
+   * Kleinster freier Platz der Sichtbarkeitsberechnung, der seit VIS_SLOT_REUSE_TICKS frei ist.
+   * maxPlayers <= VIS_SLOTS sichert einen freien Platz. Nur wenn alle freien Plätze gerade erst
+   * frei wurden (fast 128 Spieler mit Wechseln), kommt der am längsten freie zum Zug.
+   */
   private allocateVisSlot(): number {
-    const slot = this.usedSlots.indexOf(0);
-    if (slot < 0) throw new Error('Kein freier Platz in der Sichtbarkeitsberechnung');
-    this.usedSlots[slot] = 1;
-    return slot;
+    const tick = this.world.tick;
+    let oldest = -1;
+    for (let slot = 0; slot < VIS_SLOTS; slot++) {
+      if (this.usedSlots[slot] !== 0) continue;
+      const at = this.slotReusableAt[slot]!;
+      if (at <= tick) {
+        oldest = slot;
+        break;
+      }
+      if (oldest < 0 || at < this.slotReusableAt[oldest]!) oldest = slot;
+    }
+    if (oldest < 0) throw new Error('Kein freier Platz in der Sichtbarkeitsberechnung');
+    this.usedSlots[oldest] = 1;
+    return oldest;
   }
 
   private allocatePlayerId(): number {
@@ -836,6 +860,7 @@ export class Shard {
     }
     this.world.removePlayer(player);
     this.usedSlots[player.visSlot] = 0;
+    this.slotReusableAt[player.visSlot] = this.world.tick + VIS_SLOT_REUSE_TICKS;
     if (this.playersByUid.get(player.uid) === player) this.playersByUid.delete(player.uid);
     for (const system of this.world.systems) system.onLeave?.(player, reason);
     this.telemetry.emit({

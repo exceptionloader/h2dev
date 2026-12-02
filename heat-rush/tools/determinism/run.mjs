@@ -36,9 +36,23 @@ for (const name of required) {
   }
 }
 
+/**
+ * Playwright aus dem Projekt, sonst aus den globalen Modulen. Ein global installiertes
+ * Playwright findet require nur über NODE_PATH, und `pnpm run` setzt NODE_PATH auf seine eigenen
+ * Verzeichnisse. Deshalb zusätzlich das globale Verzeichnis neben dem laufenden Node.
+ */
+function loadPlaywright() {
+  try {
+    return require('playwright');
+  } catch {
+    const globalRoot = join(dirname(dirname(process.execPath)), 'lib', 'node_modules');
+    return createRequire(join(globalRoot, 'noop.js'))('playwright');
+  }
+}
+
 let playwright;
 try {
-  playwright = require('playwright');
+  playwright = loadPlaywright();
 } catch {
   console.error(
     'Playwright ist nicht installiert. Lokal installieren (nicht committen):\n' +

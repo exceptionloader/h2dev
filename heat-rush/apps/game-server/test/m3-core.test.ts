@@ -36,6 +36,7 @@ import {
   Shard,
   StatCounters,
   VIS_SLOTS,
+  VIS_SLOT_REUSE_TICKS,
   VisBit,
   VisFlag,
   WorkerVisibility,
@@ -566,8 +567,18 @@ describe('Frame für die Sichtbarkeitsberechnung', () => {
       h.input(conns[2]!);
     });
     expect(h.shard.playerCount).toBe(2);
-    h.join('d');
-    expect(h.player('d').visSlot).toBe(1);
+    // Der frei gewordene Platz 1 bleibt eine Sekunde gesperrt: Der Durchlauf der Sichtbarkeit
+    // soll ihn in einem Frame leer sehen, bevor eine neue Figur ihn bekommt (kein Ergebnis der
+    // alten Figur gilt für die neue).
+    const early = h.join('d');
+    expect(h.player('d').visSlot).toBe(3);
+    h.ticks(VIS_SLOT_REUSE_TICKS, () => {
+      h.input(conns[0]!);
+      h.input(conns[2]!);
+      h.input(early);
+    });
+    h.join('e');
+    expect(h.player('e').visSlot).toBe(1);
     const sim = await SimWorld.create(FOGTEST_LEVEL);
     expect(() => new Shard({ sim, sessionSecret: SECRET, maxPlayers: 129 })).toThrow(/128/);
     expect(() => new Shard({ sim, sessionSecret: SECRET, maxPlayers: 128 })).not.toThrow();

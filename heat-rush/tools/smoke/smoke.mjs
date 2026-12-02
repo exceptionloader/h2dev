@@ -44,9 +44,23 @@ import { MOCK_DISCORD } from './mock-discord-http.mjs';
 const root = join(dirname(fileURLToPath(import.meta.url)), '..', '..');
 const require = createRequire(import.meta.url);
 
+/**
+ * Playwright aus dem Projekt, sonst aus den globalen Modulen. Ein global installiertes
+ * Playwright findet require nur über NODE_PATH, und `pnpm run` setzt NODE_PATH auf seine eigenen
+ * Verzeichnisse. Deshalb zusätzlich das globale Verzeichnis neben dem laufenden Node.
+ */
+function loadPlaywright() {
+  try {
+    return require('playwright');
+  } catch {
+    const globalRoot = join(dirname(dirname(process.execPath)), 'lib', 'node_modules');
+    return createRequire(join(globalRoot, 'noop.js'))('playwright');
+  }
+}
+
 let chromium;
 try {
-  ({ chromium } = require('playwright'));
+  ({ chromium } = loadPlaywright());
 } catch {
   console.error(
     'Playwright ist nicht installiert. Lokal installieren (nicht committen):\n' +
@@ -306,8 +320,10 @@ async function combatPhase(anna, ben, read) {
   await waitFor(async () => ((await selfOf(anna))?.heat ?? 0) >= 3, 'Anna hat Heat 3', 5000);
   check(true, 'Anna hat geschossen und ist gesucht (Heat 3)');
 
-  const gap = await walkTo(anna, 5);
-  check(gap !== null && gap <= 5.5, `Anna steht vor Ben (${gap?.toFixed(1)} m)`);
+  // Anna geht bis auf rund 1,7 m an Ben heran (Handschellen reichen 2 m). So bleibt nach dem
+  // Taser ohne Laufweg genug von den 5 Sekunden Betäubung für 2 Sekunden Handschellen.
+  const gap = await walkTo(anna, 1.7);
+  check(gap !== null && gap <= 1.9, `Anna steht vor Ben (${gap?.toFixed(1)} m)`);
 
   // Ben zieht den Taser (Slot 2, Ziehen dauert 12 Ticks) und trifft. Ein Fehlschuss leert das
   // Magazin: Der nächste Druck lädt nach, der übernächste schießt.
@@ -349,14 +365,43 @@ async function combatPhase(anna, ben, read) {
     'Die Meldung zur Betäubung nennt den Namen der Fremden nicht',
   );
 
-  await walkTo(ben, 1.4);
-  await aimAt(ben, 1.1);
-  await hold(ben, 'interact', true);
+  // Seit M3 beginnt eine Interaktion nur mit einem neuen Druck auf die Taste, und der Server
+  // bricht sie ab, sobald sich der Polizist mehr als 0,3 m vom Startpunkt bewegt. Fiele der Druck
+  // in einen Frame, in dem der Client Anna noch nicht als Ziel gefunden hat, oder in ein
+  // Ausrollen, wirkte das weitere Halten nicht mehr. Deshalb erst stehen und zielen, bis Anna
+  // das Ziel ist, dann drücken.
   await waitFor(
-    async () => ((await selfOf(anna))?.status ?? 0) >= PlayerStatus.Cuffed,
-    'Anna ist gefesselt',
-    5000,
+    async () => {
+      await aimAt(ben, 1.1);
+      const at = await positionOf(ben);
+      return Math.hypot(at.vx, at.vz) < 0.05 && isHandle((await statsOf(ben)).target);
+    },
+    'Ben steht und hat Anna als Ziel im Blick',
+    3000,
   );
+  await hold(ben, 'interact', true);
+  const trace = [];
+  try {
+    await waitFor(
+      async () => {
+        const [annaSelf, benSelf, benStats] = await Promise.all([
+          selfOf(anna),
+          selfOf(ben),
+          statsOf(ben),
+        ]);
+        trace.push(
+          `${annaSelf?.status}/${annaSelf?.statusTicks}:${benSelf?.activity}/${benStats.target}`,
+        );
+        return (annaSelf?.status ?? 0) >= PlayerStatus.Cuffed;
+      },
+      'Anna ist gefesselt',
+      5000,
+    );
+  } catch (error) {
+    // Verlauf (Annas Status/Restzeit : Bens Tätigkeit/Ziel), damit ein Fehlschlag seinen Grund
+    // nennt.
+    throw new Error(`${error.message} [${trace.filter((_, i) => i % 5 === 0).join(' ')}]`);
+  }
   await hold(ben, 'interact', false);
   check(true, 'Ben hat Anna Handschellen angelegt (2 Sekunden Interact)');
   await waitFor(
@@ -401,7 +446,8 @@ async function combatPhase(anna, ben, read) {
   check(annaView.status === 'playing', 'Anna bleibt verbunden');
 }
 
-/** Bereiche der Objekt-IDs (packages/protocol, Protokoll 3). */
+/** Bereiche der IDs (packages/protocol, Protokoll 3): Handles fremder Figuren, dann Objekte. */
+const isHandle = (id) => id >= 256 && id < 0xc000;
 const isDoorId = (id) => id >= 0xc000 && id < 0xd000;
 const isHideSpotId = (id) => id >= 0xd000 && id < 0xe000;
 const isContainerId = (id) => id >= 0xe000;
@@ -636,6 +682,11 @@ async function fogPhase(browser) {
     seenWhileHidden === 0,
     'Cara wird Anna dabei nicht übertragen (keine Figur ohne Sichtlinie)',
   );
+  // Cara bleibt nicht am Westende der Wand stehen: Der Kamera-Bereich des Servers reicht vom
+  // Ausgang der Kiste mit Vorhalt rund 5 m weit, also um das Wandende bei x = -64 herum. Dort
+  // stünde sie je nach Umlaufzeit mal im Bereich, mal nicht. Hinter der Wandmitte deckt die
+  // Wand auch den größten Bereich ab.
+  await walkToPoint(cara, -57, -30);
 
   // --- Verlassen: neuer Druck auf "interagieren".
   await hold(anna, 'interact', true);
@@ -658,7 +709,8 @@ async function fogPhase(browser) {
   );
   // Um die Wand herum: Jetzt liegt die Straße frei.
   await walkToPoint(anna, -68, -20.5, 0.3, false);
-  await aim(anna, Math.PI - 0.15, -0.05);
+  const caraAt = await positionOf(cara);
+  await aim(anna, Math.atan2(caraAt.x + 68, caraAt.z + 20.5), -0.05);
   let seen = [];
   await waitFor(
     async () => {

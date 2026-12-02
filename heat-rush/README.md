@@ -109,7 +109,13 @@ pnpm add -Dw playwright && pnpm exec playwright install chromium   # für determ
 ```
 
 Das ändert `package.json` und `pnpm-lock.yaml`. Diese Änderung nicht committen. Ist Playwright
-schon global installiert, geht es ohne diese Änderung: `NODE_PATH=$(npm root -g) pnpm smoke`.
+schon global installiert (`npm install -g playwright`), geht es ohne diese Änderung: Beide Skripte
+suchen Playwright auch in den globalen Modulen des laufenden Node.
+
+Der Rauchtest belegt die Ports 3101, 3102 und 5273 und startet den Game-Server für Phase 3 neu mit
+dem Blockviertel (`LEVEL_ID=2`) und dem Worker. `node tools/smoke/smoke.mjs --screenshot bild.png`
+legt zusätzlich Bildschirmfotos ab, `SMOKE_VERBOSE=1` zeigt die Ausgaben der Server.
+`pnpm determinism [ticks]` vergleicht Graybox und Blockviertel (mit schaltenden Türen).
 
 ## Betrieb
 

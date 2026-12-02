@@ -58,8 +58,9 @@ const REACH_STEP = 0.25;
  * größerer Sprung ist ein Teleport oder ein neuer Spieler auf demselben Platz: Was andere über
  * diesen Platz wussten, gilt dann nicht mehr.
  */
-// TODO(HR) M3: Der VisFrame nennt pro Platz keine Generation. Wird ein Platz im selben Tick
-// frei und neu belegt, ist das nur an diesem Sprung zu erkennen (siehe docs/OFFEN.md).
+// Der VisFrame nennt pro Platz keine Generation. Der Shard vergibt einen freien Platz deshalb
+// erst nach einer Sekunde neu (VIS_SLOT_REUSE_TICKS in shard.ts), dann war er in einem Frame
+// leer. Der Sprung bleibt die Rückversicherung, falls fast alle 128 Plätze belegt sind.
 const JUMP_PER_TICK = 2;
 /** Ein Blick- oder Seitenpunkt, der näher an seinem Ursprung liegt, bringt keinen neuen Strahl. */
 const DEDUPE = 0.01;

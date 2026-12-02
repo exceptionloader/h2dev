@@ -22,6 +22,7 @@ import { afterEach, describe, expect, it } from 'vitest';
 import {
   DEFAULT_LIMITS,
   SeededRandom,
+  VIS_SLOT_REUSE_TICKS,
   VisBit,
   type CaptureSink,
   type HideSystem,
@@ -539,8 +540,9 @@ describe('Handles (docs/design/M3.md 2.1, Prompt 8.2 "Netz-IDs")', () => {
     expect(interest.view(a).entities).toEqual([]);
     expect(conn(a).lastSnapshot()!.raw.removed).toEqual([handle]);
 
-    // Eine neue Figur übernimmt den freien Platz der Sichtbarkeitsberechnung. Sie erbt nichts:
-    // neues Handle, voller Datensatz.
+    // Eine neue Figur übernimmt den freien Platz der Sichtbarkeitsberechnung, sobald seine Sperre
+    // abgelaufen ist (VIS_SLOT_REUSE_TICKS). Sie erbt nichts: neues Handle, voller Datensatz.
+    run(VIS_SLOT_REUSE_TICKS);
     const next = join('n');
     expect(next.visSlot).toBe(slot);
     run(1);
