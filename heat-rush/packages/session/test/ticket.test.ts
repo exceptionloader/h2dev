@@ -1,0 +1,90 @@
+import { describe, expect, it } from 'vitest';
+import { TicketReplayGuard, issueTicket, sanitizeDisplayName, verifyTicket } from '../src/index';
+
+const secret = 'test-secret-test-secret-test-secret-1234';
+const other = 'other-secret-other-secret-other-secret-99';
+
+describe('Sitzungs-Tickets', () => {
+  it('stellt ein Ticket aus und prüft es erfolgreich', () => {
+    const ticket = issueTicket({ uid: '1234567890', name: 'Mara', secret, now: 1000 });
+    const result = verifyTicket(ticket, secret, 2000);
+    expect(result.ok).toBe(true);
+    if (result.ok) {
+      expect(result.claims.uid).toBe('1234567890');
+      expect(result.claims.name).toBe('Mara');
+      expect(result.claims.exp).toBe(61_000);
+    }
+  });
+
+  it('lehnt abgelaufene Tickets ab', () => {
+    const ticket = issueTicket({ uid: '1', name: 'A', secret, now: 0, ttlMs: 1000 });
+    expect(verifyTicket(ticket, secret, 999).ok).toBe(true);
+    expect(verifyTicket(ticket, secret, 1000)).toEqual({ ok: false, error: 'expired' });
+  });
+
+  it('lehnt Tickets mit falschem Geheimnis ab', () => {
+    const ticket = issueTicket({ uid: '1', name: 'A', secret });
+    expect(verifyTicket(ticket, other)).toEqual({ ok: false, error: 'bad_signature' });
+  });
+
+  it('lehnt manipulierte Nutzdaten ab (z. B. geänderte User-ID)', () => {
+    const ticket = issueTicket({ uid: '1', name: 'A', secret });
+    const [payload, signature] = ticket.split('.') as [string, string];
+    const claims = JSON.parse(Buffer.from(payload, 'base64url').toString('utf8'));
+    claims.uid = '999';
+    const forged = `${Buffer.from(JSON.stringify(claims)).toString('base64url')}.${signature}`;
+    expect(verifyTicket(forged, secret)).toEqual({ ok: false, error: 'bad_signature' });
+  });
+
+  it('lehnt kaputte Formate ab', () => {
+    for (const bad of ['', 'abc', 'a.b.c', '.', 'a.', '.b', 'äöü.###']) {
+      expect(verifyTicket(bad, secret).ok).toBe(false);
+    }
+  });
+
+  it('verweigert zu kurze Geheimnisse', () => {
+    expect(() => issueTicket({ uid: '1', name: 'A', secret: 'kurz' })).toThrow(/SESSION_SECRET/);
+    expect(() => verifyTicket('a.b', 'kurz')).toThrow(/SESSION_SECRET/);
+  });
+
+  it('bereinigt Anzeigenamen', () => {
+    expect(sanitizeDisplayName('  Mara\n\u0000 ')).toBe('Mara');
+    expect(sanitizeDisplayName('‮evil​')).toBe('evil');
+    expect(sanitizeDisplayName('')).toBe('Spieler');
+    expect(sanitizeDisplayName('x'.repeat(100))).toHaveLength(32);
+  });
+});
+
+describe('Schutz gegen Wiederverwendung', () => {
+  it('erlaubt jedes Ticket genau einmal', () => {
+    const guard = new TicketReplayGuard();
+    const ticket = issueTicket({ uid: '1', name: 'A', secret, now: 0, ttlMs: 1000 });
+    const result = verifyTicket(ticket, secret, 1);
+    if (!result.ok) throw new Error('Ticket ungültig');
+    expect(guard.redeem(result.claims, 1)).toBe(true);
+    expect(guard.redeem(result.claims, 2)).toBe(false);
+  });
+
+  it('vergisst abgelaufene Tickets', () => {
+    const guard = new TicketReplayGuard();
+    const ticket = issueTicket({ uid: '1', name: 'A', secret, now: 0, ttlMs: 1000 });
+    const result = verifyTicket(ticket, secret, 1);
+    if (!result.ok) throw new Error('Ticket ungültig');
+    guard.redeem(result.claims, 1);
+    expect(guard.size).toBe(1);
+    const second = issueTicket({ uid: '2', name: 'B', secret, now: 2000, ttlMs: 1000 });
+    const secondResult = verifyTicket(second, secret, 2001);
+    if (!secondResult.ok) throw new Error('Ticket ungültig');
+    guard.redeem(secondResult.claims, 2001);
+    expect(guard.size).toBe(1);
+  });
+
+  it('lehnt ab, wenn die Liste voll ist (kein unbegrenztes Wachstum)', () => {
+    const guard = new TicketReplayGuard(1);
+    const a = verifyTicket(issueTicket({ uid: '1', name: 'A', secret, now: 0 }), secret, 1);
+    const b = verifyTicket(issueTicket({ uid: '2', name: 'B', secret, now: 0 }), secret, 1);
+    if (!a.ok || !b.ok) throw new Error('Ticket ungültig');
+    expect(guard.redeem(a.claims, 1)).toBe(true);
+    expect(guard.redeem(b.claims, 1)).toBe(false);
+  });
+});

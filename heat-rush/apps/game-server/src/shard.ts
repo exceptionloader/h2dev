@@ -1,0 +1,613 @@
+import {
+  KickReason,
+  MAX_SNAPSHOT_ENTITIES,
+  PROTOCOL_VERSION,
+  ProtocolError,
+  SNAPSHOT_RATE,
+  StateFlag,
+  TICK_DT,
+  TICK_RATE,
+  decodeClientMessage,
+  encodeServerMessage,
+  type CharacterState,
+  type HelloMessage,
+  type InputMessage,
+  type SnapshotEntity,
+} from '@heatrush/protocol';
+import { TicketReplayGuard, verifyTicket } from '@heatrush/session';
+import { CONTROLLER, MOVE, type SimInput, type SimWorld } from '@heatrush/sim';
+import { DEFAULT_LIMITS, type Limits } from './limits';
+import { TokenBucket } from './rate-limit';
+import { NullTelemetry, type TelemetrySink, type ViolationKind } from './telemetry';
+
+/** Was der Shard von einer Netzwerkverbindung braucht. Die Transportschicht implementiert das. */
+export interface Connection {
+  send(bytes: Uint8Array): void;
+  close(): void;
+  /** Bytes, die noch im Sendepuffer warten. */
+  bufferedAmount(): number;
+}
+
+/**
+ * Entscheidet, welche Spielfiguren ein Client übertragen bekommt.
+ * In M1 sind alle sichtbar. Ab M3 ersetzt Fog-of-War diese Regel (Sichtlinien, Verstecke).
+ */
+export interface InterestPolicy {
+  isRelevant(viewer: PlayerView, target: PlayerView): boolean;
+}
+
+export const ALL_VISIBLE: InterestPolicy = { isRelevant: () => true };
+
+/** Lesbare Sicht auf einen Spieler (für Tests, Interest-Regeln und spätere Systeme). */
+export interface PlayerView {
+  readonly id: number;
+  readonly uid: string;
+  readonly name: string;
+  readonly state: Readonly<CharacterState>;
+  readonly yaw: number;
+  readonly pitch: number;
+  readonly lastProcessedSeq: number;
+  readonly rttMs: number;
+  /** Eingaben, die wegen voller Warteschlange nie simuliert wurden. */
+  readonly droppedInputs: number;
+}
+
+const RTT_RING = 64;
+
+class Player implements PlayerView {
+  state: CharacterState;
+  yaw: number;
+  pitch = 0;
+
+  readonly inputQueue: InputMessage[] = [];
+  lastReceivedSeq = 0;
+  lastProcessedSeq = 0;
+  droppedInputs = 0;
+  credits = 0;
+  starvedTicks = 0;
+  lastInputTick: number;
+
+  lastSentSnapshotTick: number;
+  lastAckedTick: number;
+  lastAckProgressTick: number;
+  rttMs = 0;
+  private readonly sentTicks = new Uint32Array(RTT_RING);
+  private readonly sentTimes = new Float64Array(RTT_RING);
+
+  /** IDs der Spieler, deren Stammdaten (Name) dieser Client bereits kennt. */
+  readonly known = new Set<number>();
+
+  constructor(
+    readonly id: number,
+    readonly uid: string,
+    readonly name: string,
+    readonly spawnIndex: number,
+    state: CharacterState,
+    yaw: number,
+    tick: number,
+  ) {
+    this.state = state;
+    this.yaw = yaw;
+    this.lastInputTick = tick;
+    this.lastSentSnapshotTick = tick;
+    this.lastAckedTick = tick;
+    this.lastAckProgressTick = tick;
+  }
+
+  recordSnapshotSent(tick: number, nowMs: number): void {
+    this.lastSentSnapshotTick = tick;
+    const slot = tick % RTT_RING;
+    this.sentTicks[slot] = tick;
+    this.sentTimes[slot] = nowMs;
+  }
+
+  recordAck(ackTick: number, serverTick: number, nowMs: number): void {
+    this.lastAckedTick = ackTick;
+    this.lastAckProgressTick = serverTick;
+    const slot = ackTick % RTT_RING;
+    if (this.sentTicks[slot] === ackTick) {
+      const sample = Math.max(0, nowMs - this.sentTimes[slot]!);
+      this.rttMs = this.rttMs === 0 ? sample : this.rttMs * 0.9 + sample * 0.1;
+    }
+  }
+}
+
+type SessionPhase = 'pending' | 'active' | 'closed';
+
+class Session {
+  phase: SessionPhase = 'pending';
+  player: Player | null = null;
+  violationScore = 0;
+  readonly inputBucket: TokenBucket;
+
+  constructor(
+    readonly conn: Connection,
+    readonly connectedTick: number,
+    limits: Limits,
+  ) {
+    this.inputBucket = new TokenBucket(limits.inputBucketCapacity, limits.inputBucketRefillPerTick);
+  }
+}
+
+export interface ShardOptions {
+  world: SimWorld;
+  sessionSecret: string;
+  maxPlayers: number;
+  telemetry?: TelemetrySink;
+  /** Uhr in Millisekunden. Wird nur für Ticket-Ablauf und Latenzmessung benutzt. */
+  now?: () => number;
+  limits?: Partial<Limits>;
+  interest?: InterestPolicy;
+}
+
+/**
+ * Ein Shard: die autoritative Spielwelt für bis zu maxPlayers Spieler.
+ *
+ * Grundregeln (Anti-Cheat):
+ * - Clients senden nur Eingaben. Positionen, Geschwindigkeiten und alle anderen Zustände
+ *   berechnet ausschließlich dieser Server.
+ * - Pro Tick wird pro Spieler höchstens so viel simuliert, wie Zeit vergangen ist (Credits).
+ * - Jede Nachricht wird strikt validiert. Formatfehler führen sofort zur Trennung.
+ *
+ * Der Shard kennt keine Sockets und keine Timer. tick() wird von außen aufgerufen. Dadurch
+ * ist das Verhalten in Tests vollständig reproduzierbar.
+ */
+export class Shard {
+  private readonly world: SimWorld;
+  private readonly secret: string;
+  private readonly maxPlayers: number;
+  private readonly telemetry: TelemetrySink;
+  private readonly now: () => number;
+  private readonly limits: Limits;
+  private readonly interest: InterestPolicy;
+
+  private readonly sessions = new Map<Connection, Session>();
+  private readonly players = new Map<number, Player>();
+  private readonly playersByUid = new Map<string, Session>();
+  private readonly replayGuard = new TicketReplayGuard();
+  private pendingCount = 0;
+  private nextPlayerId = 1;
+  private nextSpawn = 0;
+  private tickCount = 0;
+  private snapshotAccumulator = 0;
+
+  constructor(options: ShardOptions) {
+    this.world = options.world;
+    this.secret = options.sessionSecret;
+    this.maxPlayers = options.maxPlayers;
+    this.telemetry = options.telemetry ?? new NullTelemetry();
+    this.now = options.now ?? Date.now;
+    this.limits = {
+      ...DEFAULT_LIMITS,
+      ...options.limits,
+      violationWeights: { ...DEFAULT_LIMITS.violationWeights, ...options.limits?.violationWeights },
+    };
+    this.interest = options.interest ?? ALL_VISIBLE;
+    if (this.maxPlayers > MAX_SNAPSHOT_ENTITIES + 1) {
+      throw new Error(`maxPlayers darf höchstens ${MAX_SNAPSHOT_ENTITIES + 1} sein`);
+    }
+  }
+
+  get currentTick(): number {
+    return this.tickCount;
+  }
+
+  get playerCount(): number {
+    return this.players.size;
+  }
+
+  get pendingConnections(): number {
+    return this.pendingCount;
+  }
+
+  getPlayers(): PlayerView[] {
+    return [...this.players.values()];
+  }
+
+  getPlayerByUid(uid: string): PlayerView | undefined {
+    return this.playersByUid.get(uid)?.player ?? undefined;
+  }
+
+  // -------------------------------------------------------------------------
+  // Ereignisse aus der Transportschicht
+  // -------------------------------------------------------------------------
+
+  /** Liefert false, wenn die Verbindung sofort abgelehnt wurde. */
+  onConnect(conn: Connection): boolean {
+    if (this.pendingCount >= this.limits.maxPendingConnections) {
+      conn.close();
+      return false;
+    }
+    this.sessions.set(conn, new Session(conn, this.tickCount, this.limits));
+    this.pendingCount++;
+    return true;
+  }
+
+  onMessage(conn: Connection, data: Uint8Array, isBinary: boolean): void {
+    const session = this.sessions.get(conn);
+    if (!session || session.phase === 'closed') return;
+
+    if (!isBinary) {
+      this.reportViolation(session, 'text_frame', 0);
+      this.kick(session, KickReason.ProtocolError, 'text_frame');
+      return;
+    }
+
+    // Zeitbudget vor dem Dekodieren prüfen: mehr Nachrichten, als Zeit vergangen ist
+    // (Speedhack, Flooding), werden verworfen und gezählt.
+    if (session.phase === 'active' && !session.inputBucket.tryTake()) {
+      this.addViolation(session, 'rate_limit', this.limits.violationWeights.rateLimit);
+      return;
+    }
+
+    let message;
+    try {
+      message = decodeClientMessage(data);
+    } catch (error) {
+      if (!(error instanceof ProtocolError)) throw error;
+      this.reportViolation(session, 'malformed', 0, error.message);
+      this.kick(session, KickReason.ProtocolError, 'malformed');
+      return;
+    }
+
+    if (message.type === 'hello') this.handleHello(session, message);
+    else this.handleInput(session, message);
+  }
+
+  onDisconnect(conn: Connection): void {
+    const session = this.sessions.get(conn);
+    if (!session || session.phase === 'closed') return;
+    this.closeSession(session, 'disconnect');
+  }
+
+  // -------------------------------------------------------------------------
+  // Anmeldung
+  // -------------------------------------------------------------------------
+
+  private handleHello(session: Session, message: HelloMessage): void {
+    if (session.phase !== 'pending') {
+      this.reportViolation(session, 'duplicate_hello', 0);
+      this.kick(session, KickReason.ProtocolError, 'duplicate_hello');
+      return;
+    }
+    if (message.protocolVersion !== PROTOCOL_VERSION) {
+      this.kick(session, KickReason.BadVersion, `version ${message.protocolVersion}`);
+      return;
+    }
+
+    const now = this.now();
+    const result = verifyTicket(message.ticket, this.secret, now);
+    if (!result.ok) {
+      this.telemetry.emit({ type: 'auth_failed', tick: this.tickCount, error: result.error });
+      this.kick(session, KickReason.AuthFailed, result.error);
+      return;
+    }
+    if (!this.replayGuard.redeem(result.claims, now)) {
+      this.telemetry.emit({ type: 'auth_failed', tick: this.tickCount, error: 'ticket_reused' });
+      this.kick(session, KickReason.AuthFailed, 'ticket_reused');
+      return;
+    }
+    const { uid, name } = result.claims;
+
+    // Ein Konto, eine Spielfigur: Eine neue Anmeldung ersetzt die alte Verbindung.
+    const existing = this.playersByUid.get(uid);
+    if (existing) this.kick(existing, KickReason.Replaced, 'replaced');
+
+    if (this.players.size >= this.maxPlayers) {
+      this.kick(session, KickReason.ServerFull, 'full');
+      return;
+    }
+
+    const id = this.allocatePlayerId();
+    const spawnIndex = this.nextSpawn++;
+    const player = new Player(
+      id,
+      uid,
+      name,
+      spawnIndex,
+      this.world.spawnState(spawnIndex),
+      this.world.spawnYaw(spawnIndex),
+      this.tickCount,
+    );
+    session.player = player;
+    session.phase = 'active';
+    this.pendingCount--;
+    this.players.set(id, player);
+    this.playersByUid.set(uid, session);
+
+    session.conn.send(
+      encodeServerMessage({
+        type: 'welcome',
+        protocolVersion: PROTOCOL_VERSION,
+        playerId: id,
+        tickRate: TICK_RATE,
+        serverTick: this.tickCount,
+        levelId: this.world.level.id,
+        yaw: player.yaw,
+        state: player.state,
+      }),
+    );
+    this.telemetry.emit({ type: 'join', tick: this.tickCount, uid, playerId: id });
+  }
+
+  private allocatePlayerId(): number {
+    for (let attempts = 0; attempts < 0xffff; attempts++) {
+      const id = this.nextPlayerId;
+      this.nextPlayerId = this.nextPlayerId >= 0xffff ? 1 : this.nextPlayerId + 1;
+      if (!this.players.has(id)) return id;
+    }
+    throw new Error('Keine freie Spieler-ID');
+  }
+
+  // -------------------------------------------------------------------------
+  // Eingaben
+  // -------------------------------------------------------------------------
+
+  private handleInput(session: Session, message: InputMessage): void {
+    const player = session.player;
+    if (session.phase !== 'active' || !player) {
+      this.reportViolation(session, 'input_before_hello', 0);
+      this.kick(session, KickReason.ProtocolError, 'input_before_hello');
+      return;
+    }
+
+    // Bestätigung des letzten Snapshots. Ein Client kann keinen Tick bestätigen, den der
+    // Server ihm noch gar nicht geschickt hat.
+    if (message.ackTick > player.lastSentSnapshotTick) {
+      this.addViolation(session, 'ack_invalid', this.limits.violationWeights.ackInvalid);
+      if (session.phase !== 'active') return;
+    } else if (message.ackTick > player.lastAckedTick) {
+      player.recordAck(message.ackTick, this.tickCount, this.now());
+    }
+
+    // Eingaben müssen streng aufsteigend nummeriert sein (Schutz vor Wiederholungen).
+    if (message.seq <= player.lastReceivedSeq) {
+      this.addViolation(session, 'seq_replay', this.limits.violationWeights.seqReplay);
+      return;
+    }
+    player.lastReceivedSeq = message.seq;
+    player.lastInputTick = this.tickCount;
+
+    if (player.inputQueue.length >= this.limits.maxInputQueue) {
+      // Warteschlange voll: Die älteste Eingabe fällt heraus und wird nie simuliert. Simuliert
+      // wird ohnehin höchstens ein Schritt pro vergangenem Tick (Credits). Mehr Eingaben zu
+      // schicken bringt also nichts.
+      player.inputQueue.shift();
+      player.droppedInputs++;
+    }
+    player.inputQueue.push(message);
+  }
+
+  // -------------------------------------------------------------------------
+  // Simulation
+  // -------------------------------------------------------------------------
+
+  /** Simuliert genau einen Server-Tick. */
+  tick(): void {
+    this.tickCount++;
+    const tick = this.tickCount;
+
+    for (const session of [...this.sessions.values()]) {
+      if (session.phase === 'closed') continue;
+      session.inputBucket.refill();
+      if (session.violationScore > 0) {
+        session.violationScore = Math.max(
+          0,
+          session.violationScore - this.limits.violationDecayPerTick,
+        );
+      }
+      if (session.phase === 'pending') {
+        if (tick - session.connectedTick > this.limits.helloTimeoutTicks) {
+          this.kick(session, KickReason.Timeout, 'hello_timeout');
+        }
+        continue;
+      }
+      const player = session.player;
+      if (!player) continue;
+
+      if (tick - player.lastInputTick > this.limits.inputTimeoutTicks) {
+        this.kick(session, KickReason.Timeout, 'input_timeout');
+        continue;
+      }
+      if (
+        player.lastSentSnapshotTick > player.lastAckedTick &&
+        tick - player.lastAckProgressTick > this.limits.ackKickTicks
+      ) {
+        this.kick(session, KickReason.Timeout, 'ack_timeout');
+        continue;
+      }
+      this.simulatePlayer(player);
+    }
+
+    // Snapshots mit SNAPSHOT_RATE pro Sekunde, gleichmäßig über die Ticks verteilt
+    this.snapshotAccumulator += SNAPSHOT_RATE;
+    if (this.snapshotAccumulator >= TICK_RATE) {
+      this.snapshotAccumulator -= TICK_RATE;
+      const nowMs = this.now();
+      for (const session of this.sessions.values()) {
+        if (session.phase === 'active' && session.player)
+          this.sendSnapshot(session, session.player, nowMs);
+      }
+    }
+  }
+
+  private simulatePlayer(player: Player): void {
+    const limits = this.limits;
+    player.credits = Math.min(player.credits + 1, limits.maxCredits);
+
+    if (player.inputQueue.length > 0) {
+      player.starvedTicks = 0;
+      while (player.inputQueue.length > 0 && player.credits >= 1) {
+        const input = player.inputQueue.shift()!;
+        player.credits -= 1;
+        this.applyStep(player, input);
+        player.lastProcessedSeq = input.seq;
+        player.yaw = input.yaw;
+        player.pitch = input.pitch;
+      }
+      return;
+    }
+
+    // Keine Eingabe da. Kurze Aussetzer werden toleriert. Danach rechnet der Server die Figur
+    // ohne Tasten weiter, damit niemand durch Zurückhalten von Paketen in der Luft stehen bleibt.
+    player.starvedTicks++;
+    if (player.starvedTicks > limits.starveGraceTicks) {
+      player.credits -= 1;
+      this.applyStep(player, { moveX: 0, moveZ: 0, yaw: player.yaw, buttons: 0 });
+    }
+  }
+
+  private applyStep(player: Player, input: SimInput): void {
+    const before = player.state;
+    let after = this.world.step(before, input);
+
+    // Prüfung als Stolperdraht: Die Simulation darf physikalische Grenzen nie verletzen.
+    // Passiert es doch, liegt ein Server-Fehler vor. Die Figur bleibt dann stehen.
+    const dx = after.x - before.x;
+    const dy = after.y - before.y;
+    const dz = after.z - before.z;
+    const fallSpeed = Math.max(Math.abs(before.vy), Math.abs(after.vy)) + MOVE.gravity * TICK_DT;
+    const maxHorizontal = Math.sqrt(MOVE.sprintSpeed ** 2 + fallSpeed ** 2) * TICK_DT + 1e-3;
+    const maxVertical = MOVE.terminalSpeed * TICK_DT + CONTROLLER.stepHeight + 1e-3;
+    if (Math.hypot(dx, dz) > maxHorizontal || Math.abs(dy) > maxVertical) {
+      this.telemetry.emit({
+        type: 'audit_fail',
+        tick: this.tickCount,
+        uid: player.uid,
+        detail: `dx=${dx.toFixed(3)} dy=${dy.toFixed(3)} dz=${dz.toFixed(3)}`,
+      });
+      after = { ...before, vx: 0, vy: 0, vz: 0 };
+    }
+
+    if (after.y < this.world.level.killY) {
+      after = this.world.spawnState(player.spawnIndex);
+    }
+    player.state = after;
+  }
+
+  // -------------------------------------------------------------------------
+  // Snapshots
+  // -------------------------------------------------------------------------
+
+  private sendSnapshot(session: Session, viewer: Player, nowMs: number): void {
+    const tick = this.tickCount;
+    // Ohne Bestätigungen gibt es keine neuen Snapshots (siehe ackKickTicks für die Trennung).
+    if (viewer.lastSentSnapshotTick - viewer.lastAckedTick > this.limits.ackPauseTicks) return;
+    if (session.conn.bufferedAmount() > this.limits.maxSendBufferBytes) return;
+
+    const entities: SnapshotEntity[] = [];
+    let relevantIds: Set<number> | null = null;
+    for (const other of this.players.values()) {
+      if (other === viewer) continue;
+      if (!this.interest.isRelevant(viewer, other)) continue;
+      if (entities.length >= MAX_SNAPSHOT_ENTITIES) break;
+      if (!viewer.known.has(other.id)) {
+        viewer.known.add(other.id);
+        session.conn.send(
+          encodeServerMessage({ type: 'playerInfo', id: other.id, name: other.name }),
+        );
+      }
+      entities.push({
+        id: other.id,
+        x: other.state.x,
+        y: other.state.y,
+        z: other.state.z,
+        yaw: other.yaw,
+        flags: other.state.flags & StateFlag.Grounded,
+      });
+    }
+    // Wer nicht mehr übertragen wird, gilt beim Client wieder als unbekannt.
+    if (viewer.known.size > entities.length) {
+      relevantIds = new Set(entities.map((entity) => entity.id));
+      for (const id of viewer.known) {
+        if (!relevantIds.has(id)) viewer.known.delete(id);
+      }
+    }
+
+    session.conn.send(
+      encodeServerMessage({
+        type: 'snapshot',
+        tick,
+        ackSeq: viewer.lastProcessedSeq,
+        backlog: Math.min(255, viewer.inputQueue.length),
+        state: viewer.state,
+        entities,
+      }),
+    );
+    viewer.recordSnapshotSent(tick, nowMs);
+  }
+
+  // -------------------------------------------------------------------------
+  // Verstöße und Trennung
+  // -------------------------------------------------------------------------
+
+  private reportViolation(
+    session: Session,
+    kind: ViolationKind,
+    weight: number,
+    detail?: string,
+  ): void {
+    this.telemetry.emit({
+      type: 'violation',
+      tick: this.tickCount,
+      uid: session.player?.uid ?? null,
+      kind,
+      weight,
+      score: session.violationScore,
+      ...(detail === undefined ? {} : { detail }),
+    });
+  }
+
+  private addViolation(session: Session, kind: ViolationKind, weight: number): void {
+    session.violationScore += weight;
+    this.reportViolation(session, kind, weight);
+    if (session.violationScore >= this.limits.violationKickScore) {
+      this.kick(session, KickReason.Violation, kind);
+    }
+  }
+
+  private kick(session: Session, reason: KickReason, detail: string): void {
+    if (session.phase === 'closed') return;
+    this.telemetry.emit({
+      type: 'kick',
+      tick: this.tickCount,
+      uid: session.player?.uid ?? null,
+      reason,
+      detail,
+    });
+    try {
+      session.conn.send(encodeServerMessage({ type: 'kick', reason }));
+    } catch {
+      // Verbindung ist bereits weg.
+    }
+    this.closeSession(session, detail);
+    session.conn.close();
+  }
+
+  private closeSession(session: Session, reason: string): void {
+    if (session.phase === 'closed') return;
+    if (session.phase === 'pending') this.pendingCount--;
+    session.phase = 'closed';
+    this.sessions.delete(session.conn);
+    const player = session.player;
+    if (player) {
+      this.players.delete(player.id);
+      if (this.playersByUid.get(player.uid) === session) this.playersByUid.delete(player.uid);
+      for (const other of this.players.values()) other.known.delete(player.id);
+      this.telemetry.emit({
+        type: 'leave',
+        tick: this.tickCount,
+        uid: player.uid,
+        playerId: player.id,
+        reason,
+      });
+    }
+  }
+
+  /** Trennt alle Verbindungen (z. B. beim Herunterfahren). */
+  shutdown(): void {
+    for (const session of [...this.sessions.values()]) {
+      this.kick(session, KickReason.Shutdown, 'shutdown');
+    }
+  }
+}

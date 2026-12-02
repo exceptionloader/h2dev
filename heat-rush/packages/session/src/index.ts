@@ -1,0 +1,155 @@
+/**
+ * Sitzungs-Tickets: Der API-Server stellt sie nach dem Discord-Login aus, der Game-Server
+ * prüft sie beim Verbindungsaufbau. Beide teilen ein Geheimnis (SESSION_SECRET).
+ *
+ * NUR SERVERSEITIG. Dieses Paket darf nie im Client-Bundle landen (ESLint-Regel,
+ * Vite-Plugin und CI-Prüfung stellen das sicher).
+ */
+import { createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
+
+export const TICKET_VERSION = 1;
+export const MIN_SECRET_LENGTH = 32;
+export const DEFAULT_TICKET_TTL_MS = 60_000;
+const MAX_NAME_LENGTH = 32;
+
+export interface TicketClaims {
+  /** Discord-User-ID (oder "dev:<name>" im lokalen Entwicklungsmodus). */
+  uid: string;
+  /** Anzeigename, bereits bereinigt. */
+  name: string;
+  /** Ablaufzeitpunkt in Millisekunden seit 1970. */
+  exp: number;
+  /** Einmal-Kennung: Jedes Ticket kann genau einmal eingelöst werden. */
+  jti: string;
+}
+
+export type TicketError = 'malformed' | 'bad_signature' | 'expired' | 'bad_claims';
+
+export type VerifyResult = { ok: true; claims: TicketClaims } | { ok: false; error: TicketError };
+
+export function assertSecret(secret: string): void {
+  if (secret.length < MIN_SECRET_LENGTH) {
+    throw new Error(`SESSION_SECRET muss mindestens ${MIN_SECRET_LENGTH} Zeichen lang sein`);
+  }
+}
+
+/** Entfernt Steuerzeichen und begrenzt die Länge. Leere Namen werden zu "Spieler". */
+export function sanitizeDisplayName(raw: string): string {
+  const cleaned = Array.from(raw.normalize('NFKC'))
+    .filter((char) => {
+      const code = char.codePointAt(0) ?? 0;
+      // Steuerzeichen, Zeilenumbrüche und unsichtbare Formatierungszeichen entfernen
+      if (code < 0x20 || (code >= 0x7f && code < 0xa0)) return false;
+      if (code >= 0x200b && code <= 0x200f) return false;
+      if (code >= 0x202a && code <= 0x202e) return false;
+      if (code >= 0x2060 && code <= 0x206f) return false;
+      if (code === 0xfeff) return false;
+      return true;
+    })
+    .slice(0, MAX_NAME_LENGTH)
+    .join('')
+    .trim();
+  return cleaned.length > 0 ? cleaned : 'Spieler';
+}
+
+function sign(payload: string, secret: string): Buffer {
+  return createHmac('sha256', secret)
+    .update(`heatrush-ticket-v${TICKET_VERSION}.${payload}`)
+    .digest();
+}
+
+export interface IssueOptions {
+  uid: string;
+  name: string;
+  secret: string;
+  now?: number;
+  ttlMs?: number;
+}
+
+export function issueTicket(options: IssueOptions): string {
+  assertSecret(options.secret);
+  const now = options.now ?? Date.now();
+  const claims: TicketClaims = {
+    uid: options.uid,
+    name: sanitizeDisplayName(options.name),
+    exp: now + (options.ttlMs ?? DEFAULT_TICKET_TTL_MS),
+    jti: randomBytes(16).toString('hex'),
+  };
+  const payload = Buffer.from(JSON.stringify(claims), 'utf8').toString('base64url');
+  const signature = sign(payload, options.secret).toString('base64url');
+  return `${payload}.${signature}`;
+}
+
+export function verifyTicket(
+  ticket: string,
+  secret: string,
+  now: number = Date.now(),
+): VerifyResult {
+  assertSecret(secret);
+  const parts = ticket.split('.');
+  if (parts.length !== 2) return { ok: false, error: 'malformed' };
+  const [payload, signature] = parts as [string, string];
+  if (payload.length === 0 || signature.length === 0) return { ok: false, error: 'malformed' };
+
+  const expected = sign(payload, secret);
+  const given = Buffer.from(signature, 'base64url');
+  // Vergleich in konstanter Zeit, damit die Signatur nicht per Zeitmessung erraten werden kann.
+  if (given.length !== expected.length || !timingSafeEqual(given, expected)) {
+    return { ok: false, error: 'bad_signature' };
+  }
+
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(Buffer.from(payload, 'base64url').toString('utf8'));
+  } catch {
+    return { ok: false, error: 'malformed' };
+  }
+  if (typeof parsed !== 'object' || parsed === null) return { ok: false, error: 'bad_claims' };
+  const { uid, name, exp, jti } = parsed as Record<string, unknown>;
+  if (
+    typeof uid !== 'string' ||
+    uid.length === 0 ||
+    uid.length > 64 ||
+    typeof name !== 'string' ||
+    name.length === 0 ||
+    name.length > MAX_NAME_LENGTH * 2 ||
+    typeof exp !== 'number' ||
+    !Number.isFinite(exp) ||
+    typeof jti !== 'string' ||
+    !/^[0-9a-f]{32}$/.test(jti)
+  ) {
+    return { ok: false, error: 'bad_claims' };
+  }
+  if (now >= exp) return { ok: false, error: 'expired' };
+  return { ok: true, claims: { uid, name, exp, jti } };
+}
+
+/**
+ * Merkt sich eingelöste Tickets bis zu ihrem Ablauf, damit ein mitgeschnittenes Ticket nicht
+ * ein zweites Mal benutzt werden kann. Für einen einzelnen Shard-Prozess reicht der
+ * Arbeitsspeicher. Bei mehreren Shards kommt diese Liste nach Redis (ab M7).
+ */
+export class TicketReplayGuard {
+  private readonly used = new Map<string, number>();
+
+  constructor(private readonly maxEntries = 100_000) {}
+
+  /** Liefert true, wenn das Ticket zum ersten Mal eingelöst wird. */
+  redeem(claims: TicketClaims, now: number = Date.now()): boolean {
+    this.prune(now);
+    if (this.used.has(claims.jti)) return false;
+    if (this.used.size >= this.maxEntries) return false;
+    this.used.set(claims.jti, claims.exp);
+    return true;
+  }
+
+  private prune(now: number): void {
+    for (const [jti, exp] of this.used) {
+      if (exp <= now) this.used.delete(jti);
+    }
+  }
+
+  get size(): number {
+    return this.used.size;
+  }
+}

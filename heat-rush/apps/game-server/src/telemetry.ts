@@ -1,0 +1,64 @@
+/**
+ * Telemetrie-Ereignisse des Shards. In M1 gehen sie als JSON-Zeilen nach stdout.
+ * Ab M7 schreibt eine weitere Senke dieselben Ereignisse nach ClickHouse.
+ */
+export type ViolationKind =
+  | 'malformed'
+  | 'text_frame'
+  | 'input_before_hello'
+  | 'duplicate_hello'
+  | 'rate_limit'
+  | 'seq_replay'
+  | 'ack_invalid';
+
+export type TelemetryEvent =
+  | { type: 'join'; tick: number; uid: string; playerId: number }
+  | { type: 'leave'; tick: number; uid: string; playerId: number; reason: string }
+  | { type: 'kick'; tick: number; uid: string | null; reason: number; detail: string }
+  | {
+      type: 'violation';
+      tick: number;
+      uid: string | null;
+      kind: ViolationKind;
+      weight: number;
+      score: number;
+      detail?: string;
+    }
+  | { type: 'auth_failed'; tick: number; error: string }
+  | { type: 'audit_fail'; tick: number; uid: string; detail: string }
+  | { type: 'tick_slow'; tick: number; durationMs: number }
+  | { type: 'tick_skip'; tick: number; behindMs: number };
+
+export interface TelemetrySink {
+  emit(event: TelemetryEvent): void;
+}
+
+export class ConsoleTelemetry implements TelemetrySink {
+  emit(event: TelemetryEvent): void {
+    process.stdout.write(`${JSON.stringify({ ts: Date.now(), ...event })}\n`);
+  }
+}
+
+/** Sammelt Ereignisse im Speicher (für Tests). */
+export class MemoryTelemetry implements TelemetrySink {
+  readonly events: TelemetryEvent[] = [];
+
+  emit(event: TelemetryEvent): void {
+    this.events.push(event);
+  }
+
+  count(type: TelemetryEvent['type']): number {
+    return this.events.filter((event) => event.type === type).length;
+  }
+
+  violations(kind?: ViolationKind): Extract<TelemetryEvent, { type: 'violation' }>[] {
+    return this.events.filter(
+      (event): event is Extract<TelemetryEvent, { type: 'violation' }> =>
+        event.type === 'violation' && (kind === undefined || event.kind === kind),
+    );
+  }
+}
+
+export class NullTelemetry implements TelemetrySink {
+  emit(): void {}
+}
