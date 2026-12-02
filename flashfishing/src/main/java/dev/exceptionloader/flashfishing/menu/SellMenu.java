@@ -55,7 +55,7 @@ public final class SellMenu extends Menu {
             }
             FishData data = read.get();
             FishType type = ff.fish().get(data.fishId());
-            if (type == null) {
+            if (type == null || !type.fits(data.size())) {
                 continue;
             }
             double price = ff.sales().price(type, data.size());
