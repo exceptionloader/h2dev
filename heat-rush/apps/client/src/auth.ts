@@ -83,11 +83,14 @@ export async function login(): Promise<LoginResult> {
   // Vite ersetzt import.meta.env.DEV im Produktions-Build durch false. Der ganze Block
   // (und damit die Anmeldung ohne Discord) verschwindet dann aus dem Bundle.
   if (import.meta.env.DEV) {
+    const params = new URLSearchParams(location.search);
     if (devName === undefined) {
-      const fromUrl = new URLSearchParams(location.search).get('name')?.trim();
+      const fromUrl = params.get('name')?.trim();
       devName = (fromUrl ? fromUrl : await askName()).slice(0, MAX_NAME_CHARS);
     }
-    const body = await postJson('/api/dev-login', { name: devName });
+    // Seite über "?side=police" wählen, sonst Crew. Die Auswahl im Spiel kommt mit M2.
+    const side = params.get('side') === 'police' ? 'police' : 'crew';
+    const body = await postJson('/api/dev-login', { name: devName, side });
     return { ticket: readString(body, 'ticket') };
   }
   throw new UserError(DISCORD_ONLY_TEXT);

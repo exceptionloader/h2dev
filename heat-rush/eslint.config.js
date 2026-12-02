@@ -1,6 +1,17 @@
 import js from '@eslint/js';
 import tseslint from 'typescript-eslint';
 
+// Math.random ist vorhersagbar: Aus beobachteten Werten lässt sich der Zustand zurückrechnen,
+// ein Cheat wüsste die nächste Streuung oder Beute im Voraus. In der Simulation wäre es
+// außerdem auf Client und Server verschieden. Die Regel steht in zwei Blöcken, weil ESLint die
+// Optionen von no-restricted-properties nicht zusammenführt: Der letzte passende Block gewinnt.
+const NO_MATH_RANDOM = {
+  object: 'Math',
+  property: 'random',
+  message:
+    'Math.random ist vorhersagbar und nicht reproduzierbar. Im Game-Server world.random benutzen, sonst node:crypto (randomInt, randomBytes).',
+};
+
 export default tseslint.config(
   { ignores: ['**/dist/**', '**/node_modules/**'] },
   js.configs.recommended,
@@ -60,6 +71,7 @@ export default tseslint.config(
           property,
           message: 'Nicht auf allen Engines bitgleich. Siehe packages/sim/src/trig.ts.',
         })),
+        NO_MATH_RANDOM,
       ],
       'no-restricted-syntax': [
         'error',
@@ -72,6 +84,13 @@ export default tseslint.config(
           message: 'Der Operator **= ist nicht auf allen Engines bitgleich. Ausmultiplizieren.',
         },
       ],
+    },
+  },
+  {
+    // Zufall im Server kommt nur aus world.random (Game-Server) oder node:crypto (API).
+    files: ['apps/game-server/src/**/*.ts', 'apps/api/src/**/*.ts'],
+    rules: {
+      'no-restricted-properties': ['error', NO_MATH_RANDOM],
     },
   },
   {

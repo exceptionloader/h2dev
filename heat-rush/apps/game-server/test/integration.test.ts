@@ -1,8 +1,28 @@
-import { GameClient, quantizeYaw, type InputSample } from '@heatrush/client-core';
+import {
+  GameClient,
+  quantizePitch,
+  quantizeYaw,
+  type GameClientOptions,
+  type InputSample,
+} from '@heatrush/client-core';
 import { GRAYBOX_LEVEL } from '@heatrush/content';
-import { Button, KickReason, MAX_CLIENT_MESSAGE_BYTES } from '@heatrush/protocol';
+import {
+  ActionError,
+  ActionKind,
+  Button,
+  EntityFlag,
+  Faction,
+  InputDevice,
+  KickReason,
+  MAX_CLIENT_MESSAGE_BYTES,
+  PITCH_LIMIT,
+  PROTOCOL_VERSION,
+  PlayerStatus,
+  unpackLook,
+  type ActionCode,
+} from '@heatrush/protocol';
 import { RawClient, malformedSamples } from '@heatrush/redteam';
-import { issueTicket } from '@heatrush/session';
+import { issueTicket, type TicketSide } from '@heatrush/session';
 import { MOVE, SimWorld } from '@heatrush/sim';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import WebSocket from 'ws';
@@ -10,9 +30,18 @@ import { MemoryTelemetry, startGameServer, type GameServer } from '../src/index'
 import { SECRET } from './helpers';
 
 const sleep = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
-const ticket = (uid: string, name = uid): string => issueTicket({ uid, name, secret: SECRET });
+const ticket = (uid: string, name = uid, side: TicketSide = 'crew'): string =>
+  issueTicket({ uid, name, secret: SECRET, side });
 
-const NEUTRAL: InputSample = { moveX: 0, moveZ: 0, yaw: 0, pitch: 0, buttons: 0 };
+const NEUTRAL: InputSample = {
+  moveX: 0,
+  moveZ: 0,
+  yaw: 0,
+  pitch: 0,
+  buttons: 0,
+  slot: 0,
+  target: 0,
+};
 
 interface Driven {
   client: GameClient;
@@ -54,10 +83,23 @@ afterEach(async () => {
   await server.close();
 });
 
+interface DriveOptions {
+  /** Abstand zwischen zwei update()-Aufrufen in Millisekunden. */
+  intervalMs?: number;
+  side?: TicketSide;
+  client?: Partial<Pick<GameClientOptions, 'device' | 'onEvent' | 'onActionResult'>>;
+}
+
 /** Startet einen echten GameClient und ruft update() im angegebenen Abstand auf. */
-function drive(uid: string, name: string, intervalMs = 5): Driven {
+function drive(uid: string, name: string, options: DriveOptions = {}): Driven {
+  const intervalMs = options.intervalMs ?? 5;
   const socket = new WebSocket(url);
-  const client = new GameClient({ socket, ticket: ticket(uid, name), world });
+  const client = new GameClient({
+    socket,
+    ticket: ticket(uid, name, options.side),
+    world,
+    ...options.client,
+  });
   const entry: Driven = {
     client,
     input: { ...NEUTRAL },
@@ -87,10 +129,10 @@ describe('Ehrlicher Client über echten WebSocket', () => {
 
     // 1,5 Sekunden sprinten und dabei springen, dann stehen bleiben
     a.input = {
+      ...NEUTRAL,
       moveX: 40,
       moveZ: 127,
       yaw: quantizeYaw(Math.PI / 2),
-      pitch: 0,
       buttons: Button.Sprint,
     };
     await sleep(700);
@@ -119,7 +161,7 @@ describe('Ehrlicher Client über echten WebSocket', () => {
     const a = drive('100', 'Anna');
     const b = drive('200', 'Ben');
     await waitUntil(() => a.client.status === 'playing' && b.client.status === 'playing');
-    b.input = { moveX: 0, moveZ: 127, yaw: 0, pitch: 0, buttons: 0 };
+    b.input = { ...NEUTRAL, moveZ: 127 };
     await waitUntil(() => a.client.getRemoteEntities(performance.now()).length === 1);
     await sleep(400);
 
@@ -139,15 +181,76 @@ describe('Ehrlicher Client über echten WebSocket', () => {
   });
 
   it('bleibt auch bei ruckelnder Bildrate spielbar (update nur alle 120 ms)', async () => {
-    const a = drive('100', 'Anna', 120);
+    const a = drive('100', 'Anna', { intervalMs: 120 });
     await waitUntil(() => a.client.status === 'playing');
-    a.input = { moveX: 0, moveZ: 127, yaw: quantizeYaw(Math.PI / 2), pitch: 0, buttons: 0 };
+    a.input = { ...NEUTRAL, moveZ: 127, yaw: quantizeYaw(Math.PI / 2) };
     await sleep(1500);
     a.input = { ...NEUTRAL };
     await sleep(600);
     const serverState = server.shard.getPlayerByUid('100')!.state;
     expect(serverState.x).toBeGreaterThan(3);
     expect(a.client.predictedState.x).toBeCloseTo(serverState.x, 2);
+    expect(a.client.status).toBe('playing');
+    expect(telemetry.violations()).toHaveLength(0);
+  });
+
+  it('meldet Seite und Eingabegerät an und bekommt die Seite aus dem Ticket zurück', async () => {
+    const cop = drive('300', 'Clara', { side: 'police', client: { device: InputDevice.Touch } });
+    const robber = drive('400', 'Dana');
+    await waitUntil(() => cop.client.status === 'playing' && robber.client.status === 'playing');
+    expect(cop.client.faction).toBe(Faction.Police);
+    expect(cop.client.resumed).toBe(false);
+    expect(robber.client.faction).toBe(Faction.Crew);
+    expect(server.shard.getPlayerByUid('300')!.faction).toBe(Faction.Police);
+    expect(server.shard.getPlayerByUid('300')!.device).toBe(InputDevice.Touch);
+    expect(server.shard.getPlayerByUid('400')!.device).toBe(InputDevice.MouseKeyboard);
+
+    // Der Räuber sieht den Polizisten als Polizisten, mit Slot und Blickwinkel aus dessen Eingabe.
+    const pitch = quantizePitch(0.5);
+    cop.input = { ...NEUTRAL, pitch, slot: 2, buttons: Button.Aim };
+    await waitUntil(() => {
+      const seen = robber.client.getRemoteEntities(performance.now())[0];
+      return seen !== undefined && unpackLook(seen.look).slot === 2;
+    });
+    await sleep(200);
+    const seen = robber.client.getRemoteEntities(performance.now())[0]!;
+    expect(seen.id).toBe(cop.client.playerId);
+    expect(unpackLook(seen.look)).toEqual({ slot: 2, faction: Faction.Police });
+    expect(seen.status).toBe(PlayerStatus.Alive);
+    expect(seen.flags & EntityFlag.Grounded).toBe(EntityFlag.Grounded);
+    // Der Blickwinkel anderer kommt in 127 Schritten an: höchstens ein halber Schritt Abweichung.
+    expect(Math.abs(seen.pitch - pitch)).toBeLessThanOrEqual(PITCH_LIMIT / 127 / 2 + 1);
+    expect(robber.client.getPlayerInfo(seen.id)).toEqual({
+      name: 'Clara',
+      faction: Faction.Police,
+    });
+
+    // Der eigene Zustand kommt vollständig vom Server.
+    await waitUntil(() => cop.client.self?.slot === 2);
+    expect(cop.client.self).toMatchObject({ health: 100, status: PlayerStatus.Alive, heat: 0 });
+    // Nach einem Ruckler der Testmaschine gelten Tasten kurz als losgelassen, deshalb warten.
+    await waitUntil(() => server.shard.getPlayerByUid('300')!.buttons === Button.Aim);
+    expect(telemetry.violations()).toHaveLength(0);
+  });
+
+  it('beantwortet jede Aktion mit einem ActionResult', async () => {
+    const results: [number, ActionCode][] = [];
+    const a = drive('100', 'Anna', {
+      client: { onActionResult: (requestId, code) => results.push([requestId, code]) },
+    });
+    // Vor der Anmeldung geht nichts raus.
+    expect(a.client.sendAction(ActionKind.Respawn)).toBeNull();
+    await waitUntil(() => a.client.status === 'playing');
+    const first = a.client.sendAction(ActionKind.Respawn);
+    const second = a.client.sendAction(ActionKind.Respawn, 7, 9);
+    expect([first, second]).toEqual([1, 2]);
+    await waitUntil(() => results.length === 2);
+    // Noch verarbeitet kein System Aktionen. Die Antwort kommt trotzdem, und niemand fliegt raus.
+    expect(results).toEqual([
+      [1, ActionError.Unsupported],
+      [2, ActionError.Unsupported],
+    ]);
+    await sleep(100);
     expect(a.client.status).toBe('playing');
     expect(telemetry.violations()).toHaveLength(0);
   });
@@ -173,6 +276,48 @@ describe('Feindliche Clients über echten WebSocket', () => {
       expect(raw.kick()?.reason, sample.name).toBe(KickReason.ProtocolError);
     }
     expect(server.shard.playerCount).toBe(0);
+  });
+
+  it('sagt einem Client mit alter Protokollversion, dass er veraltet ist', async () => {
+    // Ein Hello im Format der Version 1: Opcode, Version, Längenfeld, Ticket (ohne Geräte-Byte).
+    const old = await RawClient.connect({ url });
+    const oldTicket = new TextEncoder().encode(ticket('alt'));
+    const bytes = new Uint8Array(5 + oldTicket.length);
+    const view = new DataView(bytes.buffer);
+    view.setUint8(0, 0x01);
+    view.setUint16(1, 1, true);
+    view.setUint16(3, oldTicket.length, true);
+    bytes.set(oldTicket, 5);
+    old.sendRaw(bytes);
+    expect(await old.waitForClose()).toBe(true);
+    expect(old.kick()?.reason).toBe(KickReason.BadVersion);
+
+    // Dasselbe mit dem heutigen Format und einer künftigen Versionsnummer
+    const future = await RawClient.connect({ url });
+    future.sendHello(ticket('neu'), PROTOCOL_VERSION + 1);
+    expect(await future.waitForClose()).toBe(true);
+    expect(future.kick()?.reason).toBe(KickReason.BadVersion);
+    expect(server.shard.playerCount).toBe(0);
+  });
+
+  it('nimmt die Seite nur aus dem Ticket: Kein Feld des Clients ändert sie', async () => {
+    const raw = await RawClient.connect({ url });
+    raw.sendHello(ticket('rob', 'Rob', 'crew'), PROTOCOL_VERSION, InputDevice.Gamepad);
+    expect(await raw.waitFor(() => raw.welcome() !== undefined)).toBe(true);
+    expect(raw.welcome()!.faction).toBe(Faction.Crew);
+    // Ein Cheat-Menü probiert alles durch, was das Protokoll hergibt.
+    for (let i = 0; i < 20; i++) {
+      raw.sendInput({ buttons: 0xff, slot: 3, target: 0xffff, viewDelay: 255 });
+      raw.sendAction({ a: Faction.Police, b: 0xffffffff });
+      await sleep(35);
+    }
+    expect(await raw.waitFor(() => raw.actionResults().length === 20)).toBe(true);
+    expect(raw.closed).toBe(false);
+    expect(server.shard.getPlayerByUid('rob')!.faction).toBe(Faction.Crew);
+    expect(raw.actionResults().every((result) => result.code === ActionError.Unsupported)).toBe(
+      true,
+    );
+    raw.close();
   });
 
   it('lehnt gefälschte Tickets ab', async () => {

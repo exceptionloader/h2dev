@@ -6,6 +6,7 @@ export type ViolationKind =
   | 'malformed'
   | 'text_frame'
   | 'input_before_hello'
+  | 'action_before_hello'
   | 'duplicate_hello'
   | 'rate_limit'
   | 'input_early'

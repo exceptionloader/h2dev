@@ -1,7 +1,7 @@
 import type { BoxDef, LevelDef, Quat, SpawnPoint } from './level';
 
 /**
- * Graybox-Testgelände für Meilenstein M1.
+ * Graybox-Testgelände (seit M1, ab M2 mit getrennten Spawns für Crew und Polizei).
  * Enthält alles, was die Bewegungs-Validierung abdecken muss: flachen Boden, niedrige Stufen
  * (automatisches Hochsteigen), Sprung-Hindernisse, hohe Wände, eine Treppe, eine begehbare
  * und eine zu steile Rampe, eine Plattform mit niedriger Decke und einen Abgrund.
@@ -99,8 +99,8 @@ for (let i = 0; i < 8; i++) {
 }
 boxes.push({ id: 'stair-top', kind: 'platform', center: [-17, 1, 0], halfExtents: [3, 1, 3] });
 
-// Acht Spawns im Kreis um die Mitte, Blick nach außen. Positionen als feste Literale.
-const SPAWN_OFFSETS: readonly (readonly [number, number])[] = [
+// Crew: acht Spawns im Kreis um die Mitte, Blick nach außen. Positionen als feste Literale.
+const CREW_SPAWN_OFFSETS: readonly (readonly [number, number])[] = [
   [0, 4],
   [2.828, 2.828],
   [4, 0],
@@ -110,15 +110,33 @@ const SPAWN_OFFSETS: readonly (readonly [number, number])[] = [
   [-4, 0],
   [-2.828, 2.828],
 ];
-const spawns: SpawnPoint[] = SPAWN_OFFSETS.map(([x, z], index) => ({
+const crewSpawns: SpawnPoint[] = CREW_SPAWN_OFFSETS.map(([x, z], index) => ({
   position: [x, 0.05, z],
   yaw: (index * 8192) & 0xffff,
+  side: 'crew',
+}));
+
+// Polizei: vier Spawns auf der freien Fläche im Südosten, gut 40 m von der Crew entfernt.
+// Von dort ist die Mitte ohne Hindernis zu sehen und in wenigen Sekunden zu erreichen.
+// Blick zur Mitte (Nordwesten, 315°).
+const POLICE_SPAWN_YAW = 57344;
+const POLICE_SPAWN_POSITIONS: readonly (readonly [number, number])[] = [
+  [28.5, -28.5],
+  [31.5, -28.5],
+  [28.5, -31.5],
+  [31.5, -31.5],
+];
+const policeSpawns: SpawnPoint[] = POLICE_SPAWN_POSITIONS.map(([x, z]) => ({
+  position: [x, 0.05, z],
+  yaw: POLICE_SPAWN_YAW,
+  side: 'police',
 }));
 
 export const GRAYBOX_LEVEL: LevelDef = {
   id: 1,
   name: 'Graybox-Testgelände',
   killY: -25,
-  spawns,
+  // Reihenfolge ist fest: erst Crew, dann Polizei (siehe LevelDef.spawns).
+  spawns: [...crewSpawns, ...policeSpawns],
   boxes,
 };

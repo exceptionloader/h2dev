@@ -82,6 +82,7 @@ async function boot(): Promise<void> {
         socket: new WebSocket(webSocketUrl()),
         ticket,
         world,
+        device: input.device,
         onStatus: (status) => {
           if (status !== 'playing') return;
           reachedGame = true;

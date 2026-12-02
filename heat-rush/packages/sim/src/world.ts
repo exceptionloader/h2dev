@@ -1,5 +1,5 @@
 import RAPIER from '@dimforge/rapier3d-deterministic-compat';
-import type { LevelDef } from '@heatrush/content';
+import { SIDES, type LevelDef, type Side, type SpawnPoint } from '@heatrush/content';
 import { Button, MOVE_AXIS_MAX, StateFlag, TICK_DT, type CharacterState } from '@heatrush/protocol';
 import { BODY, CONTROLLER, MOVE } from './params';
 import { cosQ16, sinQ16 } from './trig';
@@ -53,11 +53,36 @@ const CAST_MARGIN = SKIN / MIN_APPROACH;
 /** Toleranz, ab der ein zu kleiner Abstand als Fehler gilt. */
 const SKIN_TOLERANCE = 1e-4;
 
+/** Kürzere Richtungsvektoren gelten als "ohne Richtung" und machen eine Abfrage ungültig. */
+const MIN_DIRECTION = 1e-9;
+
 interface CastHit {
   toi: number;
   nx: number;
   ny: number;
   nz: number;
+}
+
+/**
+ * Treffer eines Strahls: Distanz in Metern und Normale der getroffenen Fläche. Die Normale
+ * zeigt aus der Fläche heraus, also zu der Seite, von der der Strahl kommt.
+ */
+export interface RayHit {
+  distance: number;
+  nx: number;
+  ny: number;
+  nz: number;
+}
+
+/** Treffer einer geschobenen Kugel: so weit kommt ihr Mittelpunkt, bis sie Geometrie berührt. */
+export interface SphereHit {
+  distance: number;
+}
+
+function wrapIndex(index: number, length: number): number {
+  if (!Number.isFinite(index)) return 0;
+  const wrapped = Math.floor(index) % length;
+  return wrapped < 0 ? wrapped + length : wrapped;
 }
 
 /**
@@ -79,6 +104,9 @@ export class SimWorld {
   private readonly shrunkShape: RAPIER.Cuboid;
   private readonly inflatedShape: RAPIER.Cuboid;
   private readonly nearby: RAPIER.Collider[] = [];
+  private readonly ray = new RAPIER.Ray({ x: 0, y: 0, z: 0 }, { x: 0, y: 0, z: 1 });
+  private readonly ball = new RAPIER.Ball(0);
+  private readonly spawnsBySide = new Map<Side, SpawnPoint[]>();
   private disposed = false;
 
   // Arbeitsposition (Mittelpunkt des Körpers) während eines step()-Aufrufs
@@ -94,8 +122,24 @@ export class SimWorld {
   fallbackMoves = 0;
   /** Zählt Ticks, in denen gar keine gültige Bewegung möglich war. Sollte 0 bleiben (Telemetrie). */
   rejectedMoves = 0;
+  /**
+   * Zählt raycast- und castSphere-Abfragen mit ungültigen Werten (NaN, unendlich, Richtung ohne
+   * Länge). Sie gelten als sofort blockiert. Sollte 0 bleiben (Telemetrie): Jeder Zähler hier
+   * ist ein Fehler im aufrufenden Code.
+   */
+  invalidQueries = 0;
 
   private constructor(readonly level: LevelDef) {
+    // Fehlt einer Seite der Spawn, soll das beim Start auffallen und nicht erst, wenn mitten in
+    // der Runde der erste Spieler dieser Seite einsteigt.
+    for (const side of SIDES) {
+      const spawns = level.spawns.filter((spawn) => spawn.side === side);
+      if (spawns.length === 0) {
+        throw new Error(`Level hat keine Spawn-Punkte für die Seite ${side}`);
+      }
+      this.spawnsBySide.set(side, spawns);
+    }
+
     this.world = new RAPIER.World({ x: 0, y: 0, z: 0 });
 
     for (const box of level.boxes) {
@@ -137,10 +181,42 @@ export class SimWorld {
     return new SimWorld(level);
   }
 
-  /** Startzustand an einem Spawn-Punkt (Index wird auf die vorhandenen Spawns abgebildet). */
+  /**
+   * Startzustand an einem Spawn-Punkt, gezählt über alle Spawns des Levels (erst Crew, dann
+   * Polizei). Der Index wird auf die vorhandenen Spawns abgebildet. Für den Einstieg eines
+   * Spielers ist spawnStateFor gedacht.
+   */
   spawnState(spawnIndex: number): CharacterState {
-    const spawn = this.level.spawns[spawnIndex % this.level.spawns.length];
+    return this.stateAt(this.spawnAt(this.level.spawns, spawnIndex));
+  }
+
+  spawnYaw(spawnIndex: number): number {
+    return this.spawnAt(this.level.spawns, spawnIndex).yaw;
+  }
+
+  /** Startzustand am n-ten Spawn einer Seite (n wird auf die Spawns dieser Seite abgebildet). */
+  spawnStateFor(side: Side, n: number): CharacterState {
+    return this.stateAt(this.spawnAt(this.spawnsOf(side), n));
+  }
+
+  spawnYawFor(side: Side, n: number): number {
+    return this.spawnAt(this.spawnsOf(side), n).yaw;
+  }
+
+  private spawnsOf(side: Side): readonly SpawnPoint[] {
+    const spawns = this.spawnsBySide.get(side);
+    // Die Seite kommt aus dem Ticket. Ein unbekannter Wert darf nie still bei der Crew landen.
+    if (!spawns) throw new Error(`Unbekannte Seite: ${String(side)}`);
+    return spawns;
+  }
+
+  private spawnAt(spawns: readonly SpawnPoint[], index: number): SpawnPoint {
+    const spawn = spawns[wrapIndex(index, spawns.length)];
     if (!spawn) throw new Error('Level hat keine Spawn-Punkte');
+    return spawn;
+  }
+
+  private stateAt(spawn: SpawnPoint): CharacterState {
     return {
       x: f(spawn.position[0]),
       y: f(spawn.position[1]),
@@ -152,11 +228,6 @@ export class SimWorld {
     };
   }
 
-  spawnYaw(spawnIndex: number): number {
-    const spawn = this.level.spawns[spawnIndex % this.level.spawns.length];
-    return spawn ? spawn.yaw : 0;
-  }
-
   /** Prüft, ob eine Figur an dieser Fußposition in Geometrie steckt. */
   isInsideGeometry(x: number, y: number, z: number): boolean {
     return (
@@ -166,6 +237,128 @@ export class SimWorld {
         this.shrunkShape,
       ) !== null
     );
+  }
+
+  /**
+   * Strahl gegen die statische Geometrie (Schüsse, Sichtlinien).
+   *
+   * Die Abfrage liest nur. Sie verändert weder die Welt noch den Arbeitszustand von step().
+   *
+   * - Ein Ursprung in oder genau auf Geometrie trifft sofort (Distanz 0, Normale gegen die
+   *   Strahlrichtung). So kann niemand aus einer Wand heraus schießen oder sehen.
+   * - Eine Strecke ohne Länge (maxDistance <= 0) trifft nichts.
+   * - Ungültige Werte gelten als sofort blockiert und werden gezählt (invalidQueries). Die
+   *   sichere Antwort auf eine kaputte Abfrage ist "keine freie Bahn". Eine Ausnahme würde den
+   *   Tick für alle Spieler abbrechen.
+   *
+   * @param dx Richtung, wird normiert (erwartet ist ein Einheitsvektor)
+   * @param maxDistance Länge des Strahls in Metern, Infinity ist erlaubt
+   */
+  raycast(
+    ox: number,
+    oy: number,
+    oz: number,
+    dx: number,
+    dy: number,
+    dz: number,
+    maxDistance: number,
+  ): RayHit | null {
+    if (this.disposed) throw new Error('SimWorld wurde bereits freigegeben');
+    if (maxDistance <= 0) return null;
+    const length = Math.sqrt(dx * dx + dy * dy + dz * dz);
+    if (!this.isValidQuery(ox, oy, oz, length, maxDistance)) {
+      return { distance: 0, nx: 0, ny: 1, nz: 0 };
+    }
+    const ux = dx / length;
+    const uy = dy / length;
+    const uz = dz / length;
+
+    const ray = this.ray;
+    ray.origin.x = ox;
+    ray.origin.y = oy;
+    ray.origin.z = oz;
+    ray.dir.x = ux;
+    ray.dir.y = uy;
+    ray.dir.z = uz;
+    // solid = true: Geometrie ist massiv, nicht hohl (siehe oben, Ursprung in Geometrie).
+    const hit = this.world.castRayAndGetNormal(ray, maxDistance, true);
+    if (!hit) return null;
+    const normal = hit.normal;
+    // Liegt der Ursprung in Geometrie, liefert Rapier keine Normale (Nullvektor).
+    if (normal.x * normal.x + normal.y * normal.y + normal.z * normal.z < 0.5) {
+      return { distance: 0, nx: -ux, ny: -uy, nz: -uz };
+    }
+    return { distance: Math.max(0, hit.timeOfImpact), nx: normal.x, ny: normal.y, nz: normal.z };
+  }
+
+  /**
+   * Schiebt eine Kugel durch die statische Geometrie (Kamera-Kollision) und liefert, wie weit
+   * ihr Mittelpunkt kommt.
+   *
+   * Genauigkeit: Rapiers Shape Cast trifft die Berührung nur auf 1 bis 2 cm genau. Die Kugel
+   * kann am Ende also etwa 1 cm in einer Fläche stecken oder 2 cm davor anhalten. Das Ergebnis
+   * ist trotzdem auf jeder Plattform bitgleich.
+   *
+   * Steckt die Kugel schon am Start in Geometrie, ist die Distanz 0, egal in welche Richtung.
+   * Das prüft eine eigene Überschneidungs-Abfrage: Rapiers Shape Cast ist bei einem Start in
+   * Geometrie nicht verlässlich und meldet je nach Richtung gar keinen Treffer. Eine Kamera,
+   * die in einer Wand startet, dürfte sonst durch die Wand nach hinten wandern.
+   *
+   * Für maxDistance <= 0 und ungültige Werte gilt dasselbe wie bei raycast.
+   */
+  castSphere(
+    ox: number,
+    oy: number,
+    oz: number,
+    dx: number,
+    dy: number,
+    dz: number,
+    radius: number,
+    maxDistance: number,
+  ): SphereHit | null {
+    if (this.disposed) throw new Error('SimWorld wurde bereits freigegeben');
+    if (maxDistance <= 0) return null;
+    const length = Math.sqrt(dx * dx + dy * dy + dz * dz);
+    const validRadius = radius >= 0 && Number.isFinite(radius);
+    if (!this.isValidQuery(ox, oy, oz, length, maxDistance, validRadius)) return { distance: 0 };
+
+    const origin = { x: ox, y: oy, z: oz };
+    this.ball.radius = radius;
+    if (this.world.intersectionWithShape(origin, IDENTITY, this.ball) !== null) {
+      return { distance: 0 };
+    }
+    // Ab hier dieselben Regeln wie bei den Abfragen der Bewegung (siehe cast()).
+    const hit = this.world.castShape(
+      origin,
+      IDENTITY,
+      { x: dx / length, y: dy / length, z: dz / length },
+      this.ball,
+      0,
+      maxDistance,
+      false,
+    );
+    return hit ? { distance: Math.max(0, hit.time_of_impact) } : null;
+  }
+
+  /** Prüft die Werte einer Abfrage, bevor sie an Rapier gehen, und zählt ungültige. */
+  private isValidQuery(
+    ox: number,
+    oy: number,
+    oz: number,
+    directionLength: number,
+    maxDistance: number,
+    extra = true,
+  ): boolean {
+    const valid =
+      extra &&
+      Number.isFinite(ox) &&
+      Number.isFinite(oy) &&
+      Number.isFinite(oz) &&
+      Number.isFinite(directionLength) &&
+      directionLength > MIN_DIRECTION &&
+      maxDistance > 0; // schließt NaN aus, lässt Infinity zu
+    if (!valid) this.invalidQueries++;
+    return valid;
   }
 
   /**

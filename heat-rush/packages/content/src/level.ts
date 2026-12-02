@@ -7,6 +7,17 @@ export type Vec3 = readonly [x: number, y: number, z: number];
 /** Quaternion als [x, y, z, w]. */
 export type Quat = readonly [x: number, y: number, z: number, w: number];
 
+/**
+ * Seite eines Spielers. Dieselben Wörter stehen im Sitzungs-Ticket (Anspruch `side`).
+ * Im Protokoll ist die Seite eine Zahl (`faction`). Die Umrechnung macht, wer beides kennt.
+ */
+export type Side = 'crew' | 'police';
+export const SIDES: readonly Side[] = ['crew', 'police'];
+
+export function isSide(value: unknown): value is Side {
+  return value === 'crew' || value === 'police';
+}
+
 export type BoxKind = 'ground' | 'wall' | 'block' | 'ramp' | 'stairs' | 'platform';
 
 export interface BoxDef {
@@ -27,6 +38,8 @@ export interface SpawnPoint {
   position: Vec3;
   /** Blickrichtung in Protokoll-Einheiten (65536 = 360°). */
   yaw: number;
+  /** Wer hier einsteigt. Crew und Polizei starten nie am selben Ort. */
+  side: Side;
 }
 
 export interface LevelDef {
@@ -34,6 +47,11 @@ export interface LevelDef {
   name: string;
   /** Fällt eine Spielfigur unter diese Höhe, setzt der Server sie an einen Spawn zurück. */
   killY: number;
+  /**
+   * Alle Spawns, zuerst die der Crew, dann die der Polizei. Die Reihenfolge ist Teil der
+   * Daten: Der Determinismus-Test und ältere Tests zählen die Spawns über diesen Index durch.
+   * Jede Seite braucht mindestens einen Spawn.
+   */
   spawns: readonly SpawnPoint[];
   boxes: readonly BoxDef[];
 }

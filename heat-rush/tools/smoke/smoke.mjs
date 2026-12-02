@@ -1,8 +1,8 @@
 #!/usr/bin/env node
 /**
  * Rauchtest im echten Browser: startet API, Game-Server und Client, öffnet zwei Browserfenster,
- * meldet beide über den Entwickler-Login an und prüft, dass Bewegung und gegenseitige Sicht
- * funktionieren.
+ * meldet beide über den Entwickler-Login an (eins als Crew, eins als Polizei) und prüft, dass
+ * Bewegung, gegenseitige Sicht und die Seiten funktionieren.
  *
  * Braucht Playwright mit Chromium (nicht Teil der Projekt-Abhängigkeiten):
  *   pnpm dlx playwright install chromium   und   pnpm add -Dw playwright
@@ -100,7 +100,7 @@ async function main() {
     args: ['--use-angle=swiftshader', '--enable-unsafe-swiftshader'],
   });
   const errors = [];
-  const open = async (name) => {
+  const open = async (name, side = 'crew') => {
     const context = await browser.newContext({
       viewport: { width: 1280, height: 720 },
       deviceScaleFactor: 2,
@@ -110,16 +110,16 @@ async function main() {
     page.on('console', (message) => {
       if (message.type() === 'error') errors.push(`${name}: ${message.text()}`);
     });
-    await page.goto(`http://127.0.0.1:${CLIENT_PORT}/?name=${name}`);
+    await page.goto(`http://127.0.0.1:${CLIENT_PORT}/?name=${name}&side=${side}`);
     await page.waitForFunction(() => window.__heatrush?.client?.status === 'playing', null, {
       timeout: 30_000,
     });
     return page;
   };
 
-  // Anna läuft zuerst allein in einem kleinen Fenster, damit die Messung nicht unter dem
-  // Software-Rendering der Testumgebung leidet. Ben kommt danach dazu.
-  const anna = await open('Anna', { width: 640, height: 360 }, 1);
+  // Anna läuft zuerst allein, damit die Messung nicht unter dem Software-Rendering der
+  // Testumgebung leidet. Ben kommt danach als Polizist dazu.
+  const anna = await open('Anna');
   check(true, 'Anna ist angemeldet und spielt');
 
   const read = (page) =>
@@ -128,6 +128,8 @@ async function main() {
       const now = performance.now();
       return {
         status: client.status,
+        faction: client.faction,
+        self: client.self ? { health: client.self.health, status: client.self.status } : null,
         stats: { ...client.stats },
         position: { ...client.predictedState },
         remotes: client
@@ -174,7 +176,7 @@ async function main() {
     );
   check(after.stats.maxCorrection < 2, 'keine Korrektur war größer als 2 m');
 
-  const ben = await open('Ben', { width: 1280, height: 720 }, 2);
+  const ben = await open('Ben', 'police');
   check(true, 'Ben ist angemeldet und spielt');
   await anna.waitForFunction(
     () => window.__heatrush.client.getRemoteEntities(performance.now()).length === 1,
@@ -193,6 +195,16 @@ async function main() {
   const seen = benView.remotes[0];
   const offset = Math.hypot(seen.x - annaView.position.x, seen.z - annaView.position.z);
   check(offset < 0.5, `Ben sieht Anna an der richtigen Stelle (Abweichung ${offset.toFixed(2)} m)`);
+
+  // Seiten (Protokoll Version 2): 0 = Crew, 1 = Polizei. Bit 7 im Aussehen zeigt die Polizei.
+  check(annaView.faction === 0, 'Anna spielt als Crew (Standard)');
+  check(benView.faction === 1, 'Ben spielt als Polizei (?side=police)');
+  check((annaView.remotes[0].look & 0x80) !== 0, 'Anna sieht Ben als Polizisten');
+  check((seen.look & 0x80) === 0, 'Ben sieht Anna als Crew');
+  check(
+    annaView.self?.health === 100 && annaView.self?.status === 0,
+    'Anna kennt ihren eigenen Zustand vom Server (Leben 100, lebt)',
+  );
 
   if (screenshotPath) {
     await ben.bringToFront();

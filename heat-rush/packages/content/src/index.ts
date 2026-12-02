@@ -1,4 +1,5 @@
 export * from './level';
+export * from './i18n';
 export { GRAYBOX_LEVEL } from './graybox';
 import { GRAYBOX_LEVEL } from './graybox';
 import type { LevelDef } from './level';
