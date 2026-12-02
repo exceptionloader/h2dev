@@ -36,6 +36,16 @@ export default tseslint.config(
   },
   {
     files: ['**/*.mjs', '**/*.config.js', '**/*.config.ts'],
-    languageOptions: { globals: { process: 'readonly', console: 'readonly' } },
+    languageOptions: {
+      globals: {
+        process: 'readonly',
+        console: 'readonly',
+        setTimeout: 'readonly',
+        clearTimeout: 'readonly',
+        performance: 'readonly',
+        // Der Rauchtest führt Funktionen im Browser aus (page.evaluate).
+        window: 'readonly',
+      },
+    },
   },
 );
