@@ -19,7 +19,7 @@ import {
 
 const input: InputMessage = {
   type: 'input',
-  seq: 42,
+  tick: 42,
   ackTick: 1234,
   moveX: -127,
   moveZ: 127,
@@ -83,8 +83,8 @@ describe('Client-Nachrichten', () => {
       mutate(new DataView(bytes.buffer));
       return bytes;
     };
-    // seq = 0
-    expect(() => decodeClientMessage(tamper((v) => v.setUint32(1, 0, true)))).toThrow(/seq/);
+    // tick = 0
+    expect(() => decodeClientMessage(tamper((v) => v.setUint32(1, 0, true)))).toThrow(/tick/);
     // moveX = -128
     expect(() => decodeClientMessage(tamper((v) => v.setInt8(9, -128)))).toThrow(/Bewegungsachse/);
     // moveZ = -128
@@ -157,8 +157,7 @@ describe('Server-Nachrichten', () => {
     const message: SnapshotMessage = {
       type: 'snapshot',
       tick: 1000,
-      ackSeq: 998,
-      backlog: 1,
+      lead: -3,
       state,
       entities: [
         { id: 1, x: 1, y: 2, z: 3, yaw: 100, flags: 1 },
@@ -179,8 +178,7 @@ describe('Server-Nachrichten', () => {
     const bytes = encodeServerMessage({
       type: 'snapshot',
       tick: 1,
-      ackSeq: 1,
-      backlog: 0,
+      lead: 2,
       state: { ...state, x: Number.NaN },
       entities: [],
     });

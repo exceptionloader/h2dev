@@ -1,4 +1,4 @@
-import RAPIER from '@dimforge/rapier3d-compat';
+import RAPIER from '@dimforge/rapier3d-deterministic-compat';
 import type { LevelDef } from '@heatrush/content';
 import { Button, MOVE_AXIS_MAX, StateFlag, TICK_DT, type CharacterState } from '@heatrush/protocol';
 import { BODY, CONTROLLER, MOVE } from './params';
@@ -13,6 +13,23 @@ export interface SimInput {
 }
 
 export const NEUTRAL_INPUT: SimInput = Object.freeze({ moveX: 0, moveZ: 0, yaw: 0, buttons: 0 });
+
+/** So viele Ticks hintereinander wiederholt der Server die letzte Eingabe, wenn eine fehlt. */
+export const MAX_INPUT_REPEATS = 6;
+
+/**
+ * Eingabe für einen Tick, zu dem keine Eingabe des Spielers vorliegt (z. B. weil die Verbindung
+ * kurz hängt). Der Server wiederholt erst die letzte Eingabe, danach rechnet er ohne Tasten
+ * weiter. Schwerkraft läuft dabei normal: Niemand bleibt in der Luft stehen.
+ *
+ * Der Client benutzt dieselbe Regel in seiner Vorhersage für Ticks, die er überspringt.
+ *
+ * @param missedTicks wie viele Ticks in Folge inklusive diesem keine Eingabe hatten (ab 1)
+ */
+export function substituteInput(last: SimInput, missedTicks: number): SimInput {
+  if (missedTicks <= MAX_INPUT_REPEATS) return last;
+  return { moveX: 0, moveZ: 0, yaw: last.yaw, buttons: 0 };
+}
 
 let rapierReady: Promise<void> | undefined;
 
@@ -392,7 +409,8 @@ export class SimWorld {
     const plainX = this.px;
     const plainY = this.py;
     const plainZ = this.pz;
-    const plainProgress = (plainX - startX) ** 2 + (plainZ - startZ) ** 2;
+    const plainProgress =
+      (plainX - startX) * (plainX - startX) + (plainZ - startZ) * (plainZ - startZ);
 
     // Variante mit Stufe: hoch, vorwärts, wieder runter
     this.px = startX;
@@ -414,7 +432,8 @@ export class SimWorld {
         accepted = true;
       }
       if (accepted) {
-        const stepProgress = (this.px - startX) ** 2 + (this.pz - startZ) ** 2;
+        const stepProgress =
+          (this.px - startX) * (this.px - startX) + (this.pz - startZ) * (this.pz - startZ);
         if (stepProgress <= plainProgress + 1e-8) accepted = false;
       }
     }

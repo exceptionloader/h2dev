@@ -135,7 +135,8 @@ describe('Bewegungssimulation', () => {
 
   it('überschreitet bei beliebigen Eingaben nie das Tempolimit pro Tick (Fuzzing)', () => {
     const next = rng(0xbadc0de);
-    const maxStep = MOVE.sprintSpeed * TICK_DT + 1e-4;
+    // Die Kollisionslogik darf zusätzlich um höchstens den Sicherheitsabstand wegschieben.
+    const maxStep = MOVE.sprintSpeed * TICK_DT + CONTROLLER.skin + 1e-4;
     let state = world.spawnState(0);
     let worst = 0;
     for (let i = 0; i < 20000; i++) {

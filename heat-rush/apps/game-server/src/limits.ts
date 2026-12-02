@@ -11,32 +11,30 @@ export interface Limits {
   maxPendingConnections: number;
 
   /**
-   * Maximale Länge der Eingabe-Warteschlange pro Spieler. Ist sie voll, fällt die älteste
-   * Eingabe heraus. Das ist kein Verstoß (passiert auch nach Netzwerkhängern), bringt aber
-   * auch keinen Vorteil.
+   * Wie weit in der Zukunft eine Eingabe liegen darf (in Ticks). Jede Eingabe nennt den
+   * Server-Tick, für den sie gilt, und wird genau in diesem Tick simuliert. Eingaben für bereits
+   * simulierte Ticks kommen zu spät und verfallen. Eingaben, die weiter als dieser Wert in der
+   * Zukunft liegen, verfallen ebenfalls und zählen als Verstoß. Damit kann kein Client schneller
+   * laufen als die Server-Uhr, und aufgestaute Eingaben im Schub zu senden bringt nichts.
    */
-  maxInputQueue: number;
-  /**
-   * Maximale Zahl angesparter Simulationsschritte. Pro Tick kommt genau einer dazu.
-   * Das begrenzt, wie viel Bewegung ein Client nach einer Verbindungspause "nachholen" kann
-   * (6 Ticks = 200 ms), und macht Speedhacks wirkungslos: Mehr Eingaben als Zeit vergangen ist
-   * werden nie simuliert.
-   */
-  maxCredits: number;
-  /** Ticks ohne Eingabe, nach denen der Server die Figur selbst weiterrechnet (Schwerkraft). */
-  starveGraceTicks: number;
+  maxFutureTicks: number;
 
   /**
    * Zeitbudget für Eingabe-Frames (Token-Bucket). Pro Tick kommt etwas mehr als ein Frame dazu
    * (Toleranz für leicht abweichende Uhren). Die Kapazität entspricht der Eingabe-Frist: Ein
    * ehrlicher Client darf nach einem Netzwerkhänger alle aufgestauten Frames auf einmal
    * schicken, ohne aufzufallen. Wer dauerhaft mehr Frames schickt, als Zeit vergangen ist
-   * (Speedhack, Flooding), leert das Budget und sammelt Verstöße.
+   * (Flooding), leert das Budget und sammelt Verstöße.
    */
   inputBucketCapacity: number;
   inputBucketRefillPerTick: number;
 
-  /** Unbestätigte Snapshot-Ticks, ab denen keine neuen Snapshots mehr gesendet werden. */
+  /**
+   * Unbestätigte Snapshot-Ticks, ab denen keine neuen Snapshots mehr gesendet werden.
+   * Der Sendepuffer zeigt nur den Stau bis zum nächsten Proxy, nicht bis zum Spieler. Maßgeblich
+   * sind deshalb die Bestätigungen: Bleiben sie aus, pausiert der Server, statt Daten in eine
+   * hängende Verbindung zu schieben.
+   */
   ackPauseTicks: number;
   /** Ticks ohne Fortschritt bei den Bestätigungen, nach denen getrennt wird. */
   ackKickTicks: number;
@@ -47,6 +45,8 @@ export interface Limits {
   violationDecayPerTick: number;
   violationWeights: {
     rateLimit: number;
+    /** Pro Eingabe, die zu weit in der Zukunft liegt. */
+    inputEarly: number;
     seqReplay: number;
     ackInvalid: number;
   };
@@ -59,19 +59,18 @@ export const DEFAULT_LIMITS: Limits = {
   helloTimeoutTicks: 150,
   inputTimeoutTicks: 300,
   maxPendingConnections: 64,
-  maxInputQueue: 8,
-  maxCredits: 6,
-  starveGraceTicks: 6,
+  maxFutureTicks: 8,
   inputBucketCapacity: 300,
   inputBucketRefillPerTick: 1.05,
-  ackPauseTicks: 60,
+  ackPauseTicks: 15,
   ackKickTicks: 150,
   violationKickScore: 30,
   violationDecayPerTick: 1 / 30,
   violationWeights: {
     rateLimit: 1,
+    inputEarly: 0.25,
     seqReplay: 5,
     ackInvalid: 5,
   },
-  maxSendBufferBytes: 256 * 1024,
+  maxSendBufferBytes: 16 * 1024,
 };

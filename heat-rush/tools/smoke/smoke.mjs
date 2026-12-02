@@ -163,7 +163,7 @@ async function main() {
       }),
   );
   console.log(
-    `  Bildrate ${frames} FPS, Korrekturen ${after.stats.corrections}, größte ${after.stats.maxCorrection.toFixed(3)} m, RTT ${after.stats.rttMs.toFixed(0)} ms`,
+    `  Bildrate ${frames} FPS, Korrekturen ${after.stats.corrections}, größte ${after.stats.maxCorrection.toFixed(3)} m, Eingabe-Latenz ${after.stats.rttMs.toFixed(0)} ms, Vorlauf ${after.stats.lead}`,
   );
   // Bei sehr niedriger Bildrate (Software-Rendering im Test) kommen Eingaben stoßweise an und
   // der Server rechnet zwischendurch selbst weiter. Dann sind Korrekturen normal und erwünscht.

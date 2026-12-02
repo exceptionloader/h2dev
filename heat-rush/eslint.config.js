@@ -35,6 +35,46 @@ export default tseslint.config(
     },
   },
   {
+    // Die Simulation muss auf jeder JavaScript-Engine bitgleich rechnen. Diese Funktionen liefern
+    // je nach Engine minimal andere Ergebnisse und sind dort verboten. Erlaubt bleiben
+    // + - * / sowie Math.sqrt, fround, abs, min, max, floor, ceil, round, trunc und sign.
+    files: ['packages/sim/src/**/*.ts'],
+    rules: {
+      'no-restricted-properties': [
+        'error',
+        ...[
+          'sin',
+          'cos',
+          'tan',
+          'asin',
+          'acos',
+          'atan',
+          'atan2',
+          'pow',
+          'exp',
+          'log',
+          'hypot',
+          'cbrt',
+        ].map((property) => ({
+          object: 'Math',
+          property,
+          message: 'Nicht auf allen Engines bitgleich. Siehe packages/sim/src/trig.ts.',
+        })),
+      ],
+      'no-restricted-syntax': [
+        'error',
+        {
+          selector: "BinaryExpression[operator='**']",
+          message: 'Der Operator ** ist nicht auf allen Engines bitgleich. Ausmultiplizieren.',
+        },
+        {
+          selector: "AssignmentExpression[operator='**=']",
+          message: 'Der Operator **= ist nicht auf allen Engines bitgleich. Ausmultiplizieren.',
+        },
+      ],
+    },
+  },
+  {
     files: ['**/*.mjs', '**/*.config.js', '**/*.config.ts'],
     languageOptions: {
       globals: {

@@ -1,5 +1,6 @@
 import type { KickReason } from '@heatrush/protocol';
 import {
+  LEAD_UNKNOWN,
   PROTOCOL_VERSION,
   ProtocolError,
   TICK_MS,
@@ -10,7 +11,7 @@ import {
   type SnapshotMessage,
   type WelcomeMessage,
 } from '@heatrush/protocol';
-import type { SimInput, SimWorld } from '@heatrush/sim';
+import { substituteInput, type SimInput, type SimWorld } from '@heatrush/sim';
 import { SnapshotInterpolator, type RemoteEntity } from './interpolation';
 
 /** Kleinster gemeinsamer Nenner von Browser-WebSocket und der Node-Bibliothek "ws". */
@@ -48,12 +49,16 @@ export interface ClientStats {
   corrections: number;
   /** Größte Korrektur in Metern. */
   maxCorrection: number;
-  /** Geschätzte Umlaufzeit Eingabe -> Bestätigung in Millisekunden. */
+  /** Zeit von einer Eingabe bis zu ihrer Bestätigung in Millisekunden (enthält den Vorlauf). */
   rttMs: number;
   /** Eingaben, die der Server noch nicht bestätigt hat. */
   pendingInputs: number;
-  /** Letzter vom Server gemeldeter Rückstau an Eingaben. */
-  backlog: number;
+  /** Letzter vom Server gemeldeter Vorlauf der Eingaben in Ticks (null = noch unbekannt). */
+  lead: number | null;
+  /** Angestrebter Vorlauf in Ticks. */
+  leadTarget: number;
+  /** Wie oft die Tick-Uhr hart neu gestellt wurde (nach Hängern oder beim Start). */
+  resyncs: number;
   snapshotsReceived: number;
   inputsSent: number;
   lastSnapshotTick: number;
@@ -80,11 +85,17 @@ export interface LocalRenderState {
 }
 
 interface PendingInput {
-  seq: number;
+  /** Server-Tick, für den diese Eingabe gilt. */
+  tick: number;
   input: SimInput;
-  /** Vorhergesagter Zustand nach dieser Eingabe. */
+  /** Vorhergesagter Zustand nach diesem Tick. */
   after: CharacterState;
   sentAtMs: number;
+  /**
+   * true: Dieser Tick wurde übersprungen und nie gesendet. Der Server ersetzt ihn nach derselben
+   * Regel (substituteInput), deshalb steht hier die Ersatz-Eingabe.
+   */
+  synthetic: boolean;
 }
 
 const MAX_TICKS_PER_UPDATE = 5;
@@ -95,13 +106,23 @@ const VELOCITY_EPSILON = 1e-2;
 const SMOOTHING_TIME_MS = 100;
 /** Größere Abweichungen werden sofort übernommen (z. B. Respawn). */
 const SNAP_DISTANCE = 3;
-const TICK_SKIP_COOLDOWN_MS = 500;
 /**
  * Kommt so lange kein Snapshot an, gilt die Verbindung als gestört. Der Client erzeugt dann
- * keine neuen Eingaben mehr. Sonst würden sie sich aufstauen und nach dem Hänger auf einmal
- * beim Server eintreffen, der die meisten davon verwirft.
+ * keine neuen Eingaben mehr. Sie kämen ohnehin zu spät beim Server an und würden verfallen.
  */
 const STALL_TIMEOUT_MS = 500;
+
+/** Angestrebter Vorlauf der Eingaben in Ticks: normal, und höchstens bei unruhiger Verbindung. */
+const LEAD_TARGET_MIN = 2;
+const LEAD_TARGET_MAX = 4;
+/** Nach so langer Zeit ohne zu späte Eingaben sinkt der Vorlauf wieder um einen Tick. */
+const LEAD_RELAX_MS = 10_000;
+/** Das Simulationstempo wird um höchstens diesen Anteil nachgeregelt. */
+const MAX_RATE_ADJUST = 0.02;
+/** Ab dieser Abweichung (in Ticks) wird die Tick-Uhr hart neu gestellt statt nachgeregelt. */
+const HARD_RESYNC_TICKS = 6;
+/** So viele Snapshots in Folge muss die Abweichung bestehen (einzelne Ausreißer zählen nicht). */
+const HARD_RESYNC_SNAPSHOTS = 3;
 
 function statesMatch(a: CharacterState, b: CharacterState): boolean {
   return (
@@ -137,18 +158,28 @@ export class GameClient {
   private closeCause: CloseCause | null = null;
   private welcome: WelcomeMessage | null = null;
 
-  private seq = 0;
+  /** Tick-Nummer der letzten erzeugten Eingabe. */
+  private clientTick = 0;
   private pending: PendingInput[] = [];
   private predicted: CharacterState = { x: 0, y: 0, z: 0, vx: 0, vy: 0, vz: 0, flags: 0 };
   private previous: CharacterState = this.predicted;
-  private ackedSeq = 0;
-  private predictedAtAck: CharacterState | null = null;
+  /** Letzte echt gesendete Eingabe und wie viele Ticks seitdem übersprungen wurden. */
+  private lastRealInput: SimInput = { moveX: 0, moveZ: 0, yaw: 0, buttons: 0 };
+  private skippedSinceReal = 0;
 
   private lastUpdateMs: number | null = null;
   private accumulatorMs = 0;
-  private lastTickSkipMs = -Infinity;
-  private pendingTickSkip = false;
+  private rateScale = 1;
   private lastSnapshotAtMs: number | null = null;
+  private helloSentAtMs: number | null = null;
+
+  // Regelung des Vorlaufs
+  private leadTarget = LEAD_TARGET_MIN;
+  private leadSmoothed: number | null = null;
+  private lastLateAtMs = -Infinity;
+  private offTargetSnapshots = 0;
+  /** Rückmeldungen zählen erst wieder, wenn der Server Eingaben ab diesem Tick gesehen hat. */
+  private leadBarrierTick = 0;
 
   // Sichtbarer Versatz nach einer Korrektur, wird zeitlich ausgeblendet
   private offsetX = 0;
@@ -161,7 +192,9 @@ export class GameClient {
     maxCorrection: 0,
     rttMs: 0,
     pendingInputs: 0,
-    backlog: 0,
+    lead: null,
+    leadTarget: LEAD_TARGET_MIN,
+    resyncs: 0,
     snapshotsReceived: 0,
     inputsSent: 0,
     lastSnapshotTick: 0,
@@ -222,6 +255,7 @@ export class GameClient {
   private handleOpen(): void {
     if (this.currentStatus !== 'connecting') return;
     this.setStatus('authenticating');
+    this.helloSentAtMs = this.now();
     this.socket.send(
       encodeClientMessage({
         type: 'hello',
@@ -300,8 +334,16 @@ export class GameClient {
     this.welcome = message;
     this.predicted = message.state;
     this.previous = message.state;
-    this.predictedAtAck = message.state;
-    this.ackedSeq = 0;
+    this.lastRealInput = { moveX: 0, moveZ: 0, yaw: message.yaw, buttons: 0 };
+
+    // Start der Tick-Uhr: Eine jetzt gesendete Eingabe kommt etwa eine Umlaufzeit nach dem
+    // Tick aus der Welcome-Nachricht beim Server an. Dazu kommt der gewünschte Vorlauf.
+    // Die Rückmeldung in den Snapshots regelt danach fein nach.
+    const nowMs = this.now();
+    const handshakeMs = this.helloSentAtMs === null ? 0 : Math.max(0, nowMs - this.helloSentAtMs);
+    this.clientTick = message.serverTick + Math.ceil(handshakeMs / TICK_MS) + this.leadTarget + 1;
+    this.leadBarrierTick = this.clientTick + 1;
+    this.lastSnapshotAtMs = nowMs;
     this.setStatus('playing');
   }
 
@@ -325,16 +367,12 @@ export class GameClient {
     if (this.lastSnapshotAtMs === null) this.lastSnapshotAtMs = nowMs;
     this.stats.stalled = nowMs - this.lastSnapshotAtMs > STALL_TIMEOUT_MS;
     if (this.stats.stalled) {
-      this.accumulatorMs = 0;
+      // Die Tick-Uhr bleibt stehen. Nach dem Hänger meldet der Server einen zu kleinen Vorlauf,
+      // und die Uhr wird neu gestellt.
+      this.accumulatorMs = Math.min(this.accumulatorMs, 0);
       return;
     }
-    this.accumulatorMs += elapsed;
-
-    // Der Server meldet Rückstau: einen Tick auslassen, damit die Uhren wieder zusammenpassen.
-    if (this.pendingTickSkip && this.accumulatorMs >= TICK_MS) {
-      this.accumulatorMs -= TICK_MS;
-      this.pendingTickSkip = false;
-    }
+    this.accumulatorMs += elapsed * this.rateScale;
 
     let ticks = 0;
     while (this.accumulatorMs >= TICK_MS && ticks < MAX_TICKS_PER_UPDATE) {
@@ -342,12 +380,13 @@ export class GameClient {
       ticks++;
       this.runTick(nowMs, sampleInput());
     }
-    // Nach einer langen Pause (Tab im Hintergrund) nicht alles nachholen.
+    // Nach einer langen Pause (Tab im Hintergrund) nicht alles nachholen. Die Tick-Uhr hängt
+    // dann hinterher und wird über die Rückmeldung des Servers neu gestellt.
     if (this.accumulatorMs >= TICK_MS) this.accumulatorMs = this.accumulatorMs % TICK_MS;
   }
 
   private runTick(nowMs: number, sample: InputSample): void {
-    this.seq++;
+    this.clientTick++;
     const input: SimInput = {
       moveX: sample.moveX,
       moveZ: sample.moveZ,
@@ -357,7 +396,7 @@ export class GameClient {
     this.socket.send(
       encodeClientMessage({
         type: 'input',
-        seq: this.seq,
+        tick: this.clientTick,
         ackTick: this.stats.lastSnapshotTick,
         moveX: sample.moveX,
         moveZ: sample.moveZ,
@@ -367,12 +406,88 @@ export class GameClient {
       }),
     );
     this.stats.inputsSent++;
+    this.lastRealInput = input;
+    this.skippedSinceReal = 0;
+    this.advance(input, nowMs, false);
+  }
 
+  /** Simuliert einen Tick der eigenen Figur und merkt ihn für den späteren Abgleich. */
+  private advance(input: SimInput, nowMs: number, synthetic: boolean): void {
     this.previous = this.predicted;
     this.predicted = this.world.step(this.predicted, input);
-    this.pending.push({ seq: this.seq, input, after: this.predicted, sentAtMs: nowMs });
+    this.pending.push({
+      tick: this.clientTick,
+      input,
+      after: this.predicted,
+      sentAtMs: nowMs,
+      synthetic,
+    });
     if (this.pending.length > MAX_PENDING_INPUTS) this.pending.shift();
     this.stats.pendingInputs = this.pending.length;
+  }
+
+  /**
+   * Stellt die Tick-Uhr um `shift` Ticks vor (positiv) oder hält sie an (negativ).
+   *
+   * Vorstellen heißt: Tick-Nummern überspringen. Der Server bekommt für diese Ticks keine
+   * Eingabe und ersetzt sie nach einer festen Regel. Die Vorhersage rechnet dieselbe Regel
+   * nach, damit sie weiter zum Server passt. Zurück geht nicht (Tick-Nummern müssen steigen),
+   * deshalb wartet der Client stattdessen entsprechend lange.
+   */
+  private resync(shift: number, nowMs: number): void {
+    this.stats.resyncs++;
+    if (shift > 0) {
+      const steps = Math.min(shift, MAX_PENDING_INPUTS / 2);
+      for (let i = 0; i < steps; i++) {
+        this.clientTick++;
+        this.skippedSinceReal++;
+        this.advance(substituteInput(this.lastRealInput, this.skippedSinceReal), nowMs, true);
+      }
+      // Ohne Übergang weiterrechnen: Die übersprungenen Ticks sollen nicht sichtbar "nachlaufen".
+      this.previous = this.predicted;
+    } else if (shift < 0) {
+      this.accumulatorMs += shift * TICK_MS;
+    }
+    this.leadBarrierTick = this.clientTick + 1;
+    this.leadSmoothed = null;
+    this.offTargetSnapshots = 0;
+    this.rateScale = 1;
+  }
+
+  /** Wertet den vom Server gemeldeten Vorlauf aus und regelt das Simulationstempo nach. */
+  private steer(snapshot: SnapshotMessage, nowMs: number): void {
+    if (snapshot.lead === LEAD_UNKNOWN) return;
+    this.stats.lead = snapshot.lead;
+    // Der Server kennt die Eingaben nach der letzten Umstellung noch nicht: Meldung ist veraltet.
+    if (snapshot.tick + snapshot.lead < this.leadBarrierTick) return;
+
+    // Zu spät angekommene Eingaben: mehr Vorlauf einplanen. Nach ruhiger Zeit wieder weniger.
+    if (snapshot.lead <= 0) {
+      if (this.leadTarget < LEAD_TARGET_MAX && nowMs - this.lastLateAtMs > 1000) this.leadTarget++;
+      this.lastLateAtMs = nowMs;
+    } else if (this.leadTarget > LEAD_TARGET_MIN && nowMs - this.lastLateAtMs > LEAD_RELAX_MS) {
+      this.leadTarget--;
+      this.lastLateAtMs = nowMs;
+    }
+    this.stats.leadTarget = this.leadTarget;
+
+    const error = this.leadTarget - snapshot.lead;
+    if (Math.abs(error) >= HARD_RESYNC_TICKS) {
+      this.offTargetSnapshots++;
+      if (this.offTargetSnapshots >= HARD_RESYNC_SNAPSHOTS) {
+        this.resync(error, nowMs);
+        return;
+      }
+    } else {
+      this.offTargetSnapshots = 0;
+    }
+
+    this.leadSmoothed =
+      this.leadSmoothed === null ? snapshot.lead : this.leadSmoothed * 0.9 + snapshot.lead * 0.1;
+    const smoothedError = this.leadTarget - this.leadSmoothed;
+    // Zu wenig Vorlauf: etwas schneller ticken. Zu viel: etwas langsamer.
+    this.rateScale =
+      1 + Math.max(-MAX_RATE_ADJUST, Math.min(MAX_RATE_ADJUST, smoothedError * 0.01));
   }
 
   private handleSnapshot(snapshot: SnapshotMessage): void {
@@ -381,7 +496,6 @@ export class GameClient {
     this.stats.lastSnapshotTick = snapshot.tick;
     this.lastSnapshotAtMs = nowMs;
     this.stats.snapshotsReceived++;
-    this.stats.backlog = snapshot.backlog;
 
     this.interpolator.push(snapshot.tick, snapshot.entities, nowMs);
     if (this.names.size > snapshot.entities.length) {
@@ -391,39 +505,45 @@ export class GameClient {
       }
     }
 
-    if (snapshot.backlog >= 2 && nowMs - this.lastTickSkipMs > TICK_SKIP_COOLDOWN_MS) {
-      this.pendingTickSkip = true;
-      this.lastTickSkipMs = nowMs;
-    }
-
     // --- Abgleich der eigenen Figur
+    // Der Snapshot enthält den Zustand nach Server-Tick T. Alle eigenen Einträge bis T sind
+    // damit erledigt. Stimmt die Vorhersage für T, bleibt alles, wie es ist.
     let expected: CharacterState | null = null;
-    if (snapshot.ackSeq === this.ackedSeq) {
-      expected = this.predictedAtAck;
-    } else {
-      let dropCount = 0;
-      for (const entry of this.pending) {
-        if (entry.seq > snapshot.ackSeq) break;
-        dropCount++;
-        if (entry.seq === snapshot.ackSeq) {
-          expected = entry.after;
+    let dropCount = 0;
+    for (const entry of this.pending) {
+      if (entry.tick > snapshot.tick) break;
+      dropCount++;
+      if (entry.tick === snapshot.tick) {
+        expected = entry.after;
+        if (!entry.synthetic) {
           const sample = Math.max(0, nowMs - entry.sentAtMs);
           this.stats.rttMs =
             this.stats.rttMs === 0 ? sample : this.stats.rttMs * 0.9 + sample * 0.1;
         }
       }
-      if (dropCount > 0) this.pending.splice(0, dropCount);
-      this.ackedSeq = snapshot.ackSeq;
     }
-    this.predictedAtAck = snapshot.state;
+    if (dropCount > 0) this.pending.splice(0, dropCount);
     this.stats.pendingInputs = this.pending.length;
 
-    if (expected && statesMatch(expected, snapshot.state)) return;
+    if (!(expected && statesMatch(expected, snapshot.state))) {
+      this.rebase(snapshot, expected !== null);
+    }
+    this.steer(snapshot, nowMs);
+  }
 
-    // Vorhersage war falsch (oder nicht prüfbar): vom Server-Zustand aus alle noch
-    // unbestätigten Eingaben erneut simulieren.
+  /** Vorhersage war falsch oder nicht prüfbar: vom Server-Zustand aus neu vorhersagen. */
+  private rebase(snapshot: SnapshotMessage, countAsCorrection: boolean): void {
     const before = this.predicted;
     let state = snapshot.state;
+
+    // Ticks zwischen dem Snapshot und der ersten eigenen Eingabe (direkt nach dem Verbinden):
+    // Der Server rechnet dort ohne Tasten. Die Vorhersage tut dasselbe.
+    const first = this.pending[0];
+    const lastTick = first ? first.tick - 1 : this.clientTick;
+    const gap = Math.min(Math.max(0, lastTick - snapshot.tick), MAX_PENDING_INPUTS);
+    const idle: SimInput = { moveX: 0, moveZ: 0, yaw: this.lastRealInput.yaw, buttons: 0 };
+    for (let i = 0; i < gap; i++) state = this.world.step(state, idle);
+
     for (const entry of this.pending) {
       state = this.world.step(state, entry.input);
       entry.after = state;
@@ -435,7 +555,7 @@ export class GameClient {
     const errorY = before.y - state.y;
     const errorZ = before.z - state.z;
     const distance = Math.hypot(errorX, errorY, errorZ);
-    if (expected) {
+    if (countAsCorrection) {
       this.stats.corrections++;
       this.stats.maxCorrection = Math.max(this.stats.maxCorrection, distance);
     }

@@ -58,8 +58,11 @@ export interface HelloMessage {
 
 export interface InputMessage {
   type: 'input';
-  /** Fortlaufende Nummer des Eingabe-Frames (beginnt bei 1). */
-  seq: number;
+  /**
+   * Server-Tick, für den diese Eingabe gilt. Der Server simuliert jede Eingabe genau in dem
+   * Tick, den sie nennt. Der Client läuft dem Server deshalb ein paar Ticks voraus.
+   */
+  tick: number;
   /** Tick des letzten Snapshots, den der Client verarbeitet hat (0 = noch keiner). */
   ackTick: number;
   /** Seitwärts (-127..127, rechts positiv). */
@@ -90,7 +93,7 @@ export function encodeClientMessage(message: ClientMessage): Uint8Array {
     case 'input':
       writer
         .u8(ClientOp.Input)
-        .u32(message.seq)
+        .u32(message.tick)
         .u32(message.ackTick)
         .i8(message.moveX)
         .i8(message.moveZ)
@@ -121,7 +124,7 @@ export function decodeClientMessage(bytes: Uint8Array): ClientMessage {
     case ClientOp.Input: {
       if (bytes.byteLength !== INPUT_MESSAGE_BYTES)
         throw new ProtocolError('Falsche Länge für Input');
-      const seq = reader.u32();
+      const tick = reader.u32();
       const ackTick = reader.u32();
       const moveX = reader.i8();
       const moveZ = reader.i8();
@@ -129,14 +132,14 @@ export function decodeClientMessage(bytes: Uint8Array): ClientMessage {
       const pitch = reader.i16();
       const buttons = reader.u8();
       reader.expectEnd();
-      if (seq === 0) throw new ProtocolError('seq muss größer als 0 sein');
+      if (tick === 0) throw new ProtocolError('tick muss größer als 0 sein');
       if (moveX < -MOVE_AXIS_MAX || moveZ < -MOVE_AXIS_MAX) {
         throw new ProtocolError('Bewegungsachse außerhalb des Bereichs');
       }
       if (pitch < -PITCH_LIMIT || pitch > PITCH_LIMIT)
         throw new ProtocolError('Pitch außerhalb des Bereichs');
       if ((buttons & ~BUTTON_MASK) !== 0) throw new ProtocolError('Unbekannte Tasten-Bits');
-      return { type: 'input', seq, ackTick, moveX, moveZ, yaw, pitch, buttons };
+      return { type: 'input', tick, ackTick, moveX, moveZ, yaw, pitch, buttons };
     }
     default:
       throw new ProtocolError(`Unbekannter Nachrichtentyp 0x${op.toString(16)}`);
@@ -171,13 +174,15 @@ export interface SnapshotEntity {
 
 export interface SnapshotMessage {
   type: 'snapshot';
-  /** Server-Tick, zu dem dieser Zustand gehört. */
+  /** Server-Tick, zu dem dieser Zustand gehört. Alle Eingaben bis zu diesem Tick sind verarbeitet. */
   tick: number;
-  /** Letzter Eingabe-Frame dieses Clients, den der Server simuliert hat. */
-  ackSeq: number;
-  /** Anzahl wartender Eingaben auf dem Server (Rückmeldung für die Taktanpassung des Clients). */
-  backlog: number;
-  /** Autoritativer Zustand der eigenen Spielfigur nach ackSeq. */
+  /**
+   * Vorlauf der Eingaben dieses Clients in Ticks: neueste empfangene Eingabe minus aktueller
+   * Server-Tick. Negativ heißt, die Eingaben kommen zu spät an. LEAD_UNKNOWN, solange der
+   * Server noch keine Eingabe erhalten hat. Der Client regelt damit sein Simulationstempo.
+   */
+  lead: number;
+  /** Autoritativer Zustand der eigenen Spielfigur nach diesem Tick. */
   state: CharacterState;
   /** Andere Spielfiguren, die dieser Client sehen darf. */
   entities: SnapshotEntity[];
@@ -239,7 +244,7 @@ export function encodeServerMessage(message: ServerMessage): Uint8Array {
         throw new ProtocolError('Zu viele Entitäten im Snapshot');
       }
       const writer = new ByteWriter(40 + message.entities.length * 17);
-      writer.u8(ServerOp.Snapshot).u32(message.tick).u32(message.ackSeq).u8(message.backlog);
+      writer.u8(ServerOp.Snapshot).u32(message.tick).i8(message.lead);
       writeState(writer, message.state);
       writer.u8(message.entities.length);
       for (const entity of message.entities) {
@@ -292,8 +297,7 @@ export function decodeServerMessage(bytes: Uint8Array): ServerMessage {
     }
     case ServerOp.Snapshot: {
       const tick = reader.u32();
-      const ackSeq = reader.u32();
-      const backlog = reader.u8();
+      const lead = reader.i8();
       const state = readState(reader);
       const count = reader.u8();
       const entities: SnapshotEntity[] = [];
@@ -307,7 +311,7 @@ export function decodeServerMessage(bytes: Uint8Array): ServerMessage {
         entities.push({ id, x, y, z, yaw, flags });
       }
       reader.expectEnd();
-      return { type: 'snapshot', tick, ackSeq, backlog, state, entities };
+      return { type: 'snapshot', tick, lead, state, entities };
     }
     case ServerOp.PlayerInfo: {
       const id = reader.u16();

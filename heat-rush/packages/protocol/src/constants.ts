@@ -43,6 +43,11 @@ export const StateFlag = {
 } as const;
 export const STATE_FLAG_MASK = StateFlag.Grounded | StateFlag.JumpHeld;
 
+/** Wert von SnapshotMessage.lead, solange der Server noch keine Eingabe des Clients kennt. */
+export const LEAD_UNKNOWN = -128;
+export const LEAD_MAX = 127;
+export const LEAD_MIN = -127;
+
 /** Gründe, aus denen der Server eine Verbindung beendet. */
 export const KickReason = {
   ProtocolError: 1,

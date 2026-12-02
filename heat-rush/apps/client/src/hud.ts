@@ -9,7 +9,10 @@ export interface HudStats {
   corrections: number;
   maxCorrection: number;
   pendingInputs: number;
-  backlog: number;
+  /** Vorlauf der Eingaben in Ticks, wie vom Server gemeldet (null = noch unbekannt). */
+  lead: number | null;
+  leadTarget: number;
+  resyncs: number;
   stalled: boolean;
   snapshotsReceived: number;
   inputsSent: number;
@@ -46,7 +49,9 @@ export function collectStats(client: GameClient | null, fps: number): HudStats {
     corrections: stats?.corrections ?? 0,
     maxCorrection: stats?.maxCorrection ?? 0,
     pendingInputs: stats?.pendingInputs ?? 0,
-    backlog: stats?.backlog ?? 0,
+    lead: stats?.lead ?? null,
+    leadTarget: stats?.leadTarget ?? 0,
+    resyncs: stats?.resyncs ?? 0,
     stalled: stats?.stalled ?? false,
     snapshotsReceived: stats?.snapshotsReceived ?? 0,
     inputsSent: stats?.inputsSent ?? 0,
@@ -82,10 +87,10 @@ export class Hud {
     this.element.textContent = [
       `Status           ${STATUS_TEXT[stats.status]}`,
       `Spieler-ID       ${stats.playerId ?? '-'}`,
-      `RTT              ${stats.rttMs.toFixed(0)} ms`,
+      `Eingabe-Latenz   ${stats.rttMs.toFixed(0)} ms`,
       `Korrekturen      ${stats.corrections} (max. ${stats.maxCorrection.toFixed(2)} m)`,
       `Offene Eingaben  ${stats.pendingInputs}`,
-      `Rückstau         ${stats.backlog}`,
+      `Vorlauf          ${stats.lead ?? '-'} (Ziel ${stats.leadTarget}), neu gestellt ${stats.resyncs}x`,
       `Hänger           ${stats.stalled ? 'ja' : 'nein'}`,
       `FPS              ${stats.fps.toFixed(0)}`,
       `Position         ${stats.x.toFixed(2)}  ${stats.y.toFixed(2)}  ${stats.z.toFixed(2)}`,

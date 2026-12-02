@@ -76,7 +76,7 @@ importers:
 
   apps/game-server:
     dependencies:
-      '@dimforge/rapier3d-compat':
+      '@dimforge/rapier3d-deterministic-compat':
         specifier: 0.21.0
         version: 0.21.0
       '@heatrush/content':
@@ -128,7 +128,7 @@ importers:
 
   packages/sim:
     dependencies:
-      '@dimforge/rapier3d-compat':
+      '@dimforge/rapier3d-deterministic-compat':
         specifier: 0.21.0
         version: 0.21.0
       '@heatrush/content':
@@ -156,8 +156,8 @@ packages:
   '@babylonjs/core@9.38.1':
     resolution: {integrity: sha512-IMzIzPi2MgDmj673WZTEyXIN7M4Q/m5A/+A1w9ls68bUDa3Julj834ceaalw56J5xC+/p31bjQJAb7JtzxHL2g==}
 
-  '@dimforge/rapier3d-compat@0.21.0':
-    resolution: {integrity: sha512-tCl1HPGwOhn5aCQbgqWbOH+Nx/5fnr3IPAnzQuR7zIhC/raqi2yxC6LhvZqjdI2El5hQgY5RDAwDrAjAi2FdPA==}
+  '@dimforge/rapier3d-deterministic-compat@0.21.0':
+    resolution: {integrity: sha512-n7JuU62Obljlgq+OeH2DHhTmRSjRzwuJPl54tS9pFIzVQyvXsO5CH+a5KkIRBtnFWDbg1Zicv9BulG0jfBAopA==}
 
   '@discord/embedded-app-sdk@2.5.0':
     resolution: {integrity: sha512-FNoe5PbSkoKEbqPubaBmq6tlEMOftMjR3gu55YrdrrKmBfKKM4i9P/Z+Zxl0RZdJcKviBwVcTyYMMPM/aGex/w==}
@@ -1668,7 +1668,7 @@ snapshots:
 
   '@babylonjs/core@9.38.1': {}
 
-  '@dimforge/rapier3d-compat@0.21.0': {}
+  '@dimforge/rapier3d-deterministic-compat@0.21.0': {}
 
   '@discord/embedded-app-sdk@2.5.0':
     dependencies:

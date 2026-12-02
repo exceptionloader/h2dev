@@ -33,7 +33,7 @@ export class RawClient {
   closeCode: number | null = null;
   private readonly socket: WebSocket;
   private readonly waiters: (() => void)[] = [];
-  private seq = 0;
+  private lastTick = 0;
 
   private constructor(socket: WebSocket) {
     this.socket = socket;
@@ -112,14 +112,18 @@ export class RawClient {
     this.sendRaw(encodeClientMessage({ type: 'hello', protocolVersion, ticket }));
   }
 
-  /** Sendet einen Eingabe-Frame. Ohne seq wird fortlaufend nummeriert. */
+  /**
+   * Sendet einen Eingabe-Frame. Ohne tick wird die nächste sinnvolle Tick-Nummer benutzt:
+   * knapp vor dem zuletzt gesehenen Server-Tick und immer höher als die vorige.
+   */
   sendInput(fields: Partial<Omit<InputMessage, 'type'>> = {}): void {
-    const seq = fields.seq ?? ++this.seq;
-    if (fields.seq !== undefined) this.seq = Math.max(this.seq, fields.seq);
+    const serverTick = this.latestSnapshot()?.tick ?? this.welcome()?.serverTick ?? 0;
+    const tick = fields.tick ?? Math.max(this.lastTick + 1, serverTick + 3);
+    this.lastTick = Math.max(this.lastTick, tick);
     this.sendRaw(
       encodeClientMessage({
         type: 'input',
-        seq,
+        tick,
         ackTick: fields.ackTick ?? this.latestSnapshot()?.tick ?? 0,
         moveX: fields.moveX ?? 0,
         moveZ: fields.moveZ ?? 0,
@@ -160,7 +164,7 @@ export interface MalformedSample {
 export function malformedSamples(): MalformedSample[] {
   const validInput = encodeClientMessage({
     type: 'input',
-    seq: 1,
+    tick: 1,
     ackTick: 0,
     moveX: 0,
     moveZ: 127,

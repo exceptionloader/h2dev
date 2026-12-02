@@ -8,6 +8,7 @@ export type ViolationKind =
   | 'input_before_hello'
   | 'duplicate_hello'
   | 'rate_limit'
+  | 'input_early'
   | 'seq_replay'
   | 'ack_invalid';
 

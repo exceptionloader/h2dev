@@ -219,7 +219,7 @@ describe('Feindliche Clients über echten WebSocket', () => {
     if (player) {
       const distance = Math.hypot(player.state.x - start.x, player.state.z - start.z);
       expect(distance).toBeLessThanOrEqual(MOVE.sprintSpeed * (elapsed + 0.3));
-      expect(player.droppedInputs).toBeGreaterThan(50);
+      expect(player.earlyInputs).toBeGreaterThan(50);
     } else {
       // Bereits wegen des Verstoßes getrennt
       expect(raw.kick()?.reason).toBe(KickReason.Violation);

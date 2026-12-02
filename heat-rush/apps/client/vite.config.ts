@@ -85,7 +85,8 @@ export default defineConfig(({ mode }) => {
       chunkSizeWarningLimit: 4500,
       rollupOptions: {
         output: {
-          manualChunks: (id) => (id.includes('rapier3d-compat') ? 'rapier' : undefined),
+          manualChunks: (id) =>
+            id.includes('rapier3d-deterministic-compat') ? 'rapier' : undefined,
         },
       },
     },

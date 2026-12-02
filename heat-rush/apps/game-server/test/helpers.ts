@@ -20,7 +20,8 @@ export class FakeConnection implements Connection {
   readonly sent: ServerMessage[] = [];
   closed = false;
   buffered = 0;
-  private seq = 0;
+  /** Höchste Tick-Nummer, die diese Verbindung in einer Eingabe geschickt hat. */
+  lastTick = 0;
 
   send(bytes: Uint8Array): void {
     this.sent.push(decodeServerMessage(bytes));
@@ -32,10 +33,6 @@ export class FakeConnection implements Connection {
 
   bufferedAmount(): number {
     return this.buffered;
-  }
-
-  nextSeq(): number {
-    return ++this.seq;
   }
 
   welcome(): WelcomeMessage | undefined {
@@ -66,7 +63,10 @@ export interface Harness {
   clock: { now: number };
   connect(): FakeConnection;
   join(uid: string, name?: string): FakeConnection;
-  /** Sendet einen Eingabe-Frame mit fortlaufender Nummer und bestätigt den letzten Snapshot. */
+  /**
+   * Sendet einen Eingabe-Frame und bestätigt den letzten Snapshot. Ohne tick gilt die Eingabe
+   * für zwei Ticks nach dem aktuellen Server-Tick (wie bei einem ehrlichen Client mit Vorlauf).
+   */
   input(conn: FakeConnection, fields?: Partial<Omit<InputMessage, 'type'>>): void;
   ticks(count: number, perTick?: (tick: number) => void): void;
   dispose(): void;
@@ -106,11 +106,13 @@ export async function createHarness(options: Partial<ShardOptions> = {}): Promis
       return conn;
     },
     input(conn, fields = {}) {
+      const tick = fields.tick ?? Math.max(conn.lastTick + 1, shard.currentTick + 3);
+      conn.lastTick = Math.max(conn.lastTick, tick);
       shard.onMessage(
         conn,
         encodeClientMessage({
           type: 'input',
-          seq: fields.seq ?? conn.nextSeq(),
+          tick,
           ackTick: fields.ackTick ?? conn.lastSnapshot()?.tick ?? 0,
           moveX: fields.moveX ?? 0,
           moveZ: fields.moveZ ?? 0,

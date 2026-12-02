@@ -1,5 +1,8 @@
 import {
   KickReason,
+  LEAD_MAX,
+  LEAD_MIN,
+  LEAD_UNKNOWN,
   MAX_SNAPSHOT_ENTITIES,
   PROTOCOL_VERSION,
   ProtocolError,
@@ -15,7 +18,7 @@ import {
   type SnapshotEntity,
 } from '@heatrush/protocol';
 import { TicketReplayGuard, verifyTicket } from '@heatrush/session';
-import { CONTROLLER, MOVE, type SimInput, type SimWorld } from '@heatrush/sim';
+import { CONTROLLER, MOVE, substituteInput, type SimInput, type SimWorld } from '@heatrush/sim';
 import { DEFAULT_LIMITS, type Limits } from './limits';
 import { TokenBucket } from './rate-limit';
 import { NullTelemetry, type TelemetrySink, type ViolationKind } from './telemetry';
@@ -46,10 +49,13 @@ export interface PlayerView {
   readonly state: Readonly<CharacterState>;
   readonly yaw: number;
   readonly pitch: number;
-  readonly lastProcessedSeq: number;
+  /** Letzter Tick, in dem eine echte Eingabe des Clients simuliert wurde. */
+  readonly lastAppliedTick: number;
   readonly rttMs: number;
-  /** Eingaben, die wegen voller Warteschlange nie simuliert wurden. */
-  readonly droppedInputs: number;
+  /** Eingaben, die zu spät kamen (ihr Tick war schon simuliert) und verfielen. */
+  readonly lateInputs: number;
+  /** Eingaben, die zu weit in der Zukunft lagen und verfielen. */
+  readonly earlyInputs: number;
 }
 
 const RTT_RING = 64;
@@ -59,12 +65,18 @@ class Player implements PlayerView {
   yaw: number;
   pitch = 0;
 
-  readonly inputQueue: InputMessage[] = [];
-  lastReceivedSeq = 0;
-  lastProcessedSeq = 0;
-  droppedInputs = 0;
-  credits = 0;
-  starvedTicks = 0;
+  /** Eingaben für kommende Ticks, nach Tick-Nummer. Höchstens maxFutureTicks Einträge. */
+  readonly inputs = new Map<number, InputMessage>();
+  /** Höchste Tick-Nummer, die der Client bisher geschickt hat (0 = noch keine). */
+  lastReceivedTick = 0;
+  lastAppliedTick = 0;
+  lateInputs = 0;
+  earlyInputs = 0;
+  /** Letzte echte Eingabe. Wird wiederholt, wenn für einen Tick keine vorliegt. */
+  lastInput: SimInput;
+  /** Ticks in Folge ohne Eingabe. */
+  missedTicks = 0;
+  /** Server-Tick, in dem zuletzt irgendein Eingabe-Frame ankam (für die Zeitüberschreitung). */
   lastInputTick: number;
 
   lastSentSnapshotTick: number;
@@ -88,6 +100,7 @@ class Player implements PlayerView {
   ) {
     this.state = state;
     this.yaw = yaw;
+    this.lastInput = { moveX: 0, moveZ: 0, yaw, buttons: 0 };
     this.lastInputTick = tick;
     this.lastSentSnapshotTick = tick;
     this.lastAckedTick = tick;
@@ -146,7 +159,7 @@ export interface ShardOptions {
  * Grundregeln (Anti-Cheat):
  * - Clients senden nur Eingaben. Positionen, Geschwindigkeiten und alle anderen Zustände
  *   berechnet ausschließlich dieser Server.
- * - Pro Tick wird pro Spieler höchstens so viel simuliert, wie Zeit vergangen ist (Credits).
+ * - Pro Tick wird pro Spieler genau ein Schritt simuliert, mit der Eingabe für genau diesen Tick.
  * - Jede Nachricht wird strikt validiert. Formatfehler führen sofort zur Trennung.
  *
  * Der Shard kennt keine Sockets und keine Timer. tick() wird von außen aufgerufen. Dadurch
@@ -360,22 +373,29 @@ export class Shard {
       player.recordAck(message.ackTick, this.tickCount, this.now());
     }
 
-    // Eingaben müssen streng aufsteigend nummeriert sein (Schutz vor Wiederholungen).
-    if (message.seq <= player.lastReceivedSeq) {
+    // Tick-Nummern müssen streng aufsteigen (Schutz vor Wiederholungen).
+    if (message.tick <= player.lastReceivedTick) {
       this.addViolation(session, 'seq_replay', this.limits.violationWeights.seqReplay);
       return;
     }
-    player.lastReceivedSeq = message.seq;
+    player.lastReceivedTick = message.tick;
     player.lastInputTick = this.tickCount;
 
-    if (player.inputQueue.length >= this.limits.maxInputQueue) {
-      // Warteschlange voll: Die älteste Eingabe fällt heraus und wird nie simuliert. Simuliert
-      // wird ohnehin höchstens ein Schritt pro vergangenem Tick (Credits). Mehr Eingaben zu
-      // schicken bringt also nichts.
-      player.inputQueue.shift();
-      player.droppedInputs++;
+    if (message.tick <= this.tickCount) {
+      // Zu spät: Dieser Tick ist schon simuliert. Das passiert auch ehrlichen Clients nach einem
+      // Netzwerkhänger und ist kein Verstoß. Es bringt aber auch nichts: Vergangene Ticks
+      // werden nie nachgeholt.
+      player.lateInputs++;
+      return;
     }
-    player.inputQueue.push(message);
+    if (message.tick > this.tickCount + this.limits.maxFutureTicks) {
+      // Zu weit voraus: Der Client läuft schneller als die Server-Uhr (Speedhack) oder seine
+      // Uhr ist verstellt. Die Eingabe verfällt.
+      player.earlyInputs++;
+      this.addViolation(session, 'input_early', this.limits.violationWeights.inputEarly);
+      return;
+    }
+    player.inputs.set(message.tick, message);
   }
 
   // -------------------------------------------------------------------------
@@ -432,29 +452,27 @@ export class Shard {
   }
 
   private simulatePlayer(player: Player): void {
-    const limits = this.limits;
-    player.credits = Math.min(player.credits + 1, limits.maxCredits);
-
-    if (player.inputQueue.length > 0) {
-      player.starvedTicks = 0;
-      while (player.inputQueue.length > 0 && player.credits >= 1) {
-        const input = player.inputQueue.shift()!;
-        player.credits -= 1;
-        this.applyStep(player, input);
-        player.lastProcessedSeq = input.seq;
-        player.yaw = input.yaw;
-        player.pitch = input.pitch;
-      }
+    const tick = this.tickCount;
+    const message = player.inputs.get(tick);
+    if (message) {
+      player.inputs.delete(tick);
+      player.lastInput = {
+        moveX: message.moveX,
+        moveZ: message.moveZ,
+        yaw: message.yaw,
+        buttons: message.buttons,
+      };
+      player.missedTicks = 0;
+      player.lastAppliedTick = tick;
+      player.yaw = message.yaw;
+      player.pitch = message.pitch;
+      this.applyStep(player, player.lastInput);
       return;
     }
-
-    // Keine Eingabe da. Kurze Aussetzer werden toleriert. Danach rechnet der Server die Figur
-    // ohne Tasten weiter, damit niemand durch Zurückhalten von Paketen in der Luft stehen bleibt.
-    player.starvedTicks++;
-    if (player.starvedTicks > limits.starveGraceTicks) {
-      player.credits -= 1;
-      this.applyStep(player, { moveX: 0, moveZ: 0, yaw: player.yaw, buttons: 0 });
-    }
+    // Keine Eingabe für diesen Tick: erst die letzte wiederholen, dann ohne Tasten weiterrechnen.
+    // Die Figur wird nie eingefroren. Wer Pakete zurückhält, fällt trotzdem und bleibt angreifbar.
+    player.missedTicks++;
+    this.applyStep(player, substituteInput(player.lastInput, player.missedTicks));
   }
 
   private applyStep(player: Player, input: SimInput): void {
@@ -467,8 +485,11 @@ export class Shard {
     const dy = after.y - before.y;
     const dz = after.z - before.z;
     const fallSpeed = Math.max(Math.abs(before.vy), Math.abs(after.vy)) + MOVE.gravity * TICK_DT;
-    const maxHorizontal = Math.sqrt(MOVE.sprintSpeed ** 2 + fallSpeed ** 2) * TICK_DT + 1e-3;
-    const maxVertical = MOVE.terminalSpeed * TICK_DT + CONTROLLER.stepHeight + 1e-3;
+    // Die Kollisionslogik darf eine Figur zusätzlich um höchstens den Sicherheitsabstand von
+    // einer Fläche wegschieben.
+    const slack = CONTROLLER.skin + 1e-3;
+    const maxHorizontal = Math.sqrt(MOVE.sprintSpeed ** 2 + fallSpeed ** 2) * TICK_DT + slack;
+    const maxVertical = MOVE.terminalSpeed * TICK_DT + CONTROLLER.stepHeight + slack;
     if (Math.hypot(dx, dz) > maxHorizontal || Math.abs(dy) > maxVertical) {
       this.telemetry.emit({
         type: 'audit_fail',
@@ -528,8 +549,10 @@ export class Shard {
       encodeServerMessage({
         type: 'snapshot',
         tick,
-        ackSeq: viewer.lastProcessedSeq,
-        backlog: Math.min(255, viewer.inputQueue.length),
+        lead:
+          viewer.lastReceivedTick === 0
+            ? LEAD_UNKNOWN
+            : Math.max(LEAD_MIN, Math.min(LEAD_MAX, viewer.lastReceivedTick - tick)),
         state: viewer.state,
         entities,
       }),
