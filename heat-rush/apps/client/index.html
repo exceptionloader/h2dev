@@ -1,0 +1,23 @@
+<!doctype html>
+<html lang="de">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>HEAT RUSH</title>
+  </head>
+  <body>
+    <canvas id="game" tabindex="0"></canvas>
+    <pre id="hud" hidden></pre>
+    <div id="hint" hidden>Klicke ins Spiel, um die Maus zu fangen. Esc gibt sie wieder frei.</div>
+    <div id="overlay">
+      <div class="panel">
+        <h1>HEAT RUSH</h1>
+        <p id="overlay-text">Verbinde ...</p>
+        <div id="overlay-extra"></div>
+        <button id="overlay-retry" type="button" hidden>Neu verbinden</button>
+      </div>
+    </div>
+    <!-- Keine externen Adressen: Im Discord-iframe sind nur Anfragen an den eigenen Origin erlaubt. -->
+    <script type="module" src="/src/main.ts"></script>
+  </body>
+</html>
