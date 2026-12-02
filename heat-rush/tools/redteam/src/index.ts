@@ -5,6 +5,10 @@
  * (zu viele Eingaben, kaputte Nachrichten, erfundene Nachrichtentypen). Die Tests prüfen damit,
  * dass jeder Angriff entweder wirkungslos bleibt oder erkannt wird.
  *
+ * Seit M3 dazu: Clients, die alles auslesen, was ankommt (fog.ts), Angriffe auf das
+ * Fog-of-War (fog-attacks.ts), Bots für Abnahme und Lasttest (bots.ts) und der Transport für
+ * Läufe im Gleichschritt (rig.ts).
+ *
  * Dieses Paket wird nie ausgeliefert und verbindet sich nur mit Servern, die der Test selbst
  * startet.
  */
@@ -32,6 +36,11 @@ import WebSocket from 'ws';
 
 // Feindliche Kampf-Clients (Schnellfeuer, Backtracking, vorgetäuschte Latenz, ...)
 export * from './combat';
+// Clients, Angriffe und Bots für das Fog-of-War (M3)
+export * from './fog';
+export * from './fog-attacks';
+export * from './bots';
+export * from './rig';
 
 export interface RawClientOptions {
   url: string;

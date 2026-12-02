@@ -2,6 +2,7 @@ import { createHmac } from 'node:crypto';
 import { describe, expect, it } from 'vitest';
 import {
   DEFAULT_TICKET_TTL_MS,
+  MAX_TICKET_PARTY,
   TICKET_SIDES,
   TICKET_VERSION,
   TicketReplayGuard,
@@ -191,6 +192,69 @@ describe('Sitzungs-Tickets', () => {
     claims.side = 'police';
     const forged = `${Buffer.from(JSON.stringify(claims)).toString('base64url')}.${signature}`;
     expect(verifyTicket(forged, secret)).toEqual({ ok: false, error: 'bad_signature' });
+  });
+
+  it('trägt die Party nur, wenn sie größer als 0 ist', () => {
+    const alone = verifyTicket(issueTicket({ uid: '1', name: 'A', secret, now: 0 }), secret, 1);
+    expect(alone.ok && 'party' in alone.claims).toBe(false);
+    const zero = verifyTicket(
+      issueTicket({ uid: '1', name: 'A', secret, now: 0, party: 0 }),
+      secret,
+      1,
+    );
+    expect(zero.ok && 'party' in zero.claims).toBe(false);
+    for (const party of [1, 7, MAX_TICKET_PARTY]) {
+      const result = verifyTicket(
+        issueTicket({ uid: '1', name: 'A', secret, now: 0, party }),
+        secret,
+        1,
+      );
+      expect(result.ok && result.claims.party).toBe(party);
+    }
+  });
+
+  it('stellt kein Ticket mit einer ungültigen Party aus', () => {
+    for (const party of [-1, 0.5, MAX_TICKET_PARTY + 1, Number.NaN, '3', null]) {
+      expect(
+        () => issueTicket({ uid: '1', name: 'A', secret, party: party as never }),
+        String(party),
+      ).toThrow(/Party/);
+    }
+  });
+
+  it('lehnt korrekt signierte Tickets mit ungültiger Party ab und liest Party 0 als allein', () => {
+    const validClaims = { uid: '1', name: 'A', exp: 10_000, jti: 'a'.repeat(32), side: 'crew' };
+    for (const party of [-1, 1.5, 65536, '7', null, true, [], {}]) {
+      expect(verifyTicket(signed({ ...validClaims, party }), secret, 1), String(party)).toEqual({
+        ok: false,
+        error: 'bad_claims',
+      });
+    }
+    expect(verifyTicket(signed({ ...validClaims, party: 0 }), secret, 1)).toEqual({
+      ok: true,
+      claims: validClaims,
+    });
+    expect(verifyTicket(signed({ ...validClaims, party: 65535 }), secret, 1)).toEqual({
+      ok: true,
+      claims: { ...validClaims, party: 65535 },
+    });
+  });
+
+  it('lässt sich die Party nicht nachträglich eintragen oder umschreiben', () => {
+    // Wer sein Team selbst wählt, bekäme die Positionen fremder Spieler.
+    for (const issued of [undefined, 5]) {
+      const ticket = issueTicket({
+        uid: '1',
+        name: 'A',
+        secret,
+        ...(issued === undefined ? {} : { party: issued }),
+      });
+      const [payload, signature] = ticket.split('.') as [string, string];
+      const claims = JSON.parse(Buffer.from(payload, 'base64url').toString('utf8'));
+      claims.party = 9;
+      const forged = `${Buffer.from(JSON.stringify(claims)).toString('base64url')}.${signature}`;
+      expect(verifyTicket(forged, secret)).toEqual({ ok: false, error: 'bad_signature' });
+    }
   });
 
   it('bereinigt Anzeigenamen', () => {

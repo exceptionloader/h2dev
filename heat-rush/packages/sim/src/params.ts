@@ -15,6 +15,13 @@ export const MOVE = {
 } as const;
 
 /**
+ * Schleichen: Wer sich am Boden langsamer bewegt, macht kein Schritt-Geräusch. Es gibt dafür
+ * keine Taste und kein Feld im Protokoll: Die Bewegungsachsen sind analog, der Client halbiert
+ * sie auf Wunsch.
+ */
+export const SNEAK_SPEED = 2.0;
+
+/**
  * Kollisionskörper der Spielfigur: ein achsenparalleler Quader, der sich nicht dreht.
  * Ein Quader liefert an Stufenkanten eindeutige Flächennormalen. Eine Kapsel rutscht dort ab
  * und macht Treppen bei langsamer Bewegung unzuverlässig. Trefferzonen (ab M2) sind davon

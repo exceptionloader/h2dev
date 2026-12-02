@@ -46,24 +46,39 @@ const SERVER_PACKAGES = [
   '@heatrush/anticheat',
   '@heatrush/game-server',
   '@heatrush/api',
+  // Werkzeuge des Servers (M3): Bake der Sichtbarkeits-Tabellen und Auswertung der Mitschnitte.
+  '@heatrush/pvs-bake',
+  '@heatrush/fogcheck',
 ];
 const SERVER_PATHS = [
   '/apps/game-server/',
   '/apps/api/',
   '/packages/session/',
   '/packages/anticheat/',
+  // Fog-of-War (M3): schon von '/apps/game-server/' erfasst, hier noch einmal beim Namen
+  // genannt, damit ein späterer Umzug dieser Ordner sie nicht versehentlich freigibt.
+  '/game-server/src/visibility/',
+  '/game-server/src/content/',
+  '/game-server/data/',
+  '/tools/pvs-bake/',
+  '/tools/fogcheck/',
 ];
+/** Gebackene Sichtbarkeits-Tabellen, egal wo sie liegen. */
+const SERVER_FILES = /\.pvs(\?.*)?$/;
 
-function isServerCode(id: string): boolean {
+/** Gehört dieser Import zum Server? Dann bricht der Build ab (siehe forbidServerImports). */
+export function isServerCode(id: string): boolean {
   const normalized = id.replaceAll('\\', '/');
   return (
     SERVER_PACKAGES.some((name) => normalized === name || normalized.startsWith(`${name}/`)) ||
-    SERVER_PATHS.some((path) => normalized.includes(path))
+    SERVER_PATHS.some((path) => normalized.includes(path)) ||
+    SERVER_FILES.test(normalized)
   );
 }
 
 /**
- * Serverseitiger Code (Ticket-Signatur, Anti-Cheat) darf nie im Client-Bundle landen.
+ * Serverseitiger Code (Ticket-Signatur, Anti-Cheat, Sichtbarkeits-Tabellen, Server-Daten der
+ * Level) darf nie im Client-Bundle landen.
  * Der Build bricht ab, sobald irgendein Modul so etwas importiert, auch indirekt.
  */
 function forbidServerImports(): Plugin {

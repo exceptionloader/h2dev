@@ -1,6 +1,7 @@
 import { Faction, MAX_HEAT, TICK_RATE, type SelfState } from '@heatrush/protocol';
 import type { Player } from '../world/player';
 import type { World } from '../world/world';
+import type { EntityView } from './api';
 import type { System } from './system';
 
 /** Ohne Schuss sinkt Heat alle 30 Sekunden um 1 (M2.md 3.3). */
@@ -32,8 +33,8 @@ declare module '../world/player' {
 
 /**
  * Vorstufe des Heat-Systems (M2.md 3.3). Besitzt player.comp.wanted. M4 ersetzt es durch das
- * vollständige Heat-System mit derselben Schnittstelle (heatOf, shotRecently). Die Stufe sieht
- * nur der Spieler selbst, nie andere.
+ * vollständige Heat-System mit derselben Schnittstelle (heatOf, shotRecently). Die Stufe sehen
+ * der Spieler selbst und Polizisten, denen er übertragen wird, sonst niemand.
  */
 export class WantedSystem implements System {
   readonly name = 'wanted';
@@ -69,6 +70,15 @@ export class WantedSystem implements System {
 
   writeSelf(player: Player, out: SelfState): void {
     out.heat = player.comp.wanted.heat;
+  }
+
+  /**
+   * Die Fahndungsstufe einer Figur sehen nur Polizisten, denen sie übertragen wird. Für alle
+   * anderen bleibt das Feld 0: Sonst läse ein Räuber am Heat fremder Räuber ab, wer gerade
+   * Beute gemacht hat (Prompt 8.2 "Sparsam pro Feld").
+   */
+  writeEntity(viewer: Player, target: Player, out: EntityView): void {
+    if (viewer.faction === Faction.Police) out.heat = target.comp.wanted.heat;
   }
 
   /** Fahndungsstufe 0 bis MAX_HEAT. */

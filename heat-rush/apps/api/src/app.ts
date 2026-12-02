@@ -4,6 +4,7 @@ import {
   assertSecret,
   INSTANCE_ID_PATTERN,
   issueTicket,
+  MAX_TICKET_PARTY,
   sanitizeDisplayName,
   TICKET_SIDES,
   type TicketSide,
@@ -39,6 +40,12 @@ const LOGIN_RATE_LIMIT = {
  */
 const SIDE_FIELD = { type: 'string', enum: [...TICKET_SIDES] } as const;
 
+/**
+ * Bewusst ohne Feld für die Party: Ein Team sieht einander immer (Fog-of-War). Wer seine Party
+ * hier selbst wählen könnte, bekäme die Positionen fremder Spieler. Bis das Matchmaking sie in
+ * M6 vergibt, stellt diese Route nur Tickets ohne Party aus. Eine Anfrage, die trotzdem eine
+ * nennt, wird wie jedes unbekannte Feld abgelehnt.
+ */
 const TOKEN_BODY = {
   type: 'object',
   additionalProperties: false,
@@ -54,10 +61,15 @@ const TOKEN_BODY = {
 /** Wartezeit vor der zweiten Instanzabfrage: Direkt nach dem Start fehlt der Spieler manchmal noch. */
 export const INSTANCE_RETRY_MS = 1000;
 
+/** Nur die Entwickler-Anmeldung (Test-Umgebung) vergibt eine Party: 0 oder ohne Angabe = allein. */
 const DEV_LOGIN_BODY = {
   type: 'object',
   additionalProperties: false,
-  properties: { name: { type: 'string', maxLength: 32 }, side: SIDE_FIELD },
+  properties: {
+    name: { type: 'string', maxLength: 32 },
+    side: SIDE_FIELD,
+    party: { type: 'integer', minimum: 0, maximum: MAX_TICKET_PARTY },
+  },
 } as const;
 
 export interface AppDeps {
@@ -262,19 +274,20 @@ export function buildApp(config: ApiConfig, deps: AppDeps = {}): FastifyInstance
       );
     } else {
       app.log.warn('Entwickler-Anmeldung aktiv: Tickets ohne Prüfung. Nur lokal verwenden!');
-      routes.post<{ Body: { name?: string; side?: TicketSide } }>(
+      routes.post<{ Body: { name?: string; side?: TicketSide; party?: number } }>(
         '/api/dev-login',
         { schema: { body: DEV_LOGIN_BODY }, config: LOGIN_RATE_LIMIT },
         async (request) => {
           const name = sanitizeDisplayName(request.body.name ?? 'Tester');
           const uid = `dev:${randomBytes(6).toString('hex')}`;
-          const { side } = request.body;
+          const { side, party } = request.body;
           const ticket = issueTicket({
             uid,
             name,
             secret,
             now: now(),
             ...(side === undefined ? {} : { side }),
+            ...(party === undefined ? {} : { party }),
           });
           return { ticket, name };
         },

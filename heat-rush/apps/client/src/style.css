@@ -584,7 +584,9 @@ body {
   }
 }
 
-/* K. o. und Zelle: eigene Ebene über der Touch-Bedienung, nur der Knopf nimmt Klicks an. */
+/* K. o. und Zelle: eigene Ebene über der Touch-Bedienung, nur der Knopf nimmt Klicks an. Sie
+   deckt die Welt zu: Tote und Häftlinge bekommen vom Server keine Figuren mehr, nur die Marker
+   ihres Teams und Meldungen (beides liegt in #hud-top darüber). */
 .downed {
   position: fixed;
   inset: 0;
@@ -593,7 +595,7 @@ body {
   align-items: center;
   justify-content: center;
   padding: var(--safe-top) var(--safe-right) var(--safe-bottom) var(--safe-left);
-  background: radial-gradient(ellipse at center, rgb(20 0 0 / 15%), rgb(30 0 0 / 70%));
+  background: radial-gradient(ellipse at center, rgb(26 4 4 / 90%), rgb(14 2 2 / 97%));
   pointer-events: none;
   text-shadow: 0 1px 2px rgb(0 0 0 / 70%);
 }
@@ -602,9 +604,16 @@ body {
 .downed[data-kind='jailed'] {
   background: repeating-linear-gradient(
     90deg,
-    rgb(10 12 16 / 55%) 0 14px,
-    rgb(10 12 16 / 20%) 14px 70px
+    rgb(6 7 10 / 99%) 0 14px,
+    rgb(16 19 25 / 93%) 14px 70px
   );
+}
+
+.downed-view {
+  max-width: 22rem;
+  margin: 0.6rem auto 0;
+  font-size: 0.8rem;
+  opacity: 0.85;
 }
 
 .downed-panel {
@@ -653,6 +662,260 @@ body {
 
 body.touch .combat-feed {
   top: calc(var(--safe-top) + 6.5rem);
+}
+
+/* ---------------------------------------------------------------- Sinne und Interaktion (M3) */
+
+/* Ebene über dem Bildschirm für K. o. und Zelle: Meldungen und Team-Marker. */
+#hud-top {
+  position: fixed;
+  inset: 0;
+  z-index: 17;
+  pointer-events: none;
+  text-shadow: 0 1px 2px rgb(0 0 0 / 70%);
+}
+
+/* Hinweis am Ziel: Taste und was sie hier tut. */
+.hud-hint {
+  position: absolute;
+  top: calc(50% + 5.4rem);
+  left: 50%;
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  max-width: 24rem;
+  padding: 0.3rem 0.7rem;
+  border-radius: 4px;
+  background: var(--glass);
+  font-size: 0.9rem;
+  transform: translateX(-50%);
+}
+
+.hud-hint-key {
+  min-width: 1.2rem;
+  padding: 0.05rem 0.35rem;
+  border: 1px solid rgb(255 255 255 / 75%);
+  border-radius: 3px;
+  font: inherit;
+  font-weight: 700;
+  text-align: center;
+}
+
+/* Geräusch-Ring um die Bildmitte. Ein Bogen ist genau einen Sektor breit (22,5°): Genauer
+   nennt der Server die Richtung nicht, und genauer zeigt sie die Anzeige nicht. */
+.sound-ring {
+  --r: clamp(90px, 24vh, 160px);
+  position: absolute;
+  top: 50%;
+  left: 50%;
+  width: 0;
+  height: 0;
+}
+
+.sound-mark {
+  position: absolute;
+  top: 0;
+  left: 0;
+  width: 0;
+  height: 0;
+}
+
+.sound-arc {
+  --w: 4px;
+  position: absolute;
+  top: calc(-1 * var(--r));
+  left: calc(-1 * var(--r));
+  width: calc(2 * var(--r));
+  height: calc(2 * var(--r));
+  border-radius: 50%;
+  /* Genau ein Sektor breit (--sector setzt der Code aus SOUND_SECTORS), mittig über der Marke. */
+  background: conic-gradient(
+    from calc(var(--sector, 0.3927rad) / -2),
+    #fff 0 var(--sector, 0.3927rad),
+    transparent 0
+  );
+  mask: radial-gradient(
+    farthest-side,
+    transparent calc(100% - var(--w) - 1px),
+    #000 calc(100% - var(--w))
+  );
+}
+
+/* Lautstärke 1 bis 3: dünner bis dicker Bogen (zusätzlich zum Wort für die Entfernung). */
+.sound-mark[data-volume='2'] .sound-arc {
+  --w: 7px;
+}
+
+.sound-mark[data-volume='3'] .sound-arc {
+  --w: 10px;
+}
+
+.sound-badge {
+  position: absolute;
+  top: calc(-1 * var(--r) - 3.1rem);
+  left: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 1px;
+  padding: 0.2rem 0.4rem;
+  border-radius: 4px;
+  background: var(--glass);
+  font-size: 0.68rem;
+  line-height: 1.1;
+  white-space: nowrap;
+}
+
+.sound-badge .icon {
+  width: 1.1rem;
+  height: 1.1rem;
+}
+
+.sound-range {
+  opacity: 0.85;
+}
+
+/* Marker der Teammitglieder: Symbol, Name, Entfernung und Status als Text. Der Rahmen hält die
+   Sicherheitsränder ein, die Lage kommt in Prozent aus dem Code. */
+.team-layer {
+  position: absolute;
+  inset: calc(var(--safe-top) + 0.4rem) calc(var(--safe-right) + 0.4rem)
+    calc(var(--safe-bottom) + 0.4rem) calc(var(--safe-left) + 0.4rem);
+}
+
+.team-marker {
+  position: absolute;
+  display: flex;
+  align-items: center;
+  gap: 0.3rem;
+  padding: 0.2rem 0.45rem;
+  border: 1px solid rgb(255 255 255 / 70%);
+  border-radius: 4px;
+  background: var(--glass);
+  font-size: 0.72rem;
+  line-height: 1.15;
+  transform: translate(-50%, -50%);
+}
+
+.team-marker .icon {
+  width: 1.1rem;
+  height: 1.1rem;
+}
+
+.team-text {
+  display: flex;
+  flex-direction: column;
+}
+
+.team-name {
+  max-width: 9rem;
+  overflow: hidden;
+  font-weight: 700;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.team-distance {
+  font-variant-numeric: tabular-nums;
+}
+
+.team-status {
+  font-weight: 700;
+}
+
+/* Pfeil am Bildrand: zeigt, wohin man sich drehen muss. */
+.team-arrow {
+  width: 0;
+  height: 0;
+  border-right: 6px solid transparent;
+  border-bottom: 11px solid #fff;
+  border-left: 6px solid transparent;
+}
+
+/* Im Versteck: Man sieht nur durch den Schlitz. */
+.slit-view {
+  position: absolute;
+  inset: 0;
+}
+
+.slit-top,
+.slit-bottom {
+  position: absolute;
+  right: 0;
+  left: 0;
+  height: 31%;
+  background: #05060a;
+}
+
+.slit-top {
+  top: 0;
+}
+
+.slit-bottom {
+  bottom: 0;
+}
+
+/* Der Text steht über dem Schlitz: Unter ihm liegt der Hinweis zur Taste. */
+.slit-text {
+  position: absolute;
+  top: calc(31% - 2.4rem);
+  right: 0;
+  left: 0;
+  margin: 0;
+  padding: 0 1rem;
+  font-size: 0.9rem;
+  text-align: center;
+}
+
+/* Inhalt eines selbst geöffneten Containers. Reine Anzeige, nimmt keine Eingaben an. */
+.container-list {
+  position: absolute;
+  top: 28%;
+  right: calc(var(--safe-right) + 1rem);
+  box-sizing: border-box;
+  min-width: 11rem;
+  max-width: min(18rem, 40vw);
+  max-height: 46vh;
+  overflow: hidden;
+  padding: 0.5rem 0.8rem;
+  border-radius: 6px;
+  background: var(--glass);
+  font-size: 0.85rem;
+}
+
+.container-title {
+  display: flex;
+  align-items: center;
+  gap: 0.4rem;
+  margin: 0 0 0.3rem;
+  font-size: 0.9rem;
+}
+
+.container-title .icon {
+  width: 1.1rem;
+  height: 1.1rem;
+}
+
+.container-items {
+  margin: 0;
+  padding: 0 0 0 1.1rem;
+}
+
+.container-empty {
+  margin: 0;
+  opacity: 0.85;
+}
+
+/* Mit Touch-Bedienung liegen rechts die Knöpfe: Die Liste wandert nach links. */
+body.touch .container-list {
+  top: calc(var(--safe-top) + 5.2rem);
+  right: auto;
+  left: calc(var(--safe-left) + 0.6rem);
+  max-height: 34vh;
+}
+
+body.touch .sound-ring {
+  --r: clamp(70px, 20vh, 130px);
 }
 
 #debug {
@@ -709,6 +972,27 @@ body.touch .combat-feed {
   border: 2px solid rgb(255 255 255 / 45%);
   border-radius: 50%;
   pointer-events: none;
+}
+
+/* Innerer Ring: Bis hierhin ausgelenkt schleicht die Figur. Gestrichelt, damit er sich vom
+   Rand des Sticks auch ohne Farbe unterscheidet, und beim Schleichen durchgezogen. */
+.touch-sneak-ring {
+  --zone: 0.45;
+  position: absolute;
+  top: 50%;
+  left: 50%;
+  box-sizing: border-box;
+  width: calc(var(--zone) * 100%);
+  height: calc(var(--zone) * 100%);
+  border: 2px dashed rgb(255 255 255 / 45%);
+  border-radius: 50%;
+  transform: translate(-50%, -50%);
+}
+
+.touch-stick.sneaking .touch-sneak-ring {
+  border-style: solid;
+  border-color: #fff;
+  background: rgb(255 255 255 / 14%);
 }
 
 .touch-knob {
@@ -796,6 +1080,29 @@ body.touch .combat-feed {
 .touch-surrender {
   right: calc(var(--safe-right) + var(--u) * 2.95);
   bottom: calc(var(--safe-bottom) + var(--u) * 0.35);
+}
+
+/* Interagieren: Mit einem Ziel im Blick (oder im Versteck) hebt sich der Knopf ab, und der
+   Text darf umbrechen ("Versteck verlassen"). */
+.touch-interact[data-available='true'] {
+  border-style: double;
+  border-width: 6px;
+  border-color: #fff;
+}
+
+.touch-interact[data-available='true'] .touch-label {
+  white-space: normal;
+  text-align: center;
+}
+
+/* Fortschritt der laufenden Interaktion als Ring um den Knopf. Die Dauer zählt der Server. */
+.touch-interact.busy::after {
+  content: '';
+  position: absolute;
+  inset: -8px;
+  border-radius: 50%;
+  background: conic-gradient(#fff calc(var(--progress, 0) * 360deg), rgb(255 255 255 / 22%) 0);
+  mask: radial-gradient(farthest-side, transparent calc(100% - 5px), #000 calc(100% - 4px));
 }
 
 /* Mit Touch-Bedienung gehören die unteren Ecken den Daumen: Die Anzeigen wandern nach oben. */

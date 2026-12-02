@@ -1,6 +1,8 @@
-import { Button } from '@heatrush/protocol';
+import { Button, MOVE_AXIS_MAX } from '@heatrush/protocol';
+import { MOVE, SNEAK_SPEED } from '@heatrush/sim';
 import { describe, expect, it } from 'vitest';
-import { STICK_SPRINT_ZONE, TouchState } from '../src/touch-state';
+import { InputState } from '../src/input-state';
+import { STICK_SNEAK_ZONE, STICK_SPRINT_ZONE, TouchState } from '../src/touch-state';
 
 const WIDTH = 800;
 const RADIUS = 50;
@@ -76,6 +78,63 @@ describe('virtueller Stick', () => {
     expect(touch.takeLook()).toEqual({ dx: 0, dy: 0 });
     touch.pointerUp(2);
     expect(touch.source.moveZ).toBeCloseTo(1);
+  });
+});
+
+describe('Schleichen mit dem Stick', () => {
+  /** Tempo, das der Server aus dem Eingabe-Frame macht (m/s). */
+  function speedAt(touch: TouchState): number {
+    const state = new InputState();
+    state.touch = touch.source;
+    const sample = state.sample(0);
+    return (Math.hypot(sample.moveX, sample.moveZ) / MOVE_AXIS_MAX) * MOVE.walkSpeed;
+  }
+
+  it('schleicht im inneren Bereich bis 45 % Auslenkung, in jede Richtung lautlos', () => {
+    expect(STICK_SNEAK_ZONE).toBe(0.45);
+    const touch = create();
+    touch.pointerDown(1, LEFT, 300, null);
+    expect(touch.sneaking).toBe(false);
+    for (let angle = 0; angle < 360; angle += 15) {
+      for (const amount of [0.2, 0.35, 0.44]) {
+        const radians = (angle / 180) * Math.PI;
+        touch.pointerMove(
+          1,
+          LEFT + Math.cos(radians) * RADIUS * amount,
+          300 + Math.sin(radians) * RADIUS * amount,
+        );
+        expect(touch.sneaking, `${angle}° ${amount}`).toBe(true);
+        // Unter dieser Grenze macht der Server kein Schritt-Geräusch.
+        expect(speedAt(touch), `${angle}° ${amount}`).toBeLessThanOrEqual(SNEAK_SPEED);
+        expect(touch.source.buttons & Button.Sprint).toBe(0);
+      }
+    }
+  });
+
+  it('schleicht nicht in der Totzone und nicht außerhalb des inneren Bereichs', () => {
+    const touch = create();
+    touch.pointerDown(1, LEFT, 300, null);
+    touch.pointerMove(1, LEFT + RADIUS * 0.05, 300);
+    expect(touch.sneaking).toBe(false);
+    touch.pointerMove(1, LEFT + RADIUS * 0.3, 300);
+    expect(touch.sneaking).toBe(true);
+    touch.pointerMove(1, LEFT + RADIUS * 0.8, 300);
+    expect(touch.sneaking).toBe(false);
+    expect(speedAt(touch)).toBeGreaterThan(SNEAK_SPEED);
+  });
+
+  it('endet mit dem Loslassen des Sticks', () => {
+    const touch = create();
+    touch.pointerDown(1, LEFT, 300, null);
+    touch.pointerMove(1, LEFT + RADIUS * 0.3, 300);
+    expect(touch.sneaking).toBe(true);
+    touch.pointerUp(1);
+    expect(touch.sneaking).toBe(false);
+    touch.pointerDown(2, LEFT, 300, null);
+    touch.pointerMove(2, LEFT, 300 + RADIUS * 0.3);
+    expect(touch.sneaking).toBe(true);
+    touch.reset();
+    expect(touch.sneaking).toBe(false);
   });
 });
 

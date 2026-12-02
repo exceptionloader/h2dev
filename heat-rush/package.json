@@ -22,6 +22,9 @@
     "check:bundle": "node tools/check-client-bundle.mjs",
     "smoke": "node tools/smoke/smoke.mjs",
     "determinism": "node tools/determinism/run.mjs",
+    "pvs:bake": "tsx tools/pvs-bake/src/main.ts",
+    "fog:capture": "tsx tools/fogcheck/src/capture.ts",
+    "fog:check": "tsx tools/fogcheck/src/main.ts",
     "verify": "pnpm format:check && pnpm typecheck && pnpm lint && pnpm test && pnpm build && pnpm check:bundle"
   },
   "devDependencies": {

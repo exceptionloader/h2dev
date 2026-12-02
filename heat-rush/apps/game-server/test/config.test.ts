@@ -1,3 +1,4 @@
+import { Weather } from '@heatrush/protocol';
 import { describe, expect, it } from 'vitest';
 import { loadConfig } from '../src/index';
 import buildOptions from '../tsup.config';
@@ -13,11 +14,55 @@ describe('loadConfig (Game-Server)', () => {
       port: 3002,
       path: '/ws',
       sessionSecret: SECRET,
-      maxPlayers: 80,
+      // Seit M3: 48 statt 80. Mit 80 hält das Budget der Sichtbarkeit nicht (docs/M3.md).
+      maxPlayers: 48,
       levelId: 1,
       allowedOrigins: null,
       requireDiscordTickets: false,
+      // Seit M3: ohne gebackene Tabelle und ohne Worker, klares Wetter bei Tag.
+      pvsFile: null,
+      visibilityWorker: false,
+      env: { weather: Weather.Clear, night: false },
     });
+  });
+
+  it('verlangt in Produktion die gebackene Sichtbarkeits-Tabelle und den Worker', () => {
+    const production = { ...ENV, NODE_ENV: 'production', ALLOWED_ORIGINS: ORIGIN };
+    expect(loadConfig(production)).toMatchObject({
+      pvsFile: 'data/1.pvs',
+      visibilityWorker: true,
+    });
+    expect(loadConfig({ ...production, LEVEL_ID: '2', PVS: '/srv/pvs/2.pvs' }).pvsFile).toBe(
+      '/srv/pvs/2.pvs',
+    );
+    // "Alles möglich" und die Berechnung im Haupt-Thread sind nur für Entwicklung und Tests.
+    expect(() => loadConfig({ ...production, PVS: 'off' })).toThrow(/PVS/);
+    expect(() => loadConfig({ ...production, PVS: ' OFF ' })).toThrow(/PVS/);
+    expect(() => loadConfig({ ...production, VIS_WORKER: 'off' })).toThrow(/VIS_WORKER/);
+    expect(loadConfig({ ...ENV, PVS: 'off', VIS_WORKER: 'on' })).toMatchObject({
+      pvsFile: null,
+      visibilityWorker: true,
+    });
+    expect(() => loadConfig({ ...ENV, VIS_WORKER: 'vielleicht' })).toThrow(/VIS_WORKER/);
+  });
+
+  it('liest Wetter und Tageszeit des Shards und lehnt unbekannte Werte ab', () => {
+    expect(loadConfig({ ...ENV, ENV_WEATHER: 'fog', ENV_NIGHT: 'on' }).env).toEqual({
+      weather: Weather.Fog,
+      night: true,
+    });
+    expect(loadConfig({ ...ENV, ENV_WEATHER: ' Rain ' }).env).toEqual({
+      weather: Weather.Rain,
+      night: false,
+    });
+    expect(() => loadConfig({ ...ENV, ENV_WEATHER: 'schnee' })).toThrow(/ENV_WEATHER/);
+    expect(() => loadConfig({ ...ENV, ENV_NIGHT: 'ja' })).toThrow(/ENV_NIGHT/);
+  });
+
+  it('nimmt höchstens 128 Figuren pro Shard an: so viele Plätze hat die Sichtbarkeitsberechnung', () => {
+    expect(loadConfig({ ...ENV, MAX_PLAYERS: '128' }).maxPlayers).toBe(128);
+    expect(loadConfig({ ...ENV, MAX_PLAYERS: '80' }).maxPlayers).toBe(80);
+    expect(() => loadConfig({ ...ENV, MAX_PLAYERS: '129' })).toThrow(/MAX_PLAYERS/);
   });
 
   it('verlangt in Produktion Discord-Tickets und erlaubte Origins', () => {

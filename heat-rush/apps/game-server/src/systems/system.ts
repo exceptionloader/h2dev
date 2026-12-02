@@ -1,12 +1,7 @@
-import type {
-  ActionCode,
-  ActionKind,
-  ActionMessage,
-  PlayerEntity,
-  SelfState,
-} from '@heatrush/protocol';
+import type { ActionCode, ActionKind, ActionMessage, SelfState } from '@heatrush/protocol';
 import type { Player } from '../world/player';
 import type { World } from '../world/world';
+import type { EntityView } from './api';
 
 /**
  * Warum eine Figur die Welt verlässt.
@@ -52,6 +47,9 @@ export interface System {
   tick?(tick: number): void;
   /** Eigener Zustand für den Snapshot des Spielers. */
   writeSelf?(player: Player, out: SelfState): void;
-  /** Was viewer von target sieht. Nie Leben, Munition oder Heat anderer übertragen. */
-  writeEntity?(viewer: Player, target: Player, out: PlayerEntity): void;
+  /**
+   * Was viewer von target sieht. Nie Leben oder Munition anderer übertragen, Heat nur an
+   * Polizisten. net ruft das nur für Ziele, die viewer laut interest bekommt.
+   */
+  writeEntity?(viewer: Player, target: Player, out: EntityView): void;
 }

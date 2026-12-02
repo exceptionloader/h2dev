@@ -4,36 +4,62 @@ import {
   ActionError,
   Faction,
   KickReason,
-  MAX_SNAPSHOT_ENTITIES,
   PROTOCOL_VERSION,
   ProtocolError,
   TICK_RATE,
   decodeClientMessage,
   encodeServerMessage,
+  packEnv,
   peekHelloVersion,
   type ActionCode,
   type ActionKind,
   type ActionMessage,
+  type Env,
   type HelloMessage,
   type InputDevice,
   type InputMessage,
 } from '@heatrush/protocol';
 import { TicketReplayGuard, verifyTicket } from '@heatrush/session';
 import type { SimWorld } from '@heatrush/sim';
-import { DEFAULT_LIMITS, type Limits } from './limits';
+import { serverLevelFor } from './content/index';
+import type { ServerLevelDef } from './content/types';
+import { resolveLimits, type LimitOverrides, type Limits } from './limits';
 import type { Connection } from './net/connection';
-import { ALL_VISIBLE, type InterestPolicy } from './net/interest';
+import type { CaptureSink } from './net/interest';
 import { SnapshotWriter } from './net/snapshot';
 import { TokenBucket } from './rate-limit';
+import type { EnvSystem as EnvApi, InterestSystem as InterestApi } from './systems/api';
 import { ArrestSystem } from './systems/arrest';
 import { CombatSystem } from './systems/combat';
+import { EnvSystem } from './systems/env';
+import { HideSystem } from './systems/hide';
+import { InteractSystem } from './systems/interact';
+import { InterestSystem } from './systems/interest';
 import { LifecycleSystem } from './systems/lifecycle';
 import { MovementSystem } from './systems/movement';
+import { ObjectsSystem } from './systems/objects';
+import { SoundSystem } from './systems/sound';
 import type { LeaveReason, System } from './systems/system';
 import { WantedSystem } from './systems/wanted';
-import { NullTelemetry, type TelemetrySink, type ViolationKind } from './telemetry';
+import {
+  NullTelemetry,
+  type StatName,
+  type TelemetrySink,
+  type ViolationKind,
+  type VisStatsRow,
+} from './telemetry';
+import { createVisibility } from './visibility/backend';
+import { loadPvs } from './visibility/pvs';
+import {
+  VIS_SLOTS,
+  createVisFrame,
+  type Pvs,
+  type VisFrame,
+  type VisibilityBackend,
+} from './visibility/types';
 import { Player } from './world/player';
 import { CryptoRandom, type RandomSource } from './world/random';
+import { fillVisFrame } from './world/visframe';
 import { World } from './world/world';
 
 type SessionPhase = 'pending' | 'active' | 'closed';
@@ -80,18 +106,38 @@ function fateOfKick(reason: KickReason): FigureFate {
   }
 }
 
+export interface SystemOptions {
+  /** Wetter und Tageszeit des Shards. Standard: klar und Tag. */
+  env?: Env;
+}
+
 /**
  * Feste Reihenfolge der Systeme pro Tick (ARCHITECTURE.md 2.3). movement läuft immer zuerst.
- * Neue Spielsysteme (combat, arrest, ...) werden hier eingetragen.
+ * Neue Spielsysteme werden hier eingetragen. interest steht am Ende und hat keinen eigenen
+ * Tick: net ruft interest.update() vor den Snapshots.
  */
-export function createSystems(): System[] {
+export function createSystems(options: SystemOptions = {}): System[] {
   return [
     new MovementSystem(),
     new LifecycleSystem(),
     new WantedSystem(),
     new CombatSystem(),
     new ArrestSystem(),
+    new EnvSystem(options.env),
+    new InteractSystem(),
+    new HideSystem(),
+    new ObjectsSystem(),
+    new SoundSystem(),
+    new InterestSystem(),
   ];
+}
+
+/** Verdichtete Zähler eines Shards seit dem letzten Abholen (siehe Shard.drainStats). */
+export interface ShardStats {
+  tick: number;
+  players: number;
+  counters: Partial<Record<StatName, number>>;
+  vis: VisStatsRow;
 }
 
 export interface ShardOptions {
@@ -102,8 +148,27 @@ export interface ShardOptions {
   telemetry?: TelemetrySink;
   /** Uhr in Millisekunden. Wird nur für Ticket-Ablauf und Latenzmessung benutzt. */
   now?: () => number;
-  limits?: Partial<Limits>;
-  interest?: InterestPolicy;
+  limits?: LimitOverrides;
+  /** Wetter und Tageszeit des Shards (M3: fest für die ganze Runde). Standard: klar und Tag. */
+  env?: Env;
+  /** Server-Daten des Levels (Container, Höhenlagen). Standard: die zum Level gehörenden. */
+  content?: ServerLevelDef;
+  /**
+   * Tabelle "welche Zelle kann welche sehen". Standard: "alles möglich" (OpenPvs). Der
+   * Produktionsserver lädt die gebackene Datei (server.ts).
+   */
+  pvs?: Pvs;
+  /**
+   * Sichtbarkeitsberechnung. Standard: die Berechnung im Haupt-Thread (deterministisch, für
+   * Tests). Der Produktionsserver übergibt die Fassung mit Worker. Der Shard gibt sie in
+   * shutdown() frei.
+   */
+  visibility?: VisibilityBackend;
+  /**
+   * Mitschnitt von Interest-Protokoll und gesendeten Bytes (pnpm fog:capture, Abnahmetests, ab
+   * M7 Replays). Ohne Angabe wird nichts mitgeschnitten.
+   */
+  capture?: CaptureSink;
   /** Zufallsquelle der Welt. Standard: kryptografisch. Tests setzen SeededRandom. */
   random?: RandomSource;
   /** Weitere Systeme nach den festen aus createSystems() (nur für Tests). */
@@ -147,6 +212,11 @@ export class Shard {
   private readonly ticksBehind: () => number;
   private readonly requireDiscordTickets: boolean;
   private readonly snapshots: SnapshotWriter;
+  private readonly interest: InterestApi;
+  private readonly env: EnvApi;
+  private readonly visFrame: VisFrame = createVisFrame();
+  /** Belegte Plätze der Sichtbarkeitsberechnung (Player.visSlot). */
+  private readonly usedSlots = new Uint8Array(VIS_SLOTS);
   /** Aktionsart -> zuständiges System. */
   private readonly actionRoutes = new Map<ActionKind, System>();
 
@@ -169,24 +239,37 @@ export class Shard {
     this.maxPlayers = options.maxPlayers;
     this.telemetry = options.telemetry ?? new NullTelemetry();
     this.now = options.now ?? Date.now;
-    this.limits = {
-      ...DEFAULT_LIMITS,
-      ...options.limits,
-      violationWeights: { ...DEFAULT_LIMITS.violationWeights, ...options.limits?.violationWeights },
-    };
+    this.limits = resolveLimits(options.limits);
     this.ticksBehind = options.ticksBehind ?? (() => 0);
     this.requireDiscordTickets = options.requireDiscordTickets ?? false;
-    if (this.maxPlayers > MAX_SNAPSHOT_ENTITIES + 1) {
-      throw new Error(`maxPlayers darf höchstens ${MAX_SNAPSHOT_ENTITIES + 1} sein`);
+    // Jede Figur braucht einen Platz in der Sichtbarkeitsberechnung.
+    if (this.maxPlayers > VIS_SLOTS) {
+      throw new Error(`maxPlayers darf höchstens ${VIS_SLOTS} sein`);
     }
+    const level = options.sim.level;
+    const content = options.content ?? serverLevelFor(level.id, level.killY);
+    const pvs = options.pvs ?? loadPvs({ level, content, file: null });
     this.world = new World({
       sim: options.sim,
       random: options.random ?? new CryptoRandom(),
       telemetry: this.telemetry,
       limits: this.limits,
       now: this.now,
+      content,
+      pvs,
+      visibility:
+        options.visibility ??
+        createVisibility({ mode: 'inline', sim: options.sim, pvs, limits: this.limits }),
+      ...(options.capture ? { capture: options.capture } : {}),
+      onViolation: (player, kind, weight, detail) => {
+        const session = this.sessionByPlayer.get(player.id);
+        if (session) this.addViolation(session, kind, weight, detail);
+      },
     });
-    const systems = [...createSystems(), ...(options.extraSystems ?? [])];
+    const systems = [
+      ...createSystems(options.env === undefined ? {} : { env: options.env }),
+      ...(options.extraSystems ?? []),
+    ];
     for (const system of systems) {
       for (const kind of system.actions ?? []) {
         if (this.actionRoutes.has(kind)) {
@@ -196,7 +279,9 @@ export class Shard {
       }
     }
     this.world.installSystems(systems);
-    this.snapshots = new SnapshotWriter(this.world, options.interest ?? ALL_VISIBLE);
+    this.interest = this.world.system<InterestApi>('interest');
+    this.env = this.world.system<EnvApi>('env');
+    this.snapshots = new SnapshotWriter(this.world);
   }
 
   get currentTick(): number {
@@ -377,6 +462,10 @@ export class Shard {
       instanceId: result.claims.iid ?? null,
       faction: side === 'police' ? Faction.Police : Faction.Crew,
       side,
+      // Die Party steht nur im signierten Ticket (wie die Seite). Team: gleiche Seite und
+      // gleiche Party ungleich 0.
+      party: result.claims.party ?? 0,
+      visSlot: this.allocateVisSlot(),
       device: message.device,
       spawnIndex,
       state: this.world.sim.spawnStateFor(side, spawnIndex),
@@ -423,10 +512,19 @@ export class Shard {
         yaw: player.yaw,
         faction: player.faction,
         resumed,
+        env: packEnv(this.env.current()),
         state: player.state,
       }),
     );
     this.telemetry.emit({ type: 'join', tick, uid: player.uid, playerId: player.id, resumed });
+  }
+
+  /** Kleinster freier Platz der Sichtbarkeitsberechnung. maxPlayers <= VIS_SLOTS sichert einen. */
+  private allocateVisSlot(): number {
+    const slot = this.usedSlots.indexOf(0);
+    if (slot < 0) throw new Error('Kein freier Platz in der Sichtbarkeitsberechnung');
+    this.usedSlots[slot] = 1;
+    return slot;
   }
 
   private allocatePlayerId(): number {
@@ -623,7 +721,22 @@ export class Shard {
     // 1. movement, 2. Spielsysteme in fester Reihenfolge (createSystems).
     for (const system of this.world.systems) system.tick?.(tick);
 
-    // 3. net: ein Snapshot pro Tick und Client (SNAPSHOT_RATE = TICK_RATE) und höchstens ein
+    // 3. net. Zuerst die Sichtbarkeit: Der Frame mit dem Stand nach allen Systemen geht an die
+    // Berechnung (der Haupt-Thread wartet nie auf sie), dann entscheidet interest aus den
+    // letzten fertigen Zeilen, wer in diesem Tick wen bekommt.
+    fillVisFrame(this.visFrame, this.world);
+    this.world.visibility.submit(this.visFrame);
+    this.interest.update(tick);
+    const capture = this.world.capture;
+    if (capture) {
+      for (const session of this.sessions.values()) {
+        if (session.phase === 'active' && session.player) {
+          capture.interest(tick, session.player, this.interest.view(session.player));
+        }
+      }
+    }
+
+    // Danach ein Snapshot pro Tick und Client (SNAPSHOT_RATE = TICK_RATE) und höchstens ein
     // Events-Paket. Ob ein Client etwas bekommt, entscheiden die Pause ohne Bestätigungen und
     // der Sendepuffer.
     const events = this.world.drainEvents();
@@ -722,8 +835,8 @@ export class Shard {
       session.player = null;
     }
     this.world.removePlayer(player);
+    this.usedSlots[player.visSlot] = 0;
     if (this.playersByUid.get(player.uid) === player) this.playersByUid.delete(player.uid);
-    for (const other of this.world.players.values()) other.known.delete(player.id);
     for (const system of this.world.systems) system.onLeave?.(player, reason);
     this.telemetry.emit({
       type: 'leave',
@@ -742,5 +855,20 @@ export class Shard {
     for (const player of [...this.world.players.values()]) {
       this.removeFigure(player, 'shutdown', 'shutdown');
     }
+    this.world.visibility.dispose();
+  }
+
+  /**
+   * Holt die Zähler seit dem letzten Aufruf ab und setzt sie zurück. Nie innerhalb eines Ticks
+   * aufrufen: server.ts tut es alle Limits.statsIntervalTicks zwischen zwei Ticks und gibt die
+   * Zeile an die Telemetrie (ab M7 nach ClickHouse).
+   */
+  drainStats(): ShardStats {
+    return {
+      tick: this.world.tick,
+      players: this.sessionByPlayer.size,
+      counters: this.world.stats.drain(),
+      vis: this.world.visibility.stats(),
+    };
   }
 }

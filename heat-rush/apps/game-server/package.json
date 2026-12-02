@@ -10,6 +10,7 @@
     "dev": "tsx watch --env-file-if-exists=../../.env src/main.ts",
     "start": "node --env-file-if-exists=../../.env dist/main.js",
     "build": "tsup",
+    "pvs:bake": "pnpm -w pvs:bake",
     "typecheck": "tsc --noEmit -p tsconfig.json"
   },
   "dependencies": {

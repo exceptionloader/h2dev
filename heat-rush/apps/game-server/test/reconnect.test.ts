@@ -1,4 +1,11 @@
-import { Button, Faction, KickReason, MOVE_AXIS_MAX, PlayerStatus } from '@heatrush/protocol';
+import {
+  Button,
+  EntityField,
+  Faction,
+  KickReason,
+  MOVE_AXIS_MAX,
+  PlayerStatus,
+} from '@heatrush/protocol';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { DEFAULT_LIMITS, MAX_HEALTH, type LifecycleSystem } from '../src/index';
 import { createHarness, type Harness } from './helpers';
@@ -36,7 +43,9 @@ describe('Reconnect (M2.md 3.1)', () => {
     expect(player.state.z).toBeCloseTo(standing.z, 6);
     expect(player.input).toMatchObject({ moveX: 0, moveZ: 0, buttons: 0, fresh: false });
     // Andere sehen die Figur weiter, und sie nimmt Schaden: Niemand flieht per Disconnect.
-    expect(viewer.lastSnapshot()!.entities.map((entity) => entity.id)).toEqual([player.id]);
+    expect(viewer.lastSnapshot()!.entities.map((entity) => entity.id)).toEqual([
+      h.handleOf(viewer, player),
+    ]);
     const life = h.system<LifecycleSystem>('lifecycle');
     life.breakProtection(player);
     expect(life.applyDamage(player, 30, h.player('2')).applied).toBe(30);
@@ -66,6 +75,7 @@ describe('Reconnect (M2.md 3.1)', () => {
     h.disconnect(first);
     h.ticks(300, () => h.input(viewer));
     const infosBefore = viewer.playerInfos().length;
+    const handleBefore = h.handleOf(viewer, player);
 
     const second = h.join('1');
     const welcome = second.welcome()!;
@@ -84,12 +94,18 @@ describe('Reconnect (M2.md 3.1)', () => {
       h.input(second, sprint);
       h.input(viewer);
     });
-    // Die neue Verbindung steuert die Figur und bekommt die Stammdaten der anderen neu.
+    // Die neue Verbindung steuert die Figur und bekommt die anderen Figuren neu, als volle
+    // Datensätze: Ihr Client hält noch nichts. Fremde haben dabei keine Stammdaten.
     expect(player.lastAppliedTick).toBe(h.shard.currentTick);
-    expect(second.playerInfos().map((info) => info.name)).toEqual(['2']);
+    expect(second.snapshots()[0]!.raw.entities.map((record) => record.mask)).toEqual([
+      EntityField.Full,
+    ]);
+    expect(second.lastSnapshot()!.entities).toHaveLength(1);
+    expect(second.playerInfos()).toEqual([]);
     expect(second.lastSnapshot()!.self.health).toBe(MAX_HEALTH - 35);
-    // Für die anderen ist es dieselbe Figur: keine neuen Stammdaten.
+    // Für die anderen ist es dieselbe Figur unter demselben Handle: keine neuen Stammdaten.
     expect(viewer.playerInfos()).toHaveLength(infosBefore);
+    expect(h.handleOf(viewer, player)).toBe(handleBefore);
   });
 
   it('übergibt auch eine tote Figur tot: Neu anmelden ist kein Respawn', () => {

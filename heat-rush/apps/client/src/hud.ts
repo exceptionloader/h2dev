@@ -21,8 +21,18 @@ import {
   statusSeconds,
   weaponFor,
 } from './hud-model';
-import { getLocale, msg, t, type Locale, type TextKey } from './i18n';
+import { getLocale, msg, t, tm, type Locale, type Message, type TextKey } from './i18n';
 import { icon, sideIcon } from './icons';
+import {
+  SECTOR_WIDTH,
+  SOUND_ICONS,
+  SOUND_KIND_KEYS,
+  SOUND_RANGE_KEYS,
+  sectorBearing,
+  teamStatusKey,
+  type MarkerPlace,
+  type SoundMark,
+} from './sense-model';
 
 /** Eigener Zustand ohne die Bewegungsdaten, so wie er vom Server kam. */
 export type SelfSummary = Omit<SelfState, 'state'>;
@@ -59,7 +69,7 @@ export interface HudStats {
   pitch: number;
   /** Lokal gewählter Waffen-Slot (der Server bestätigt ihn in self.slot). */
   slot: number;
-  /** Entität unter dem Fadenkreuz in Reichweite, 0 = keine. */
+  /** Ziel im Blick und in Reichweite (Handle, Team-Platz oder Objekt-ID), 0 = keins. */
   target: number;
   /** Kamera des letzten Frames, null ohne eigene Figur. */
   camera: CameraPose | null;
@@ -106,14 +116,39 @@ declare global {
       aim(yaw: number, pitch: number): void;
       /** Eine gehaltene Aktion drücken oder loslassen, wie über eine Taste. */
       hold(
-        action: 'fire' | 'moveForward' | 'aim' | 'reload' | 'surrender' | 'interact',
+        action:
+          'fire' | 'moveForward' | 'sprint' | 'aim' | 'reload' | 'surrender' | 'interact' | 'sneak',
         down: boolean,
       ): void;
       selectSlot(slot: number): void;
       /** Wiedereinstieg wie über den Knopf. */
       respawn(): void;
+      /** Sinne und Interaktion (M3): was Ring, Marker, Hinweis und Liste gerade zeigen. */
+      getSense(): SenseDebug;
     };
   }
+}
+
+/** Anzeige der Sinne für automatisierte Tests. Enthält nur, was auch auf dem Bildschirm steht. */
+export interface SenseDebug {
+  /** Geräusche auf dem Ring: Art, Sektor (Welt) und Entfernungsstufe, wie vom Server gemeldet. */
+  sounds: { kind: number; sector: number; range: number }[];
+  /** Gezeigte Team-Marker (Team-Plätze). */
+  teamMarkers: number[];
+  /** Hinweis am Ziel als Text, null ohne Ziel. */
+  hint: string | null;
+  /** Fortschritt der eigenen Interaktion 0 bis 1, null ohne. */
+  progress: number | null;
+  hidden: boolean;
+  sneaking: boolean;
+  /** Zeilen der Container-Liste, null wenn sie zu ist. */
+  container: string[] | null;
+  /** Angeforderte Töne nach Art (SoundKind). */
+  tones: Record<number, number>;
+  /** Dargestellte Türen (offen), Container und fremde Figuren. */
+  doorsOpen: number;
+  containers: number;
+  figures: number;
 }
 
 const STATE_KEYS: Record<HudStats['status'], TextKey> = {
@@ -162,6 +197,11 @@ export function collectStats(client: GameClient | null, fps: number, extra: Stat
           reserve: self.reserve,
           burst: self.burst,
           flags: self.flags,
+          activity: self.activity,
+          activityLeft: self.activityLeft,
+          activityTarget: self.activityTarget,
+          hideSpot: self.hideSpot,
+          hidePhase: self.hidePhase,
         }
       : null,
     side: sideOf(client?.faction ?? null),
@@ -232,8 +272,15 @@ export interface HudFrame {
   side: Side | null;
   /** Lokal gewählter Waffen-Slot (für die Markierung in der Waffenliste). */
   selectedSlot: number;
-  /** Name der Figur unter dem Fadenkreuz in Reichweite, null ohne Ziel. */
-  targetName: string | null;
+  /** Was im Blick und in Reichweite ist (Name eines Teammitglieds, sonst was man sieht). */
+  targetName: Message | string | null;
+  /**
+   * Was die Taste "interagieren" hier tut. key ist die Beschriftung der Taste (null mit
+   * Touch-Bedienung: Dort trägt der Knopf den Hinweis).
+   */
+  hint: { key: Message | string | null; action: Message } | null;
+  /** Eigene Figur sitzt im Versteck: kein Fadenkreuz, die Welt nur durch den Schlitz. */
+  hidden: boolean;
   /** Schussbahn von der Mündung zum Zielpunkt blockiert (der Schuss träfe die Deckung). */
   blocked: boolean;
   fovY: number;
@@ -283,6 +330,10 @@ export class Hud {
   private readonly target = el('div', 'hud-target');
   private readonly targetText: TextCell;
   private readonly blockedLabel = el('div', 'hud-blocked');
+  private readonly hint = el('div', 'hud-hint');
+  private readonly hintKey = el('kbd', 'hud-hint-key');
+  private readonly hintKeyText: TextCell;
+  private readonly hintText: TextCell;
 
   private lastRefreshMs = -Infinity;
   private shownSide: Side | null | undefined;
@@ -349,6 +400,11 @@ export class Hud {
     // Nicht nur Form und Farbe: Eine blockierte Schussbahn steht auch als Text da.
     bindText(this.blockedLabel, msg('combat.blocked'));
     this.blockedLabel.hidden = true;
+    const hintText = el('span');
+    this.hint.append(this.hintKey, hintText);
+    this.hintKeyText = new TextCell(this.hintKey);
+    this.hintText = new TextCell(hintText);
+    this.hint.hidden = true;
 
     this.root.append(
       vitals,
@@ -359,6 +415,7 @@ export class Hud {
       this.crosshair,
       this.target,
       this.blockedLabel,
+      this.hint,
     );
     this.root.hidden = true;
   }
@@ -430,14 +487,26 @@ export class Hud {
       this.shownGap = gap;
       this.crosshair.style.setProperty('--gap', `${gap}px`);
     }
-    this.crosshair.hidden = !alive;
-    const blocked = alive && frame.blocked;
+    this.crosshair.hidden = !alive || frame.hidden;
+    const blocked = alive && !frame.hidden && frame.blocked;
     this.crosshair.classList.toggle('blocked', blocked);
     this.blockedLabel.hidden = !blocked;
     const hasTarget = frame.targetName !== null && alive;
     this.crosshair.classList.toggle('on-target', hasTarget);
     this.target.hidden = !hasTarget;
-    this.targetText.set(hasTarget ? t('hud.target', { name: frame.targetName ?? '' }) : '');
+    const name = frame.targetName ?? '';
+    this.targetText.set(
+      hasTarget ? t('hud.target', { name: typeof name === 'string' ? name : tm(name) }) : '',
+    );
+    // Hinweis am Ziel: Taste und was sie hier tut. Im Versteck heißt sie "verlassen".
+    const hint = alive ? frame.hint : null;
+    this.hint.hidden = hint === null;
+    if (hint) {
+      const key = hint.key;
+      this.hintKey.hidden = key === null;
+      this.hintKeyText.set(key === null ? '' : typeof key === 'string' ? key : tm(key));
+      this.hintText.set(tm(hint.action));
+    }
   }
 
   private showSide(side: Side | null): void {
@@ -457,5 +526,185 @@ export class Hud {
       });
       this.slots.append(entry);
     });
+  }
+}
+
+/** Ein Teammitglied für den Marker: Platz im Bild, Name, Entfernung und Status. */
+export interface TeamMark {
+  /** Team-Platz 1 bis 15. */
+  readonly slot: number;
+  /** Spielname, undefined solange der Server ihn noch nicht genannt hat. */
+  readonly name: string | undefined;
+  readonly place: MarkerPlace;
+  readonly meters: number;
+  readonly status: PlayerStatus;
+}
+
+export interface SenseFrame {
+  /** Blickrichtung der Kamera in Protokoll-Einheiten (dreht den Geräusch-Ring mit). */
+  readonly cameraYaw: number;
+  readonly sounds: readonly { mark: SoundMark; alpha: number }[];
+  readonly team: readonly TeamMark[];
+  /** Eigene Figur sitzt im Versteck: Blende mit Sehschlitz und Hinweis. */
+  readonly hidden: boolean;
+}
+
+interface SoundElement {
+  readonly root: HTMLElement;
+  readonly badge: HTMLElement;
+  readonly kind: TextCell;
+  readonly range: TextCell;
+  shownIcon: number;
+}
+
+interface TeamElement {
+  readonly root: HTMLElement;
+  readonly arrow: HTMLElement;
+  readonly name: TextCell;
+  readonly distance: TextCell;
+  readonly status: TextCell;
+  readonly statusElement: HTMLElement;
+}
+
+/**
+ * Anzeige der Sinne (M3): Geräusch-Ring um die Bildmitte, Marker der Teammitglieder und die
+ * Blende im Versteck.
+ *
+ * Der Ring zeigt genau das, was der Server zu einem Geräusch nennt: Art, Sektor (22,5° breit)
+ * und Entfernungsstufe. Ein Bogen deckt den ganzen Sektor ab, nie einen Punkt darin. Jede Art
+ * hat ein eigenes Symbol und ihren Namen, die Stufe steht als Wort da: Nichts hängt allein an
+ * der Farbe. Namen der Teammitglieder kommen von anderen Spielern und werden nur als Text gesetzt.
+ */
+export class SenseHud {
+  private readonly ring = el('div', 'sound-ring');
+  private readonly sounds: SoundElement[] = [];
+  private readonly top = byId('hud-top');
+  private readonly teamLayer = el('div', 'team-layer');
+  private readonly team: TeamElement[] = [];
+  private readonly slit = el('div', 'slit-view');
+  private shownSounds: SoundMark[] = [];
+  private shownTeam: number[] = [];
+
+  constructor() {
+    this.ring.setAttribute('role', 'status');
+    this.ring.style.setProperty('--sector', `${SECTOR_WIDTH.toFixed(4)}rad`);
+    byId('hud').append(this.ring);
+    this.top.append(this.teamLayer);
+    const slitText = el('p', 'slit-text');
+    bindText(slitText, msg('hide.hidden'));
+    this.slit.append(el('i', 'slit-top'), el('i', 'slit-bottom'), slitText);
+    this.slit.hidden = true;
+    // Unter der Anzeige, über dem Bild: Die Blende gehört zur Welt, nicht zu den Werten.
+    byId('hud').prepend(this.slit);
+    this.top.hidden = true;
+  }
+
+  /** frame = null: nicht im Spiel, alles verschwindet. */
+  update(frame: SenseFrame | null): void {
+    if (this.top.hidden !== (frame === null)) this.top.hidden = frame === null;
+    if (frame === null) {
+      this.shownSounds = [];
+      this.shownTeam = [];
+      for (const element of this.sounds) element.root.hidden = true;
+      for (const element of this.team) element.root.hidden = true;
+      this.slit.hidden = true;
+      return;
+    }
+    if (this.slit.hidden === frame.hidden) this.slit.hidden = !frame.hidden;
+    this.updateSounds(frame);
+    this.updateTeam(frame.team);
+  }
+
+  /** Für den Browser-Test: was gerade zu sehen ist. */
+  get visible(): Pick<SenseDebug, 'sounds' | 'teamMarkers'> {
+    return {
+      sounds: this.shownSounds.map(({ kind, sector, range }) => ({ kind, sector, range })),
+      teamMarkers: [...this.shownTeam],
+    };
+  }
+
+  private updateSounds(frame: SenseFrame): void {
+    const visible = frame.sounds;
+    while (this.sounds.length < visible.length) this.sounds.push(this.createSound());
+    this.shownSounds = visible.map((entry) => entry.mark);
+    this.sounds.forEach((element, index) => {
+      const entry = visible[index];
+      element.root.hidden = entry === undefined;
+      if (!entry) return;
+      const { mark } = entry;
+      // Nur die Mitte des Sektors relativ zum Blick. Der Bogen ist so breit wie der Sektor.
+      const bearing = sectorBearing(mark.sector, frame.cameraYaw);
+      element.root.style.transform = `rotate(${bearing.toFixed(3)}rad)`;
+      element.badge.style.transform = `translateX(-50%) rotate(${(-bearing).toFixed(3)}rad)`;
+      element.root.style.opacity = (0.35 + 0.65 * entry.alpha).toFixed(2);
+      element.root.dataset.volume = String(mark.volume);
+      element.root.dataset.range = String(mark.range);
+      if (element.shownIcon !== mark.kind) {
+        element.shownIcon = mark.kind;
+        element.badge.querySelector('svg')?.remove();
+        element.badge.prepend(icon(SOUND_ICONS[mark.kind]));
+      }
+      element.kind.set(t(SOUND_KIND_KEYS[mark.kind]));
+      element.range.set(t(SOUND_RANGE_KEYS[mark.range]));
+    });
+  }
+
+  private createSound(): SoundElement {
+    const root = el('div', 'sound-mark');
+    const badge = el('div', 'sound-badge');
+    const kind = el('span', 'sound-kind');
+    const range = el('span', 'sound-range');
+    badge.append(kind, range);
+    root.append(el('i', 'sound-arc'), badge);
+    this.ring.append(root);
+    return {
+      root,
+      badge,
+      kind: new TextCell(kind),
+      range: new TextCell(range),
+      shownIcon: 0,
+    };
+  }
+
+  private updateTeam(marks: readonly TeamMark[]): void {
+    while (this.team.length < marks.length) this.team.push(this.createTeam());
+    this.shownTeam = marks.map((mark) => mark.slot);
+    this.team.forEach((element, index) => {
+      const mark = marks[index];
+      element.root.hidden = mark === undefined;
+      if (!mark) return;
+      const { place } = mark;
+      element.root.style.left = `${((place.x + 1) * 50).toFixed(2)}%`;
+      element.root.style.top = `${((1 - place.y) * 50).toFixed(2)}%`;
+      // Am Bildrand zeigt ein Pfeil, wohin man sich drehen muss.
+      element.arrow.hidden = place.inside;
+      if (!place.inside) element.arrow.style.transform = `rotate(${place.angle.toFixed(3)}rad)`;
+      element.name.set(mark.name ?? t('team.marker'));
+      element.distance.set(t('team.distance', { meters: Math.round(mark.meters) }));
+      const status = teamStatusKey(mark.status);
+      element.statusElement.hidden = status === null;
+      element.status.set(status === null ? '' : t(status));
+      element.root.dataset.status = String(mark.status);
+    });
+  }
+
+  private createTeam(): TeamElement {
+    const root = el('div', 'team-marker');
+    const arrow = el('i', 'team-arrow');
+    const name = el('span', 'team-name');
+    const distance = el('span', 'team-distance');
+    const status = el('span', 'team-status');
+    const text = el('div', 'team-text');
+    text.append(name, distance, status);
+    root.append(arrow, icon('team'), text);
+    this.teamLayer.append(root);
+    return {
+      root,
+      arrow,
+      name: new TextCell(name),
+      distance: new TextCell(distance),
+      status: new TextCell(status),
+      statusElement: status,
+    };
   }
 }

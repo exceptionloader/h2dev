@@ -1,3 +1,4 @@
+import { Weather, type Env } from '@heatrush/protocol';
 import { MIN_SECRET_LENGTH } from '@heatrush/session';
 
 export interface GameServerConfig {
@@ -20,6 +21,36 @@ export interface GameServerConfig {
    * eigene Zeilen nach stdout, getrennt von der Telemetrie an ihrem Typ heatrush-shot-v1.
    */
   shotLogFile?: string;
+  /**
+   * Gebackene Sichtbarkeits-Tabelle des Levels (apps/game-server/data/<levelId>.pvs). null: die
+   * Tabelle "alles möglich", nur für Entwicklung und Tests (PVS=off). In Produktion ist die
+   * Datei Pflicht, und passt sie nicht zum Level, startet der Server nicht. Ohne Angabe null.
+   */
+  pvsFile?: string | null;
+  /**
+   * Sichtbarkeit in einem eigenen Worker rechnen. In Produktion immer an: Ohne Worker startet
+   * der Server dort nicht. Ohne Angabe aus (Berechnung im Haupt-Thread, für Tests).
+   */
+  visibilityWorker?: boolean;
+  /** Wetter und Tageszeit des Shards, fest für die ganze Runde (M3). Ohne Angabe klar und Tag. */
+  env?: Env;
+}
+
+/** Spieler pro Shard ohne Angabe von MAX_PLAYERS (docs/M3.md, Entscheidung M3-7). */
+export const DEFAULT_MAX_PLAYERS = 48;
+
+const WEATHERS: Readonly<Record<string, Weather>> = {
+  clear: Weather.Clear,
+  rain: Weather.Rain,
+  fog: Weather.Fog,
+};
+
+function switchFromEnv(env: NodeJS.ProcessEnv, name: string, fallback: boolean): boolean {
+  const raw = (env[name] ?? '').trim().toLowerCase();
+  if (raw === '') return fallback;
+  if (raw === 'on' || raw === '1') return true;
+  if (raw === 'off' || raw === '0') return false;
+  throw new Error(`${name} muss "on" oder "off" sein`);
 }
 
 /** Erlaubte Werte für NODE_ENV. Alles andere ist ein Tippfehler und bricht den Start ab. */
@@ -94,15 +125,46 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): GameServerConf
     allowedOrigins = null;
   }
 
+  const levelId = intFromEnv(env, 'LEVEL_ID', 1, 0, 65535);
+
+  // Sichtbarkeit: In Produktion gelten gebackene Tabelle und Worker, ohne Ausnahme. Ein
+  // Produktionsserver, der "alles möglich" rechnete, hätte kein Fog-of-War.
+  const pvsRaw = (env.PVS ?? '').trim();
+  let pvsFile: string | null;
+  if (pvsRaw.toLowerCase() === 'off') {
+    if (production) throw new Error('PVS=off ist in Produktion nicht erlaubt');
+    pvsFile = null;
+  } else if (pvsRaw.length > 0) {
+    pvsFile = pvsRaw;
+  } else {
+    pvsFile = production ? `data/${levelId}.pvs` : null;
+  }
+  const visibilityWorker = switchFromEnv(env, 'VIS_WORKER', production);
+  if (production && !visibilityWorker) {
+    throw new Error('VIS_WORKER=off ist in Produktion nicht erlaubt');
+  }
+
+  const weatherRaw = (env.ENV_WEATHER ?? 'clear').trim().toLowerCase();
+  const weather = WEATHERS[weatherRaw];
+  if (weather === undefined) {
+    throw new Error('ENV_WEATHER muss clear, rain oder fog sein');
+  }
+
   return {
     host: env.GAME_HOST ?? '0.0.0.0',
     port: intFromEnv(env, 'GAME_PORT', 3002, 0, 65535),
     path: env.GAME_WS_PATH ?? '/ws',
     sessionSecret,
-    maxPlayers: intFromEnv(env, 'MAX_PLAYERS', 80, 1, 256),
-    levelId: intFromEnv(env, 'LEVEL_ID', 1, 0, 65535),
+    // Jede Figur braucht einen Platz in der Sichtbarkeitsberechnung (höchstens 128). Standard
+    // 48: Mit 80 Figuren im dichtesten Bereich hält das Zeit-Budget der Sichtbarkeit nicht
+    // (Messbericht in docs/M3.md, Entscheidung M3-7). Mehr nur nach neuer Messung.
+    maxPlayers: intFromEnv(env, 'MAX_PLAYERS', DEFAULT_MAX_PLAYERS, 1, 128),
+    levelId,
     allowedOrigins,
     requireDiscordTickets: production,
     ...(env.SHOT_LOG ? { shotLogFile: env.SHOT_LOG } : {}),
+    pvsFile,
+    visibilityWorker,
+    env: { weather, night: switchFromEnv(env, 'ENV_NIGHT', false) },
   };
 }

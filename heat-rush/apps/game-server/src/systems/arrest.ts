@@ -1,15 +1,27 @@
 import type { Side } from '@heatrush/content';
 import {
+  Activity,
   ArrestKind,
   Button,
   EventType,
   Faction,
+  FeedKind,
   PlayerStatus,
   TICK_RATE,
 } from '@heatrush/protocol';
 import { headPosition, type Vec3 } from '@heatrush/sim';
 import type { Player } from '../world/player';
 import type { World } from '../world/world';
+import {
+  isPlayerTarget,
+  type HideSystem,
+  type InteractDenied,
+  type InteractStart,
+  type InteractSystem,
+  type InteractTarget,
+  type InterestSystem,
+  type MovementApi,
+} from './api';
 import { JAIL_TICKS, type LifecycleSystem } from './lifecycle';
 import type { System } from './system';
 import type { WantedSystem } from './wanted';
@@ -33,13 +45,18 @@ export const CUFFED_TICKS = TICK_RATE;
 /** Seite, an deren Spawn die Zelle liegt (Platzhalter bis zur Wache in M5). */
 const JAIL_SIDE: Side = 'police';
 
+/** Handschellen als Interaktion: Dauer und Reichweite gelten über die ganze Zeit. */
+const CUFFS: InteractStart = Object.freeze({
+  ticks: CUFF_HOLD_TICKS,
+  activity: Activity.Cuff,
+  range: CUFF_RANGE,
+});
+const DENIED_STATE: InteractDenied = Object.freeze({ denied: 'state' });
+const DENIED_TARGET: InteractDenied = Object.freeze({ denied: 'target' });
+
 export interface ArrestState {
   /** Räuber: Ticks in Folge, in denen Surrender gültig gehalten wurde. */
   surrenderHeld: number;
-  /** Polizist: Ziel der laufenden Handschellen (Shard-ID, 0 = keins). */
-  cuffTarget: number;
-  /** Polizist: Ticks in Folge, in denen Interact gültig auf cuffTarget gehalten wurde. */
-  cuffHeld: number;
   /** Verdächtiger: Grund der laufenden Verhaftung (gilt für die Zellenzeit), sonst 0. */
   arrestKind: ArrestKind | 0;
   /**
@@ -56,7 +73,7 @@ declare module '../world/player' {
 }
 
 function freshState(): ArrestState {
-  return { surrenderHeld: 0, cuffTarget: 0, cuffHeld: 0, arrestKind: 0, arrestedBy: 0 };
+  return { surrenderHeld: 0, arrestKind: 0, arrestedBy: 0 };
 }
 
 function distanceSq(a: Vec3, b: Vec3): number {
@@ -73,12 +90,20 @@ function distanceSq(a: Vec3, b: Vec3): number {
  *
  * Ablauf: Alive -> (2 s Surrender) -> Surrendered -> (15 s oder Handschellen) -> Cuffed ->
  * (1 s) -> Jailed -> lifecycle.respawn. Aus Stunned führen Handschellen ebenso nach Cuffed.
+ *
+ * Seit M3 laufen Handschellen über das System interact (Ziel "player"): Es prüft Tastendruck,
+ * Übertragung des Ziels, Reichweite, Sicht und Stillstand in jedem Tick. arrest steuert bei,
+ * wer wem Handschellen anlegen darf, und führt die Verhaftung aus.
  */
 export class ArrestSystem implements System {
   readonly name = 'arrest';
   private world!: World;
   private life!: LifecycleSystem;
   private wanted!: WantedSystem;
+  private interest!: InterestSystem;
+  private interact!: InteractSystem;
+  private hide!: HideSystem;
+  private movement!: MovementApi;
   private jailSpawns = 0;
   private nextJailSpawn = 0;
 
@@ -86,6 +111,14 @@ export class ArrestSystem implements System {
     this.world = world;
     this.life = world.system<LifecycleSystem>('lifecycle');
     this.wanted = world.system<WantedSystem>('wanted');
+    this.interest = world.system<InterestSystem>('interest');
+    this.interact = world.system<InteractSystem>('interact');
+    this.hide = world.system<HideSystem>('hide');
+    this.movement = world.system<MovementApi>('movement');
+    this.interact.register('player', {
+      begin: (officer, target) => this.mayCuff(officer, target),
+      complete: (officer, target) => this.finishCuffs(officer, target),
+    });
     for (const spawn of world.level.spawns) if (spawn.side === JAIL_SIDE) this.jailSpawns++;
   }
 
@@ -103,11 +136,6 @@ export class ArrestSystem implements System {
 
   tick(): void {
     const players = this.world.players;
-    // Handschellen zuerst: Wer im selben Tick fertig wird, in dem die 15 Sekunden ablaufen,
-    // bekommt die Verhaftung, nicht der Server.
-    for (const officer of players.values()) {
-      if (officer.faction === Faction.Police) this.updateCuffs(officer);
-    }
     for (const player of players.values()) {
       const life = player.comp.life;
       switch (life.status) {
@@ -122,7 +150,10 @@ export class ArrestSystem implements System {
           }
           break;
         case PlayerStatus.Surrendered:
-          if (life.statusTicks === 0) {
+          // Handschellen zuerst: Wer im selben Tick fertig wird, in dem die 15 Sekunden
+          // ablaufen, bekommt die Verhaftung, nicht der Server. interact läuft nach arrest,
+          // deshalb wartet der Server diesen einen Tick ab.
+          if (life.statusTicks === 0 && !this.cuffsFinishing(player)) {
             this.arrest(player, this.nearestOfficerInSight(player, Number.POSITIVE_INFINITY));
           }
           break;
@@ -150,7 +181,8 @@ export class ArrestSystem implements System {
     const candidates: { officer: Player; distSq: number }[] = [];
     for (const officer of this.world.players.values()) {
       if (officer.faction !== Faction.Police || !officer.connected) continue;
-      if (!this.life.isAlive(officer)) continue;
+      // Wer nicht Teil der Welt ist (Versteck), sieht hier niemanden.
+      if (!this.life.isAlive(officer) || officer.detached) continue;
       const distSq = distanceSq(head, headPosition(officer.state));
       if (distSq <= rangeSq) candidates.push({ officer, distSq });
     }
@@ -195,6 +227,9 @@ export class ArrestSystem implements System {
     if ((buttons & Button.Fire) !== 0) return false;
     if (player.faction !== Faction.Crew) return false;
     if (this.wanted.heatOf(player) < 1) return false;
+    // Ergeben macht unverwundbar: Aus einem Versteck heraus oder beim Verlassen geht das nicht
+    // (Prompt 8.4 Regel 1).
+    if (!this.interact.canAct(player)) return false;
     return this.nearestOfficerInSight(player) !== null;
   }
 
@@ -203,61 +238,57 @@ export class ArrestSystem implements System {
   // -------------------------------------------------------------------------
 
   /**
-   * Zählt, solange der Polizist Interact gültig auf dasselbe Ziel hält. Reichweite, Sicht und
-   * Zustand gelten über die ganze Dauer (Prompt 8.5): Jede Lücke beginnt von vorn.
+   * Darf dieser Polizist diesem Ziel jetzt Handschellen anlegen? interact fragt beim Beginn und
+   * danach in jedem Tick: Rolle und Zustand des Ziels gelten über die ganze Dauer (Prompt 8.5).
+   * Übertragung des Ziels, Reichweite, Sicht und der eigene Status prüft interact. Ändert nichts.
    */
-  private updateCuffs(officer: Player): void {
-    const state = officer.comp.arrest;
-    const suspect = this.cuffableTarget(officer);
-    if (!suspect) {
-      state.cuffTarget = 0;
-      state.cuffHeld = 0;
-      return;
-    }
-    if (state.cuffTarget !== suspect.id) {
-      state.cuffTarget = suspect.id;
-      state.cuffHeld = 0;
-    }
-    state.cuffHeld++;
-    if (state.cuffHeld < CUFF_HOLD_TICKS) return;
-    state.cuffTarget = 0;
-    state.cuffHeld = 0;
-    this.arrest(suspect, officer);
+  private mayCuff(officer: Player, target: InteractTarget): InteractStart | InteractDenied {
+    if (!isPlayerTarget(target) || target === officer) return DENIED_TARGET;
+    // Rolle nur aus dem Ticket, nie aus der Nachricht.
+    if (officer.faction !== Faction.Police || target.faction !== Faction.Crew) return DENIED_STATE;
+    const status = this.life.statusOf(target);
+    if (status !== PlayerStatus.Stunned && status !== PlayerStatus.Surrendered) return DENIED_STATE;
+    return CUFFS;
   }
 
-  /** Das Ziel, dem dieser Polizist gerade gültig Handschellen anlegt, sonst null. */
-  private cuffableTarget(officer: Player): Player | null {
-    const input = officer.input;
-    if ((input.buttons & Button.Interact) === 0) return null;
-    // Rolle nur aus dem Ticket, nie aus der Nachricht.
-    if (officer.faction !== Faction.Police || !this.life.isAlive(officer)) return null;
-    const id = input.target;
-    if (id === 0 || id === officer.id) return null;
-    const suspect = this.world.players.get(id);
-    if (!suspect || suspect.faction !== Faction.Crew) return null;
-    const status = this.life.statusOf(suspect);
-    if (status !== PlayerStatus.Stunned && status !== PlayerStatus.Surrendered) return null;
-    // Nur ein Ziel, das dem Polizisten übertragen wurde (Prompt 8.5). Ab M3 entscheidet das
-    // Fog-of-War, in M2 sieht jeder jeden.
-    if (!officer.known.has(suspect.id)) return null;
-    if (distanceSq(officer.state, suspect.state) > CUFF_RANGE * CUFF_RANGE) return null;
-    if (!this.clearSight(headPosition(officer.state), headPosition(suspect.state))) return null;
-    return suspect;
+  /** Die 2 Sekunden sind um, alle Prüfungen haben in jedem Tick gegolten. */
+  private finishCuffs(officer: Player, target: InteractTarget): void {
+    // Zwei Polizisten können im selben Tick fertig werden: Nur der erste verhaftet.
+    if (!isPlayerTarget(target) || 'denied' in this.mayCuff(officer, target)) return;
+    if (!this.arrest(target, officer)) return;
+    // Handschellen sind eine Wirkung: Der Polizist bleibt dem Verdächtigen 3 Sekunden
+    // übertragen und kommt so lange in kein Versteck (Prompt 8.4 Regel 1).
+    this.interact.markEffect(officer);
+    this.interest.force(target, officer, this.world.limits.fog.forceTicks);
+  }
+
+  /** Legt gerade ein Polizist diesem Verdächtigen Handschellen an und wird in diesem Tick fertig? */
+  private cuffsFinishing(suspect: Player): boolean {
+    for (const officer of this.world.players.values()) {
+      const interact = officer.comp.interact;
+      if (interact.target === suspect && interact.ticksLeft <= 1) return true;
+    }
+    return false;
   }
 
   // -------------------------------------------------------------------------
   // Verhaftung und Zelle
   // -------------------------------------------------------------------------
 
-  /** Fesselt den Verdächtigen und meldet die Verhaftung den Zeugen. */
-  private arrest(suspect: Player, officer: Player | null): void {
+  /**
+   * Fesselt den Verdächtigen und meldet die Verhaftung den Zeugen. Liefert false, wenn der
+   * Status des Verdächtigen das nicht zulässt.
+   */
+  private arrest(suspect: Player, officer: Player | null): boolean {
     const kind =
       this.life.statusOf(suspect) === PlayerStatus.Surrendered
         ? ArrestKind.Surrender
         : ArrestKind.Taser;
+    // Eine Verhaftung beendet jedes Versteck (Prompt 8.2).
+    this.hide.forceLeave(suspect, 'arrest');
     // lifecycle merkt sich die Art schon jetzt: Verlässt die Figur gefesselt die Welt (Rauswurf),
     // stellt es die Zelle dieser Verhaftung wieder her.
-    if (!this.life.setStatus(suspect, PlayerStatus.Cuffed, CUFFED_TICKS, kind)) return;
+    if (!this.life.setStatus(suspect, PlayerStatus.Cuffed, CUFFED_TICKS, kind)) return false;
     const state = suspect.comp.arrest;
     state.arrestKind = kind;
     state.arrestedBy = officer?.id ?? 0;
@@ -275,6 +306,9 @@ export class ArrestSystem implements System {
       event: { type: EventType.Arrested, suspect: suspect.id, kind },
       to: { kind: 'witnesses', of: [suspect.id] },
     });
+    // Namen nur an die Beteiligten und ihr Team, ohne Ort.
+    this.life.feed(FeedKind.Arrested, officer, suspect);
+    return true;
   }
 
   private jail(suspect: Player): void {
@@ -284,16 +318,16 @@ export class ArrestSystem implements System {
   }
 
   /**
-   * Platzhalter für die Zelle: die Figur steht eingefroren und unverwundbar (lifecycle) am
-   * Spawn der Polizei. Nach der Zellenzeit setzt lifecycle.respawn sie an einen Crew-Spawn.
+   * Platzhalter für die Zelle: die Figur wird am Spawn der Polizei geführt, ist aber nicht Teil
+   * der Welt (movement.detach): nicht treffbar, niemandem übertragen, ohne Wirkung. Nach der
+   * Zellenzeit stellt lifecycle.respawn sie an einen Crew-Spawn.
    */
   private moveToJail(player: Player): void {
     // TODO(HR) M5: echte Zelle in der Polizeiwache statt eines Spawns der Polizei.
     const n = this.jailSpawns > 0 ? this.nextJailSpawn++ % this.jailSpawns : 0;
-    player.state = this.world.sim.spawnStateFor(JAIL_SIDE, n);
+    this.movement.detach(player, this.world.sim.spawnStateFor(JAIL_SIDE, n));
     player.yaw = this.world.sim.spawnYawFor(JAIL_SIDE, n);
     player.pitch = 0;
-    player.lastInput = { ...player.lastInput, moveX: 0, moveZ: 0, buttons: 0 };
     const life = player.comp.life;
     this.world.telemetry.emit({
       type: 'jail',

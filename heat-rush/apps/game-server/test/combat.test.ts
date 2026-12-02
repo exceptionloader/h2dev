@@ -1,13 +1,15 @@
 import { MemoryShotSink, SHOT_ANGLE_HISTORY, isValidShotRecord } from '@heatrush/anticheat';
-import { GRAYBOX_LEVEL, type LevelDef } from '@heatrush/content';
+import { GRAYBOX_LEVEL, defaultOutfit, type LevelDef } from '@heatrush/content';
 import {
   Button,
   EventType,
   Faction,
+  ID_SELF,
   PlayerStatus,
   SelfFlag,
   ShotImpact,
   WEAPON_SLOTS,
+  isHandle,
   unpackLook,
   type ServerEvent,
 } from '@heatrush/protocol';
@@ -266,8 +268,16 @@ describe('Waffen, Munition und Nachladen', () => {
     // Nach der Erholzeit beginnt der Feuerstoß neu.
     a.run(WEAPONS[WeaponId.Smg].recoilRecoveryTicks + 1);
     expect(shooter.conn.lastSnapshot()!.self.burst).toBe(0);
-    const seen = witness.conn.lastSnapshot()!.entities.find((e) => e.id === shooter.player.id)!;
-    expect(unpackLook(seen.look)).toEqual({ slot: 1, faction: Faction.Crew });
+    // Andere sehen die Waffe in der Hand und das Outfit. Slot und Seite sind keine Felder mehr.
+    const seen = a.h.seen(witness.conn, shooter.player)!;
+    expect(unpackLook(seen.look)).toEqual({
+      weapon: WeaponId.Smg,
+      outfit: defaultOutfit('crew'),
+      loot: 0,
+      hot: false,
+      heat: 0,
+    });
+    expect(seen.weapon).toBe(LOADOUTS.crew[1]);
   });
 });
 
@@ -304,12 +314,17 @@ describe('Treffer und Ereignisse', () => {
     a.fireOnce(shooter.conn, aim(HEAD));
     const shot = eventsOf(shooter.conn, EventType.Shot);
     expect(shot).toHaveLength(1);
+    // Der Schütze selbst steht als ID_SELF im Ereignis, beim Zeugen unter dessen Handle.
     expect(shot[0]).toMatchObject({
-      shooter: shooter.player.id,
+      shooter: ID_SELF,
       weapon: WeaponId.Rifle,
       impact: ShotImpact.Character,
     });
-    expect(eventsOf(witness.conn, EventType.Shot)).toEqual(shot);
+    const shooterHandle = a.h.handleOf(witness.conn, shooter.player);
+    expect(isHandle(shooterHandle)).toBe(true);
+    expect(eventsOf(witness.conn, EventType.Shot)).toEqual([
+      { ...shot[0], shooter: shooterHandle },
+    ]);
     // Das Gewehr tötet mit einem Kopftreffer.
     expect(eventsOf(shooter.conn, EventType.HitConfirm)).toEqual([
       { type: EventType.HitConfirm, zone: HitZone.Head, lethal: true },
@@ -328,9 +343,10 @@ describe('Treffer und Ereignisse', () => {
     expect(eventsOf(witness.conn, EventType.Damage)).toHaveLength(0);
     expect(eventsOf(shooter.conn, EventType.Damage)).toHaveLength(0);
     expect(target.player.comp.life.status).toBe(PlayerStatus.Dead);
-    expect(eventsOf(shooter.conn, EventType.Died)).toEqual([
-      { type: EventType.Died, victim: target.player.id },
-    ]);
+    const died = eventsOf(shooter.conn, EventType.Died);
+    expect(died).toHaveLength(1);
+    expect(a.h.playerByHandle(shooter.conn, died[0]!.victim)).toBe(target.player);
+    expect(isHandle(died[0]!.victim)).toBe(true);
   });
 
   it('wertet Schrot als mehrere Kugeln, mit einem Treffer-Ereignis pro Ziel', async () => {
@@ -989,8 +1005,7 @@ describe('Feindliche Kampf-Clients (M2.md 6.4)', () => {
     a.run(30);
     expect(shooter.player.input.slot).toBe(WEAPON_SLOTS - 1);
     expect(shooter.conn.lastSnapshot()!.self.slot).toBe(0);
-    const seen = witness.conn.lastSnapshot()!.entities.find((e) => e.id === shooter.player.id)!;
-    expect(unpackLook(seen.look).slot).toBe(0);
+    expect(a.h.seen(witness.conn, shooter.player)!.weapon).toBe(LOADOUTS.crew[0]);
     // Geschossen wird mit der Waffe, die die Figur wirklich führt.
     expect(a.shots.shots.length).toBeGreaterThan(0);
     expect(a.shots.shots.every((shot) => shot.weapon === WeaponId.Pistol)).toBe(true);

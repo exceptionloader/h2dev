@@ -4,7 +4,7 @@
  */
 
 /** Wird bei jeder inkompatiblen Änderung am Nachrichtenformat erhöht. */
-export const PROTOCOL_VERSION = 2;
+export const PROTOCOL_VERSION = 3;
 
 /** Simulationsrate des Servers und der Client-Prediction. */
 export const TICK_RATE = 30;
@@ -23,9 +23,17 @@ export const SNAPSHOT_RATE = TICK_RATE;
  */
 export const MAX_TICKET_BYTES = 960;
 export const MAX_NAME_CHARS = 32;
+/** Jeder Abschnitt eines Snapshots zählt seine Einträge in einem Byte. */
 export const MAX_SNAPSHOT_ENTITIES = 255;
 /** Mehr Ereignisse passen nicht in ein Events-Paket. Der Server sendet höchstens eins pro Tick. */
 export const MAX_EVENTS_PER_MESSAGE = 32;
+/**
+ * Snapshot und Events-Paket eines Ticks haben zusammen höchstens so viele Bytes (Prompt
+ * Kapitel 9). Ein einzelner Snapshot darüber ist im Decoder ein Fehler.
+ */
+export const MAX_SNAPSHOT_BYTES = 1000;
+/** Größtes Events-Paket in Bytes (mit Kopf). Was nicht hineinpasst, verfällt im Server gezählt. */
+export const MAX_EVENTS_BYTES = 320;
 
 /**
  * Größte erlaubte Client-Nachricht (Hello: Opcode + Version + Gerät + Längenfeld + Ticket).
@@ -106,7 +114,7 @@ export const StateFlag = {
 } as const;
 export const STATE_FLAG_MASK = maskOf(StateFlag);
 
-/** Status einer Spielfigur (SelfState.status und PlayerEntity.status). */
+/** Status einer Spielfigur (SelfState.status, EntityRecord.status und TeamMarker.status). */
 export const PlayerStatus = {
   Alive: 0,
   Dead: 1,
@@ -130,55 +138,447 @@ export const SELF_FLAG_MASK = maskOf(SelfFlag);
 /** Höchste Fahndungsstufe. Der Client bekommt Heat nur als ganze Stufe 0 bis MAX_HEAT. */
 export const MAX_HEAT = 5;
 
-/** Flags, die andere von einer Spielfigur sehen (PlayerEntity.flags). */
+/**
+ * Was man einer fremden Figur ansieht, als Flags (RemoteEntity.flags im Client, EntityView.flags
+ * im Server). Auf der Leitung stehen sie im Pose-Byte (siehe packPose).
+ */
 export const EntityFlag = {
   Grounded: 1,
   Aiming: 2,
 } as const;
 export const ENTITY_FLAG_MASK = maskOf(EntityFlag);
 
-/** PlayerEntity.pitch: ±ENTITY_PITCH_MAX Schritte stehen für ±PITCH_LIMIT (-128 ist ungültig). */
-export const ENTITY_PITCH_MAX = 127;
+// ---------------------------------------------------------------------------
+// IDs auf der Leitung (uint16, docs/design/M3.md 2.1)
+// ---------------------------------------------------------------------------
 
-/** Blick vertikal (int16, ±PITCH_LIMIT) -> PlayerEntity.pitch (int8, ±ENTITY_PITCH_MAX). */
-export function packEntityPitch(pitch: number): number {
-  const clamped = Math.max(-PITCH_LIMIT, Math.min(PITCH_LIMIT, pitch));
-  // "+ 0" macht aus -0 eine 0.
-  return Math.round((clamped * ENTITY_PITCH_MAX) / PITCH_LIMIT) + 0;
+/**
+ * In Ereignissen: die eigene Figur des Empfängers. In Input.target, SelfState.activityTarget und
+ * SelfState.hideSpot: nichts. Die Shard-ID eines Spielers verlässt den Server nur in seinem
+ * eigenen Welcome.
+ */
+export const ID_NONE = 0;
+export const ID_SELF = 0;
+/** Mitglieder des eigenen Teams haben feste Plätze 1 bis 15, für die ganze Sitzung. */
+export const TEAM_SLOT_MIN = 1;
+export const TEAM_SLOT_MAX = 15;
+/**
+ * Handle einer fremden Entität: pro Betrachter zufällig, gilt nur, solange sie übertragen wird
+ * (und kurz danach). Zwei Betrachter haben für dieselbe Figur verschiedene Handles.
+ */
+export const HANDLE_MIN = 256;
+export const HANDLE_MAX = 49151;
+/** Welt-Objekte haben feste IDs. Pro Art höchstens OBJECTS_PER_KIND. */
+export const DOOR_ID_BASE = 0xc000;
+export const HIDE_SPOT_ID_BASE = 0xd000;
+export const CONTAINER_ID_BASE = 0xe000;
+export const OBJECTS_PER_KIND = 4096;
+
+export function isTeamSlot(id: number): boolean {
+  return Number.isInteger(id) && id >= TEAM_SLOT_MIN && id <= TEAM_SLOT_MAX;
 }
 
-/** PlayerEntity.pitch (int8) -> Blick vertikal in Protokoll-Einheiten (int16). */
-export function unpackEntityPitch(value: number): number {
-  const clamped = Math.max(-ENTITY_PITCH_MAX, Math.min(ENTITY_PITCH_MAX, value));
-  return Math.round((clamped * PITCH_LIMIT) / ENTITY_PITCH_MAX) + 0;
+export function isHandle(id: number): boolean {
+  return Number.isInteger(id) && id >= HANDLE_MIN && id <= HANDLE_MAX;
+}
+
+/** Eine Entität im Snapshot: Team-Platz oder Handle. */
+export function isEntityId(id: number): boolean {
+  return isTeamSlot(id) || isHandle(id);
+}
+
+export function isDoorId(id: number): boolean {
+  return Number.isInteger(id) && id >= DOOR_ID_BASE && id < DOOR_ID_BASE + OBJECTS_PER_KIND;
+}
+
+export function isHideSpotId(id: number): boolean {
+  return (
+    Number.isInteger(id) && id >= HIDE_SPOT_ID_BASE && id < HIDE_SPOT_ID_BASE + OBJECTS_PER_KIND
+  );
+}
+
+export function isContainerId(id: number): boolean {
+  return (
+    Number.isInteger(id) && id >= CONTAINER_ID_BASE && id < CONTAINER_ID_BASE + OBJECTS_PER_KIND
+  );
+}
+
+export function isObjectId(id: number): boolean {
+  return isDoorId(id) || isHideSpotId(id) || isContainerId(id);
 }
 
 /**
- * PlayerEntity.look: was man einer Figur ansieht. Untere 3 Bit = sichtbarer Waffen-Slot,
- * Bit 7 = Seite (0 Crew, 1 Polizei). Die übrigen Bits sind reserviert und müssen 0 sein.
+ * Gültige Form von Input.target: nichts, eine Entität oder ein Welt-Objekt. Der Bereich 16 bis
+ * 255 ist reserviert und ein Protokollfehler. Ob das Ziel dem Client je übertragen wurde,
+ * entscheidet allein der Server.
  */
-export const LOOK_SLOT_MASK = 0x07;
-export const LOOK_POLICE_BIT = 0x80;
-
-export function packLook(slot: number, faction: Faction): number {
-  if (!Number.isInteger(slot) || slot < 0 || slot >= WEAPON_SLOTS) {
-    throw new RangeError(`Ungültiger Waffen-Slot ${slot}`);
-  }
-  return slot | (faction === Faction.Police ? LOOK_POLICE_BIT : 0);
+export function isTargetId(id: number): boolean {
+  return (
+    Number.isInteger(id) && id >= 0 && id <= 0xffff && (id <= TEAM_SLOT_MAX || id >= HANDLE_MIN)
+  );
 }
 
-export function unpackLook(look: number): { slot: number; faction: Faction } {
+// ---------------------------------------------------------------------------
+// Snapshot (docs/design/M3.md 2.3)
+// ---------------------------------------------------------------------------
+
+/** Positionen fremder Entitäten stehen in 1/POS_UNIT Metern (1,6 cm). */
+export const POS_UNIT = 64;
+const I24_MIN = -0x800000;
+const I24_MAX = 0x7fffff;
+
+/** Meter -> Leitungs-Einheiten, begrenzt auf den Bereich von i24. */
+export function quantizePos(meters: number): number {
+  if (!Number.isFinite(meters)) return 0;
+  // "+ 0" macht aus -0 eine 0.
+  return Math.max(I24_MIN, Math.min(I24_MAX, Math.round(meters * POS_UNIT))) + 0;
+}
+
+export function dequantizePos(units: number): number {
+  return units / POS_UNIT;
+}
+
+/** Team-Marker stehen in halben Metern (int16). */
+export const TEAM_MARKER_UNIT = 2;
+
+export function quantizeMarker(meters: number): number {
+  if (!Number.isFinite(meters)) return 0;
+  return Math.max(-0x8000, Math.min(0x7fff, Math.round(meters * TEAM_MARKER_UNIT))) + 0;
+}
+
+export function dequantizeMarker(units: number): number {
+  return units / TEAM_MARKER_UNIT;
+}
+
+/** Blickrichtung horizontal einer fremden Entität: 256 Schritte (1,4°). */
+export function packYaw8(yaw: number): number {
+  return ((yaw + 128) >> 8) & 0xff;
+}
+
+export function unpackYaw8(value: number): number {
+  return (value & 0xff) << 8;
+}
+
+/** Felder des eigenen Zustands (SnapshotMessage.selfMask). Bit gesetzt = Feld folgt. */
+export const SelfField = {
+  State: 1,
+  Health: 2,
+  Status: 4,
+  Heat: 8,
+  Weapon: 16,
+  Burst: 32,
+  Flags: 64,
+  Activity: 128,
+  Hide: 256,
+} as const;
+export const SELF_FIELD_MASK = maskOf(SelfField);
+
+/** Abschnitte eines Snapshots, in dieser Reihenfolge. */
+export const SnapshotSection = {
+  Removed: 1,
+  Entities: 2,
+  Objects: 4,
+  Team: 8,
+} as const;
+export const SNAPSHOT_SECTION_MASK = maskOf(SnapshotSection);
+
+/** Felder eines EntityRecord (EntityRecord.mask). Full steht immer allein. */
+export const EntityField = {
+  Full: 1,
+  Pos8: 2,
+  Pos16: 4,
+  Yaw: 8,
+  Pose: 16,
+  Status: 32,
+  Look: 64,
+  Activity: 128,
+} as const;
+
+/** Art einer Entität. Fahrzeuge und NPCs kommen mit M5 und sind bis dahin im Decoder ein Fehler. */
+export const EntityKind = {
+  Character: 1,
+  Vehicle: 2,
+  Npc: 3,
+} as const;
+export type EntityKind = (typeof EntityKind)[keyof typeof EntityKind];
+export function isEntityKind(value: number): boolean {
+  return value === EntityKind.Character;
+}
+
+/**
+ * Status, den eine fremde Entität haben kann: alles außer Jailed. Wer in der Zelle sitzt, wird
+ * nicht übertragen (Prompt 8.4).
+ */
+export function isEntityStatus(value: number): value is PlayerStatus {
+  return isPlayerStatus(value) && value !== PlayerStatus.Jailed;
+}
+
+/** Übertragungsstufe einer Entität: 30, 15, 10 oder 5 Aktualisierungen pro Sekunde. */
+export const TIER_COUNT = 4;
+export const TIER_INTERVAL_TICKS: readonly number[] = Object.freeze([1, 2, 3, 6]);
+
+const POSE_PITCH_MASK = 0x0f;
+const POSE_GROUNDED = 0x10;
+const POSE_AIMING = 0x20;
+const POSE_TIER_SHIFT = 6;
+/** Der Blick vertikal hat 16 Stufen: 8 nach unten, die Mitte (genau 0) und 7 nach oben. */
+const POSE_PITCH_ZERO = 8;
+const POSE_PITCH_UP = 7;
+
+export interface Pose {
+  /** Blick vertikal in Protokoll-Einheiten (int16, ±PITCH_LIMIT), auf 16 Stufen gerundet. */
+  pitch: number;
+  /** Bitmaske aus EntityFlag. */
+  flags: number;
+  /** Übertragungsstufe 0 bis 3. Der Client wählt damit die Interpolationszeit. */
+  tier: number;
+}
+
+/**
+ * Pose-Byte einer fremden Entität: Bits 0..3 Blick vertikal, Bit 4 am Boden, Bit 5 zielt,
+ * Bits 6..7 Übertragungsstufe. Bewusst grob: Wer eine Figur sieht, soll nicht ablesen können,
+ * ob sie genau auf ihn zielt.
+ */
+export function packPose(pitch: number, flags: number, tier: number): number {
+  if (!Number.isInteger(tier) || tier < 0 || tier >= TIER_COUNT) {
+    throw new RangeError(`Ungültige Übertragungsstufe ${tier}`);
+  }
+  const clamped = Math.max(-PITCH_LIMIT, Math.min(PITCH_LIMIT, pitch));
+  const step =
+    clamped < 0
+      ? Math.round((clamped * POSE_PITCH_ZERO) / PITCH_LIMIT)
+      : Math.round((clamped * POSE_PITCH_UP) / PITCH_LIMIT);
+  return (
+    (step + POSE_PITCH_ZERO) |
+    ((flags & EntityFlag.Grounded) !== 0 ? POSE_GROUNDED : 0) |
+    ((flags & EntityFlag.Aiming) !== 0 ? POSE_AIMING : 0) |
+    (tier << POSE_TIER_SHIFT)
+  );
+}
+
+export function unpackPose(pose: number): Pose {
+  const step = (pose & POSE_PITCH_MASK) - POSE_PITCH_ZERO;
+  const pitch =
+    step < 0
+      ? Math.round((step * PITCH_LIMIT) / POSE_PITCH_ZERO)
+      : Math.round((step * PITCH_LIMIT) / POSE_PITCH_UP);
   return {
-    slot: look & LOOK_SLOT_MASK,
-    faction: (look & LOOK_POLICE_BIT) !== 0 ? Faction.Police : Faction.Crew,
+    // "+ 0" macht aus -0 eine 0.
+    pitch: pitch + 0,
+    flags:
+      ((pose & POSE_GROUNDED) !== 0 ? EntityFlag.Grounded : 0) |
+      ((pose & POSE_AIMING) !== 0 ? EntityFlag.Aiming : 0),
+    tier: (pose >> POSE_TIER_SHIFT) & 0x03,
+  };
+}
+
+/** Getragene Beute, wie man sie einer Figur ansieht (ab M4, M3 sendet immer None). */
+export const LootTier = {
+  None: 0,
+  Bag: 1,
+  Crate: 2,
+} as const;
+export type LootTier = (typeof LootTier)[keyof typeof LootTier];
+
+/** Höchste Waffen-Nummer im Aussehen (WeaponId aus packages/sim, 0 = keine Waffe in der Hand). */
+export const LOOK_WEAPON_MAX = 5;
+/** Outfits 0 bis 31 gehören der Crew, 32 bis 63 sind Uniformen der Polizei. */
+export const OUTFIT_COUNT = 64;
+export const POLICE_OUTFIT_MIN = 32;
+
+const LOOK_WEAPON_MASK = 0x0007;
+const LOOK_OUTFIT_SHIFT = 3;
+const LOOK_OUTFIT_MASK = 0x3f;
+const LOOK_LOOT_SHIFT = 9;
+const LOOK_LOOT_MASK = 0x03;
+const LOOK_HOT_BIT = 0x0800;
+const LOOK_HEAT_SHIFT = 12;
+const LOOK_HEAT_MASK = 0x07;
+const LOOK_RESERVED = 0x8000;
+
+export interface Look {
+  /** Waffe in der Hand: 0 keine, sonst WeaponId 1 bis LOOK_WEAPON_MAX. */
+  weapon: number;
+  /** Outfit 0 bis 63. Die Seite ist kein Datenfeld: Polizei erkennt man an der Uniform. */
+  outfit: number;
+  loot: LootTier;
+  /** Trägt heiße Ware (ab M4). */
+  hot: boolean;
+  /** Fahndungsstufe. Nur Polizisten bekommen sie, alle anderen Betrachter 0. */
+  heat: number;
+}
+
+/**
+ * EntityRecord.look (uint16): was man einer Figur ansieht. Bits 0..2 Waffe, 3..8 Outfit,
+ * 9..10 Beute, 11 heiße Ware, 12..14 Heat, 15 muss 0 sein.
+ */
+export function packLook(look: Look): number {
+  const { weapon, outfit, loot, heat } = look;
+  if (!Number.isInteger(weapon) || weapon < 0 || weapon > LOOK_WEAPON_MAX) {
+    throw new RangeError(`Ungültige Waffe ${weapon}`);
+  }
+  if (!Number.isInteger(outfit) || outfit < 0 || outfit >= OUTFIT_COUNT) {
+    throw new RangeError(`Ungültiges Outfit ${outfit}`);
+  }
+  if (loot !== LootTier.None && loot !== LootTier.Bag && loot !== LootTier.Crate) {
+    throw new RangeError(`Ungültige Beute-Stufe ${String(loot)}`);
+  }
+  if (!Number.isInteger(heat) || heat < 0 || heat > MAX_HEAT) {
+    throw new RangeError(`Ungültige Heat ${heat}`);
+  }
+  return (
+    weapon |
+    (outfit << LOOK_OUTFIT_SHIFT) |
+    (loot << LOOK_LOOT_SHIFT) |
+    (look.hot ? LOOK_HOT_BIT : 0) |
+    (heat << LOOK_HEAT_SHIFT)
+  );
+}
+
+export function unpackLook(look: number): Look {
+  return {
+    weapon: look & LOOK_WEAPON_MASK,
+    outfit: (look >> LOOK_OUTFIT_SHIFT) & LOOK_OUTFIT_MASK,
+    loot: ((look >> LOOK_LOOT_SHIFT) & LOOK_LOOT_MASK) as LootTier,
+    hot: (look & LOOK_HOT_BIT) !== 0,
+    heat: (look >> LOOK_HEAT_SHIFT) & LOOK_HEAT_MASK,
   };
 }
 
 export function isValidLook(look: number): boolean {
   return (
-    (look & ~(LOOK_SLOT_MASK | LOOK_POLICE_BIT)) === 0 && (look & LOOK_SLOT_MASK) < WEAPON_SLOTS
+    Number.isInteger(look) &&
+    look >= 0 &&
+    (look & LOOK_RESERVED) === 0 &&
+    (look & LOOK_WEAPON_MASK) <= LOOK_WEAPON_MAX &&
+    ((look >> LOOK_LOOT_SHIFT) & LOOK_LOOT_MASK) <= LootTier.Crate &&
+    ((look >> LOOK_HEAT_SHIFT) & LOOK_HEAT_MASK) <= MAX_HEAT
   );
 }
+
+/** true: Dieses Outfit ist eine Uniform der Polizei. */
+export function isPoliceOutfit(outfit: number): boolean {
+  return outfit >= POLICE_OUTFIT_MIN && outfit < OUTFIT_COUNT;
+}
+
+/** Was eine Figur gerade sichtbar tut (EntityRecord.activity und SelfState.activity). */
+export const Activity = {
+  None: 0,
+  Reload: 1,
+  Cuff: 2,
+  Open: 3,
+  LeaveHide: 4,
+} as const;
+export type Activity = (typeof Activity)[keyof typeof Activity];
+export const isActivity = memberOf(Activity);
+
+/** Restzeit einer Aktivität auf der Leitung: Zehntelsekunden in einem Byte. */
+export const ACTIVITY_LEFT_UNITS_PER_SECOND = 10;
+
+/** Ticks -> Restzeit in 0,1 s (aufgerundet, höchstens 255). */
+export function packActivityLeft(ticks: number): number {
+  if (!(ticks > 0)) return 0;
+  return Math.min(0xff, Math.ceil((ticks * ACTIVITY_LEFT_UNITS_PER_SECOND) / TICK_RATE));
+}
+
+/** Eigenes Versteck (SelfState.hidePhase). */
+export const HidePhase = {
+  None: 0,
+  Hidden: 1,
+  Leaving: 2,
+} as const;
+export type HidePhase = (typeof HidePhase)[keyof typeof HidePhase];
+export const isHidePhase = memberOf(HidePhase);
+
+/** Art eines Welt-Objekts im Snapshot. Verstecke haben bewusst keinen Datensatz. */
+export const ObjectKind = {
+  Door: 1,
+  Container: 2,
+} as const;
+export type ObjectKind = (typeof ObjectKind)[keyof typeof ObjectKind];
+
+/** ObjectRecord.state: Tür 0 zu und 1 offen, Container 0 zu und 1 geöffnet. */
+export const ObjectState = {
+  Closed: 0,
+  Open: 1,
+} as const;
+export type ObjectState = (typeof ObjectState)[keyof typeof ObjectState];
+export const isObjectState = memberOf(ObjectState);
+
+/** Wetter eines Shards (Welcome.env, Bits 0..1). */
+export const Weather = {
+  Clear: 0,
+  Rain: 1,
+  Fog: 2,
+} as const;
+export type Weather = (typeof Weather)[keyof typeof Weather];
+export const isWeather = memberOf(Weather);
+
+const ENV_WEATHER_MASK = 0x03;
+const ENV_NIGHT_BIT = 0x04;
+
+export interface Env {
+  weather: Weather;
+  night: boolean;
+}
+
+/** Welcome.env: Bits 0..1 Wetter, Bit 2 Nacht, der Rest muss 0 sein. */
+export function packEnv(env: Env): number {
+  if (!isWeather(env.weather)) throw new RangeError(`Ungültiges Wetter ${String(env.weather)}`);
+  return env.weather | (env.night ? ENV_NIGHT_BIT : 0);
+}
+
+export function unpackEnv(value: number): Env {
+  const weather = value & ENV_WEATHER_MASK;
+  return {
+    weather: isWeather(weather) ? weather : Weather.Clear,
+    night: (value & ENV_NIGHT_BIT) !== 0,
+  };
+}
+
+export function isValidEnv(value: number): boolean {
+  return (
+    Number.isInteger(value) &&
+    value >= 0 &&
+    (value & ~(ENV_WEATHER_MASK | ENV_NIGHT_BIT)) === 0 &&
+    isWeather(value & ENV_WEATHER_MASK)
+  );
+}
+
+/** Art eines Geräuschs (SoundEvent.kind). */
+export const SoundKind = {
+  Step: 1,
+  Shot: 2,
+  Taser: 3,
+  Door: 4,
+  Hide: 5,
+} as const;
+export type SoundKind = (typeof SoundKind)[keyof typeof SoundKind];
+export const isSoundKind = memberOf(SoundKind);
+
+/** Ein Geräusch nennt seine Richtung nur als einen von 16 Sektoren (22,5°), nie als Koordinate. */
+export const SOUND_SECTORS = 16;
+/** SoundEvent.range: grobe Entfernung. */
+export const SoundRange = {
+  Near: 1,
+  Mid: 2,
+  Far: 3,
+} as const;
+export type SoundRange = (typeof SoundRange)[keyof typeof SoundRange];
+export const isSoundRange = memberOf(SoundRange);
+/** SoundEvent.volume: 1 leise bis 3 laut. */
+export const SOUND_VOLUME_MAX = 3;
+
+/** Art einer Meldung an Beteiligte (FeedEvent.kind). */
+export const FeedKind = {
+  Knockout: 1,
+  Arrested: 2,
+} as const;
+export type FeedKind = (typeof FeedKind)[keyof typeof FeedKind];
+export const isFeedKind = memberOf(FeedKind);
+
+/** Mehr Einträge zeigt ein geöffneter Container nicht (ContentsEvent). */
+export const MAX_CONTENTS_ITEMS = 12;
 
 /** Feste Liste der Aktionen. Unbekannte Werte sind ein Protokollfehler. */
 export const ActionKind = {
@@ -215,6 +615,9 @@ export const EventType = {
   Died: 4,
   Arrested: 5,
   Stunned: 6,
+  Sound: 7,
+  Contents: 8,
+  Feed: 9,
 } as const;
 export type EventType = (typeof EventType)[keyof typeof EventType];
 

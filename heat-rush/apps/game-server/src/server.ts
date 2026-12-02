@@ -6,12 +6,16 @@ import { MAX_CLIENT_MESSAGE_BYTES, TICK_MS } from '@heatrush/protocol';
 import { SimWorld } from '@heatrush/sim';
 import { WebSocketServer, type RawData, type WebSocket } from 'ws';
 import type { GameServerConfig } from './config';
-import type { Limits } from './limits';
+import { serverLevelFor } from './content/index';
+import { resolveLimits, type LimitOverrides } from './limits';
 import type { Connection } from './net/connection';
-import type { InterestPolicy } from './net/interest';
+import type { CaptureSink } from './net/interest';
 import { Shard } from './shard';
 import type { CombatSystem } from './systems/combat';
 import { ConsoleTelemetry, type TelemetrySink } from './telemetry';
+import { WorkerVisibility, createVisibility } from './visibility/backend';
+import { loadPvs } from './visibility/pvs';
+import type { Pvs, VisibilityBackend } from './visibility/types';
 import type { RandomSource } from './world/random';
 
 /** Senke für Schuss-Datensätze. flush() schreibt Gesammeltes, aufgerufen nach jedem Tick. */
@@ -19,8 +23,19 @@ export type ServerShotSink = ShotSink & { flush?(): void };
 
 export interface GameServerOptions extends GameServerConfig {
   telemetry?: TelemetrySink;
-  limits?: Partial<Limits>;
-  interest?: InterestPolicy;
+  limits?: LimitOverrides;
+  /**
+   * Sichtbarkeitsberechnung. Ohne Angabe baut der Server sie nach visibilityWorker. Tests
+   * übergeben hier eine eigene Fassung (z. B. ScriptedVisibility).
+   */
+  visibility?: VisibilityBackend;
+  /**
+   * So lange wartet der Start höchstens darauf, dass der Sichtbarkeits-Worker rechnen kann
+   * (Millisekunden). Danach startet der Server nicht. Standard: 30 Sekunden.
+   */
+  visibilityReadyTimeoutMs?: number;
+  /** Mitschnitt von Interest-Protokoll und gesendeten Bytes (pnpm fog:capture). */
+  capture?: CaptureSink;
   /**
    * Schuss-Datensätze (packages/anticheat). Ohne Angabe verwirft der Server sie. flush() läuft
    * nach jedem Tick und beim Beenden, nie innerhalb eines Ticks (kein Datenträger im Tick).
@@ -40,6 +55,31 @@ export interface GameServer {
 
 /** Mehr Rückstand als diesen holt die Tick-Schleife nicht nach, sondern lässt ihn aus. */
 const MAX_CATCH_UP_MS = 1000;
+
+/**
+ * Frist für den Start des Sichtbarkeits-Workers. Er lädt WebAssembly und baut das Level auf,
+ * das dauert unter einer Sekunde, mit dem TypeScript-Lader der Entwicklung einige Sekunden.
+ */
+const WORKER_READY_TIMEOUT_MS = 30_000;
+
+/**
+ * Wartet, bis der Worker rechnen kann. Wirft, wenn er vorher ausfällt oder die Frist abläuft:
+ * Ein Worker, der hängt, soll den Start nicht ohne Meldung für immer aufhalten.
+ */
+async function waitForWorker(visibility: WorkerVisibility, timeoutMs: number): Promise<void> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timeout = new Promise<never>((_, reject) => {
+    timer = setTimeout(
+      () => reject(new Error(`nicht rechtzeitig bereit (${timeoutMs} ms)`)),
+      timeoutMs,
+    );
+  });
+  try {
+    await Promise.race([visibility.ready(), timeout]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
 
 /** Uhr und Zeitgeber der Tick-Schleife. In Tests ersetzbar. */
 export interface TickLoopScheduler {
@@ -167,7 +207,7 @@ function toBytes(data: RawData): Uint8Array {
  *
  * Transport: Die Bibliothek "ws" hinter der Connection-Schnittstelle. Der Prompt nennt
  * uWebSockets.js. Das gibt es aber nicht im npm-Register (nur als GitHub-Installation), und
- * bei höchstens 80 Verbindungen pro Shard-Prozess bringt es keinen messbaren Vorteil. Wenn
+ * bei höchstens 128 Verbindungen pro Shard-Prozess bringt es keinen messbaren Vorteil. Wenn
  * Lasttests (M8) etwas anderes zeigen, wird nur diese Datei ausgetauscht.
  */
 export async function startGameServer(options: GameServerOptions): Promise<GameServer> {
@@ -175,6 +215,38 @@ export async function startGameServer(options: GameServerOptions): Promise<GameS
   if (!level) throw new Error(`Unbekanntes Level ${options.levelId}`);
   const world = await SimWorld.create(level);
   const telemetry = options.telemetry ?? new ConsoleTelemetry();
+  const limits = resolveLimits(options.limits);
+  const content = serverLevelFor(level.id, level.killY);
+  // Wirft, wenn die Datei fehlt oder nicht zum Level passt: Der Server startet dann nicht.
+  let pvs: Pvs;
+  try {
+    pvs = loadPvs({ level, content, file: options.pvsFile ?? null });
+  } catch (error) {
+    world.dispose();
+    throw error;
+  }
+  const visibility =
+    options.visibility ??
+    createVisibility({
+      mode: options.visibilityWorker === true ? 'worker' : 'inline',
+      sim: world,
+      pvs,
+      limits,
+    });
+  // Ohne rechnenden Worker startet der Server nicht (docs/design/M3.md 11). Bis der Worker
+  // bereit ist, haben alle Zeilen den Tick -1: Wer vorher Spieler einließe, übertrüge ihnen
+  // nach der Regel für einen ausgefallenen Worker alle Figuren im Umkreis von 150 m. Deshalb
+  // hier warten, bevor der Port offen ist und der erste Tick läuft.
+  if (visibility instanceof WorkerVisibility) {
+    try {
+      await waitForWorker(visibility, options.visibilityReadyTimeoutMs ?? WORKER_READY_TIMEOUT_MS);
+    } catch (error) {
+      visibility.dispose();
+      world.dispose();
+      const reason = error instanceof Error ? error.message : String(error);
+      throw new Error(`Der Sichtbarkeits-Worker ist nicht gestartet: ${reason}`, { cause: error });
+    }
+  }
 
   let tickLoop: TickLoop | null = null;
   const shard = new Shard({
@@ -184,8 +256,12 @@ export async function startGameServer(options: GameServerOptions): Promise<GameS
     telemetry,
     ticksBehind: () => tickLoop?.ticksBehind() ?? 0,
     requireDiscordTickets: options.requireDiscordTickets,
-    ...(options.limits ? { limits: options.limits } : {}),
-    ...(options.interest ? { interest: options.interest } : {}),
+    limits,
+    content,
+    pvs,
+    visibility,
+    ...(options.capture ? { capture: options.capture } : {}),
+    ...(options.env ? { env: options.env } : {}),
     ...(options.random ? { random: options.random } : {}),
   });
   const shots = options.shots;
@@ -247,6 +323,10 @@ export async function startGameServer(options: GameServerOptions): Promise<GameS
         shard.tick();
         // Nach dem Tick, nicht darin: Schreiben darf die Simulation nie aufhalten.
         shots?.flush?.();
+        // Zähler des Shards (Sichtbarkeit, Snapshots, Wächter) als eine verdichtete Zeile.
+        if (shard.currentTick % limits.statsIntervalTicks === 0) {
+          telemetry.emit({ type: 'stats', ...shard.drainStats() });
+        }
       },
       onSlowTick: (durationMs) =>
         telemetry.emit({ type: 'tick_slow', tick: shard.currentTick, durationMs }),

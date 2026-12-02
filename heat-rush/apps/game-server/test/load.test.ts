@@ -1,11 +1,24 @@
 import { Button, TICK_MS } from '@heatrush/protocol';
 import { describe, expect, it } from 'vitest';
+import { OpenVisibility } from '../src/index';
 import { createHarness } from './helpers';
 
 describe('Last', () => {
   it('simuliert 80 aktive Spieler mit allen Systemen deutlich schneller als das Tick-Budget', async () => {
-    const h = await createHarness({ maxPlayers: 80 });
+    // Gemessen wird der Tick des Haupt-Threads. Die Sichtbarkeit rechnet in Produktion ein
+    // eigener Worker (docs/design/M3.md 4.2), der Haupt-Thread wartet nie auf ihn. Deshalb
+    // hier "jeder sieht jeden": Das ist zugleich der teuerste Fall für interest und Snapshots
+    // (79 Figuren pro Betrachter). Die Rechenzeit des Durchlaufs selbst misst fog-load.test.ts.
+    const h = await createHarness({ maxPlayers: 80, visibility: new OpenVisibility() });
     const conns = Array.from({ length: 80 }, (_, i) => h.join(`load-${i}`));
+    // Ab hier zählt nur noch der Server: Die Verbindungen dekodieren nichts mehr (das wäre die
+    // Arbeit von 80 Clients), und jede Eingabe bestätigt den Snapshot des Ticks davor.
+    let sentBytes = 0;
+    for (const conn of conns) {
+      conn.send = (bytes) => {
+        sentBytes += bytes.byteLength;
+      };
+    }
     let seed = 0x1234567;
     const next = (): number => {
       seed ^= seed << 13;
@@ -21,6 +34,7 @@ describe('Last', () => {
         // Alle zwei Sekunden die Richtung wechseln, damit die Figuren Hindernisse treffen
         if (tick % 60 === 0) yaws[i] = Math.floor(next() * 65536);
         h.input(conn, {
+          ackTick: h.shard.currentTick,
           moveZ: 127,
           yaw: yaws[i]!,
           buttons: Button.Sprint | (tick % 45 === i % 45 ? Button.Jump : 0),
@@ -40,6 +54,8 @@ describe('Last', () => {
     );
 
     expect(h.shard.playerCount).toBe(80);
+    // Die Snapshots gingen wirklich raus: im Mittel mehr als der Kopf pro Client und Tick.
+    expect(sentBytes / (300 * 80)).toBeGreaterThan(100);
     expect(h.telemetry.violations()).toHaveLength(0);
     expect(h.telemetry.count('audit_fail')).toBe(0);
     expect(h.sim.rejectedMoves).toBe(0);

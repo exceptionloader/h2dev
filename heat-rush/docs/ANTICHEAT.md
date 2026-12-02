@@ -1,12 +1,13 @@
-# Anti-Cheat: Stand nach M2
+# Anti-Cheat: Stand nach M3
 
-Dieses Dokument beschreibt, was der Code nach Meilenstein M2 tatsächlich leistet und womit es getestet
+Dieses Dokument beschreibt, was der Code nach Meilenstein M3 tatsächlich leistet und womit es getestet
 ist. Das Gesamtkonzept (Fog-of-War, Treffer, Economy, Verhaltensanalyse) steht in Kapitel 8 von
-`GAME_DEV_PROMPT.md`. Fog-of-War, Economy und Verhaltensanalyse kommen in M3 bis M7.
+`GAME_DEV_PROMPT.md`. Fog-of-War ist seit M3 gebaut (Abnahme und Messwerte: [`M3.md`](M3.md)).
+Economy und Verhaltensanalyse kommen in M4 bis M7.
 
 ## Prinzip
 
-1. **Clients senden nur Eingaben und Wünsche.** Das Protokoll (Version 2) kennt vom Client genau drei
+1. **Clients senden nur Eingaben und Wünsche.** Das Protokoll (Version 3) kennt vom Client genau drei
    Nachrichten: `Hello` (Anmeldung), `Input` (Tasten, Blickrichtung, Waffen-Slot, Ziel für
    „interagieren“, Bestätigung) und `Action` (ein Wunsch aus einer festen Liste, den der Server prüft
    und mit `ActionResult` beantwortet). Es gibt keine Nachricht, mit der ein Client eine Position,
@@ -19,6 +20,10 @@ ist. Das Gesamtkonzept (Fog-of-War, Treffer, Economy, Verhaltensanalyse) steht i
    verfallen. Eingaben, die mehr als 8 Ticks in der Zukunft liegen, verfallen ebenfalls und zählen als
    Verstoß, außer in einer Schonfrist (siehe „Fehlalarme vermeiden“). Fehlt für einen Tick die
    Eingabe, wiederholt der Server bis zu 3 Ticks lang die letzte und rechnet danach ohne Tasten weiter.
+4. **Ein Client bekommt nur, was seine Figur sehen kann (seit M3).** Der Server rechnet für jedes
+   Paar aus Betrachter und Figur, ob Sicht möglich ist, und überträgt sonst nichts: keine Position,
+   kein Ereignis, kein Geräusch mit Ort, keinen Namen. Was nicht in den Bytes steht, kann kein Cheat
+   anzeigen, auch keiner, der den Speicher mit eigener Hardware ausliest (Prompt 8.2).
 
 ## Cheat, Gegenmaßnahme, Test
 
@@ -29,7 +34,11 @@ Die Testnamen stehen in Anführungszeichen (lange Namen sind gekürzt). Kurzname
 `combat-acceptance` = `combat-acceptance.test.ts`, `combat-loopback` = `combat-loopback.test.ts`
 (echter Client über eine Leitung mit Laufzeit und Schwankung), `combat-load` = `combat-load.test.ts`,
 `arrest` = `arrest.test.ts`, `m2-acceptance` = `m2-acceptance.test.ts` (echte WebSockets mit echten
-Clients).
+Clients). Seit M3: `visibility`, `visibility-worker`, `interest`, `snapshot-delta`, `snapshot-budget`,
+`events-filter`, `interact`, `hide`, `objects`, `m2-fog`, `sound`, `env`, `pvs` (jeweils
+`<Name>.test.ts`), dazu die Abnahme: `esp` (ESP-Client über echte WebSockets und die übrigen
+Red-Team-Clients), `capture` (Mitschnitt mit 80 Bots und seine Auswertung), `fog-load` (Budget der
+Sichtbarkeit mit echtem Worker), `invariants` (Prompt 8.14).
 
 ### Grundlagen (seit M1)
 
@@ -53,7 +62,7 @@ Clients).
 | Shard zum Absturz bringen (kaputte WebSocket-Frames ohne Ticket) | Jede Verbindung bekommt ihren Fehler-Listener, bevor der Shard sie annimmt oder ablehnt. Ein kaputter Frame beendet nur diese Verbindung. Passiert trotzdem irgendwo ein unbehandelter Fehler, schreibt der Prozess eine Logzeile (`fatal`), trennt alle Spieler mit dem Grund „Shutdown“ und endet mit Code 1. Er läuft nie in unbekanntem Zustand weiter. Den Neustart übernimmt der Supervisor. | `integration`: „übersteht kaputte Frames auf einer Verbindung, die der Shard abgelehnt hat“, „übersteht kaputte Frames, wenn alle Warteplätze von stummen Verbindungen belegt sind“; `apps/game-server/test/main.test.ts`: „trennt bei einer unbehandelten Ausnahme alle Spieler, schreibt eine Zeile und endet mit Code 1“ |
 | Außerhalb von Discord oder in einer fremden Party anmelden | Der API-Server prüft über die Discord-API (Bot-Token), dass die genannte Activity-Instanz existiert und der Spieler darin sitzt. In Produktion lässt sich das nicht abschalten. | `apps/api/test`: „lehnt ab, wenn es die Instanz nicht gibt“, „lehnt ab, wenn der Spieler nicht in der Instanz sitzt“ |
 | Mehrfach-Login mit einem Konto | Ein Konto, eine Figur. Eine zweite Anmeldung trennt die alte Verbindung (`Replaced`) und übernimmt dieselbe Figur mit Leben, Status, Heat und Munition. Es entsteht nie eine zweite Figur, und die Seite bleibt die aus dem ersten Ticket. | `shard`: „ersetzt die alte Verbindung“; `reconnect`: „ersetzt bei einer zweiten Anmeldung die offene Verbindung und übernimmt die Figur“, „wechselt durch eine Neuanmeldung mit einem Ticket der anderen Seite nicht die Seite“; `integration`: „übergibt die Figur auch einer zweiten Anmeldung bei noch offener Verbindung“ |
-| Daten über andere Spieler auslesen | Andere Clients bekommen nur eine Shard-interne ID, einen Spielnamen und das, was man einer Figur ansieht (Position, Blickrichtung, Status, Waffen-Slot, Uniform). Die Seite steht in keinem eigenen Datenfeld: Wer Polizist ist, zeigt nur das Uniform-Bit im Aussehen. Nie die Discord-ID, nie den Discord-Namen, nie Leben, Munition, Feuerstoß-Zähler oder Heat. Ereignisse verraten nicht mehr als der Snapshot: `Shot` geht nur an Zeugen des Schützen, `HitConfirm` nur an den Schützen, `Damage` nur an den Getroffenen und nennt nur die Richtung, nie die Position des Schützen. Welche Figuren ein Client überhaupt bekommt, entscheidet eine austauschbare Regel (in M2: alle, ab M3: Fog-of-War). | `shard`: „zeigt andere Spieler mit Namen, aber ohne Konto-ID“, „zeigt anderen die Seite nur am Aussehen, nie als Datenfeld in den Stammdaten“, „überträgt nur, was die Interest-Regel erlaubt“; `packages/protocol/test`: „überträgt in PlayerInfo nur ID und Namen, nie die Seite als Datenfeld“; `combat`: „schickt Shot an Schützen und Zeugen, HitConfirm nur dem Schützen, Damage nur dem Opfer“; `wanted`: „beginnt bei 0 und steht nur im eigenen Snapshot“; `world`: „gibt Ereignisse an Zeugen nur, wem die Figur auch im Snapshot übertragen wird“ |
+| Daten über andere Spieler auslesen | Stand M2, seit M3 strenger (siehe „Fog-of-War und Interaktionen“): Andere Clients bekommen ein Handle, das der Server pro Betrachter vergibt, keinen Namen (außer im eigenen Team) und das, was man einer Figur ansieht (Position, Blickrichtung, Status, Waffe, Outfit). Die Seite steht in keinem eigenen Datenfeld: Wer Polizist ist, zeigt nur die Uniform (Outfit ab 32). Nie die Discord-ID, nie den Discord-Namen, nie Leben, Munition, Feuerstoß-Zähler oder Heat. Ereignisse verraten nicht mehr als der Snapshot: `Shot` geht nur an Zeugen des Schützen, `HitConfirm` nur an den Schützen, `Damage` nur an den Getroffenen und nennt nur die Richtung, nie die Position des Schützen. Welche Figuren ein Client überhaupt bekommt, entscheidet seit M3 das Interest-System. | `shard`: „zeigt andere Spieler mit Namen, aber ohne Konto-ID“, „zeigt anderen die Seite nur am Aussehen, nie als Datenfeld in den Stammdaten“, „überträgt nur, was die Interest-Regel erlaubt“; `packages/protocol/test`: „überträgt in PlayerInfo nur ID und Namen, nie die Seite als Datenfeld“; `combat`: „schickt Shot an Schützen und Zeugen, HitConfirm nur dem Schützen, Damage nur dem Opfer“; `wanted`: „beginnt bei 0 und steht nur im eigenen Snapshot“; `world`: „gibt Ereignisse an Zeugen nur, wem die Figur auch im Snapshot übertragen wird“ |
 | Server-Code oder Grenzwerte aus dem Client lesen (Dumper) | Server-Pakete dürfen nicht im Client landen: ESLint-Regel, Vite-Plugin und `pnpm check:bundle`. Source-Maps werden nicht ausgeliefert. | `tools/check-client-bundle.mjs` |
 
 ### Kampf und Verhaftung (M2)
@@ -80,7 +89,7 @@ bewirkt, rechnet nur der Server (Prompt 8.3, M2.md 3.4 und 3.5).
 | Polizei schießt auf Unverdächtige | Polizei wirkt nur ab Heat 1, tödlich erst ab Heat 3 oder gegen jemanden, der in den letzten 30 Sekunden geschossen hat. Darunter wirkt nur der Taser. Ein Schuss ohne mögliche Wirkung fliegt durch die Figur. | `combat`: „lässt die Polizei bei Heat 0 mit keiner Waffe wirken“, „lässt tödliche Polizeischüsse bei Heat 1 und 2 nur wirken, wenn das Ziel geschossen hat“, „betäubt mit dem Taser ab Heat 1 ohne Schaden, auf höchstens 8 m“ |
 | Schaden an Geschützten, Ergebenen, Gefesselten, Toten | lifecycle lehnt den Schaden ab. Der Spawn-Schutz endet beim ersten eigenen Schuss. | `lifecycle`: „schützt Ergebene, Gefesselte und Inhaftierte, nicht aber Betäubte“, „lässt eine geschützte Figur keinen Schaden nehmen, bis sie selbst schießt“; `combat`: „verletzt Ergebene, Gefesselte und Tote nicht und betäubt sie nicht“, „beendet den Spawn-Schutz beim Schießen, Geschützte nehmen keinen Schaden“ |
 | Ergebenen als Kugelschild benutzen | Ergebene und Gefesselte haben keine Trefferzonen: Kugeln fliegen durch („blockiert niemanden“, Prompt Kapitel 6). | `combat`: „lässt einen Ergebenen nicht als Kugelschild für seine Crew dienen“ |
-| Räuber mit Heat 0 als Kugelschild für einen Gesuchten (auch genau in ihm stehend oder direkt vor der Kamera des Polizisten) | Ein Polizeischuss fliegt durch jeden Räuber, dem er nach den Einsatzregeln nichts tun darf: Taser und tödliche Waffen bei Heat 0, tödliche Waffen auch unter Heat 3, solange der Räuber nicht geschossen hat. Dasselbe gilt für den Zielstrahl der Kamera, sonst bliebe der Zielpunkt auf dem Schild liegen und die Kugel flöge am Gesuchten vorbei. Figuren der eigenen Seite fangen Kugeln weiter ab. Maßgeblich ist der Stand zu Beginn des Ticks, nicht die Reihenfolge der Spieler. Folge: Die Schussbahn zeigt dem Polizisten, dass eine Figur Heat 0 hat. Das verriet vorher schon die ausbleibende Treffer-Bestätigung (siehe „Was M2 noch nicht kann“). | `combat`: „lässt einen Heat-0-Räuber nicht als Kugelschild für einen Gesuchten dienen (Pistole und Taser, auch überlappend und unabhängig von der Beitrittsreihenfolge)“, „lässt keinen Heat-0-Räuber direkt vor der Kamera des Polizisten jeden Schuss abfangen“, „lässt die Pistole der Polizei auch durch einen Räuber mit Heat 2 fliegen, der nicht geschossen hat (der Taser wirkt auf ihn und bleibt hängen)“, „lässt einen Kollegen weiter Polizeikugeln abfangen …“, „behandelt einen Räuber, der im selben Tick zum ersten Mal schießt, für jede Reihenfolge der Spieler gleich“ |
+| Räuber mit Heat 0 als Kugelschild für einen Gesuchten (auch genau in ihm stehend oder direkt vor der Kamera des Polizisten) | Ein Polizeischuss fliegt durch jeden Räuber, dem er nach den Einsatzregeln nichts tun darf: Taser und tödliche Waffen bei Heat 0, tödliche Waffen auch unter Heat 3, solange der Räuber nicht geschossen hat. Dasselbe gilt für den Zielstrahl der Kamera, sonst bliebe der Zielpunkt auf dem Schild liegen und die Kugel flöge am Gesuchten vorbei. Figuren der eigenen Seite fangen Kugeln weiter ab. Maßgeblich ist der Stand zu Beginn des Ticks, nicht die Reihenfolge der Spieler. Folge: Die Schussbahn zeigt dem Polizisten, dass eine Figur Heat 0 hat. Das verriet vorher schon die ausbleibende Treffer-Bestätigung (siehe „Was M3 noch nicht kann“). | `combat`: „lässt einen Heat-0-Räuber nicht als Kugelschild für einen Gesuchten dienen (Pistole und Taser, auch überlappend und unabhängig von der Beitrittsreihenfolge)“, „lässt keinen Heat-0-Räuber direkt vor der Kamera des Polizisten jeden Schuss abfangen“, „lässt die Pistole der Polizei auch durch einen Räuber mit Heat 2 fliegen, der nicht geschossen hat (der Taser wirkt auf ihn und bleibt hängen)“, „lässt einen Kollegen weiter Polizeikugeln abfangen …“, „behandelt einen Räuber, der im selben Tick zum ersten Mal schießt, für jede Reihenfolge der Spieler gleich“ |
 | Schießen und Handeln ohne Handlungsfähigkeit | Tote, Betäubte, Ergebene, Gefesselte und Inhaftierte schießen nicht, laden nicht nach, legen keine Handschellen an und bewegen sich nicht (neutrale Eingabe, Schwerkraft läuft weiter). | `combat`: „lässt Tote, Betäubte, Ergebene und Gefesselte nicht schießen“; `arrest`: „kann betäubt selbst keine Handschellen anlegen“; `lifecycle`: „bewegt eine betäubte Figur nicht, auch wenn der Client weiter sprintet und springt“ |
 | Handschellen aus der Ferne oder durch Wände | Reichweite (2 m), freie Sicht und Zustand des Ziels gelten in jedem Tick der 2 Sekunden. Jede Lücke beginnt von vorn. | `arrest`: „legt Handschellen bis 2 m an, auf 2,01 m und aus 3 m nicht“, „legt keine Handschellen durch eine Wand an“, „beginnt neu, wenn der Polizist sich entfernt“, „beginnt neu, wenn der Polizist loslässt“ |
 | Handschellen als Räuber, an Handlungsfähigen, an unbekannten Zielen | Die Rolle kommt aus dem Ticket. Nur Betäubte und Ergebene der Crew, nur Ziele, die dem Polizisten übertragen wurden. Zwei Polizisten verhaften nur einmal. | `arrest`: „lässt Räuber keine Handschellen anlegen und Polizisten keine Polizisten fesseln“, „legt einem handlungsfähigen Räuber keine Handschellen an, auch nicht nach Ende der Betäubung“, „legt keine Handschellen an Ziele an, die dem Polizisten nicht übertragen werden“, „ignoriert Ziele, die es nicht gibt, und den Polizisten selbst“, „verhaftet nur einmal, wenn zwei Polizisten gleichzeitig Handschellen anlegen“ |
@@ -91,6 +100,55 @@ bewirkt, rechnet nur der Server (Prompt 8.3, M2.md 3.4 und 3.5).
 | Dem sicheren Tod per provoziertem Rauswurf entgehen (ein Byte Müll, bevor die tödliche Kugel fällt) | Ein Rauswurf nimmt die Figur sofort aus der Welt, die Kugel trifft nichts mehr. Für einen gesuchten Räuber im Gefecht (in den letzten 30 Sekunden getroffen worden oder selbst geschossen) dauert die Zelle danach mindestens so lange wie die Wartezeit nach dem Tod: 60 statt 45 Sekunden. Das gilt in jedem Status, in dem die Figur noch sterben kann: handlungsfähig, vom Taser betäubt (Betäubte nehmen Schaden, auf den Taser kann die Pistole folgen) und mitten im Ergeben. Ohne Gefecht bleibt es bei der Zelle der Verhaftung, der die Figur entgeht (45 Sekunden nach Taser). Der Rauswurf ist damit nie kürzer als Stehenbleiben. Ein Abbruch der Verbindung ohne Verstoß lässt die Figur ohnehin stehen. Offen für M4: ob die Polizei dafür die Abschuss-Prämie bekommt (siehe [`OFFEN.md`](OFFEN.md)). | `lifecycle`: „macht einen provozierten Rauswurf unter Beschuss nicht kürzer als den Tod“, „macht auch den Rauswurf eines Betäubten unter Beschuss nicht kürzer als den Tod“, „lässt einen getaserten Räuber dem Abschuss nicht per Rauswurf entgehen (über Eingaben)“; ehrliche Seite: „lässt einen ehrlichen Spieler nichts absitzen, dessen Verbindung betäubt unter Beschuss abbricht“ |
 | Ereignisse eines Systems als Flut | Höchstens 32 Ereignisse pro Client und Tick, ältere zuerst. Fremde Schuss-Spuren stehen hinten an und verfallen zuerst, eigener Treffer, Schaden und Tod nie wegen fremder Spuren. | `world`: „sendet höchstens 32 Ereignisse pro Client und Tick, ältere zuerst, und zählt den Rest“, „begrenzt den Ereignis-Ausgang der Welt gegen ein System, das in einer Schleife sendet“ |
 | Protokoll fluten (ein großes Gefecht anzetteln, in dem jeder Client Ereignisse verliert) | Für verworfene Ereignisse schreibt der Shard höchstens eine Telemetrie-Zeile `events_dropped` pro Tick (betroffene Clients, verworfene Ereignisse zusammen), nicht eine pro Client. Im Gefecht mit 80 Spielern war das vorher rund 80 Zeilen pro Tick. Pro Spieler zählt weiter `droppedEvents`. | `world`: „schreibt für verworfene Ereignisse eine Telemetrie-Zeile pro Tick für den ganzen Shard, nicht eine pro Client“; `combat-load`: „simuliert 80 Spieler, die alle gleichzeitig feuern …“ |
+
+### Fog-of-War und Interaktionen (M3)
+
+Der Server rechnet die Sicht selbst (Prompt 8.2): Entfernung, Tabelle „welche Zelle kann welche
+sehen“, dann Strahlen vom Kamera-Bereich des Betrachters auf Kopf, Brust, Füße und zwei Seitenpunkte
+des Ziels. Der Kamera-Bereich ist um die Strecke vergrößert, die eine Figur läuft, bis ihr Bild
+ankommt (Vorhalt, höchstens 400 ms oder 2,8 m). Das ist die einzige erlaubte Ausnahme: Kurz bevor
+jemand um die Ecke kommt, steht er schon in den Daten. Wände begrenzen jeden dieser Punkte.
+
+Die Red-Team-Clients liegen in `tools/redteam` und laufen nur gegen Server, die ein Test selbst
+startet: `EspClient` (hebt jedes Byte auf und durchsucht es nach Positionen als `i24/i16/i24` und
+als `f32`), `TargetGuesser`, `LagFaker`, `ClosetProber`, `DoorSpammer`, `SoundLocator`, `CrowdBot`.
+
+| Cheat | Was passiert | Test |
+|---|---|---|
+| ESP, Radar, Wallhack, Speicher auslesen mit DMA-Hardware | Es kommt nur an, was sichtbar sein kann. Entfernung allein überträgt nie. Der ESP-Client hält nach jedem Tick höchstens die Figuren, die im Interest-Protokoll des Servers stehen. Der Mitschnitt mit 80 Bots wird Byte für Byte geprüft: jeder Datensatz gegen das Protokoll, 1 % der Einträge gegen eine unabhängige Referenz, alle Rohbytes gegen die Lage verborgener Figuren. | `esp`: „ESP-Client kennt nie mehr Figuren als das Interest-Protokoll (12 Bots, 20 Sekunden)“; `capture`: „enthält über 3600 Ticks keine Figur, die laut Server unsichtbar war“; `pnpm fog:capture` (10 Minuten Echtzeit) |
+| Gegner steht still 5 m hinter einer geschlossenen Wand | Kein Blickpunkt und kein Seitenpunkt reicht durch eine Wand, kein Strahl ist frei. Der ESP-Client bekommt in 10 Sekunden kein Byte über ihn, auch nicht, wenn er den Blick in jedem Tick dreht und zielt. | `esp`: „nichts über den Gegner hinter der Wand: 10 Sekunden, kein Byte“; `visibility`: „überträgt nichts über den Gegner, der 5 m entfernt hinter einer geschlossenen Wand steht“ |
+| Freie Kamera, Zoom, größeres Sichtfeld, Spinbot | Der Server rechnet die Kamera selbst, es gibt kein Feld für eine Kameraposition. Nur einer von sieben Blickpunkten hängt an der Blickrichtung. | `visibility`: „gibt einem Spinbot keine zusätzliche Figur: 64 Blickrichtungen, jedes Mal dieselbe Zeile“; `esp` (Wand-Test mit Spinbot) |
+| Latenz vortäuschen, um den Vorhalt zu vergrößern | Der Vorhalt endet bei 400 ms. Mehr Ping bringt nur späteres Erscheinen. Gegenprobe im Test: Ohne die Obergrenze brächte derselbe Angriff das Ziel auf den Schirm. | `esp`: „LagFaker: vorgetäuschte Latenz vergrößert den Vorhalt nie über 400 ms hinaus“; `visibility`: „lässt keinen Blickpunkt durch eine Wand reichen, auch nicht mit dem größten Vorhalt“ |
+| Fullbright, No Fog | Die Übertragungsdistanz gilt im Server: 250 m klar, 120 m bei Regen und Nebel, 60 m nachts ohne Licht. | `env`: „nachts unbeleuchtet endet die Übertragung bei 60 m, mit Mündungsfeuer nicht“; `m2-fog`: „keine Waffe reicht über 250 m: nie weiter, als Figuren übertragen werden“ |
+| Viele Figuren eng zusammenstellen, damit die Berechnung überlastet und alle bis 60 m sichtbar werden | Stehende Paare kosten nichts, jeder Betrachter hat 40 Strahlen sicher. Jeder Rückfall wird gezählt (`vis_budget_exceeded_total`). 30 dicht gedrängte, rennende, sich drehende Bots erzeugen keinen. Restrisiko: siehe „Was M3 noch nicht kann“. | `fog-load`: „Red-Team CrowdBots: 30 Bots drängen sich im Labyrinth, kein Paar kippt in die Rückfallregel“; `visibility`: „kippt kein Paar in die Rückfallregel, wenn 40 Figuren dicht gedrängt stehen“ |
+| Den Worker der Sichtbarkeit zum Absturz bringen, um 150 m Sicht zu bekommen | Der Worker liest nur geprüfte Zahlen, nie Bytes eines Clients. Ein Absturz ist ein Alarm und ein Neustart. | `visibility-worker`: „Fehler heißt sichtbar und wird gemeldet: Die Zeilen veralten, der Worker startet neu“, „übersteht Frames mit beliebigem Inhalt: kein Absturz, kein Neustart“ |
+| Unter die Map oder in eine Wand gelangen, um unsichtbar zu sein | Ohne gültige Zelle: sichtbar für alle im Umkreis von 150 m, keine Wirkung, nach einer Sekunde zurückgesetzt. | `interest`: „Figur ohne Zelle ist für alle im Umkreis von 150 m sichtbar, auch ohne Sichtlinie“, „eine Figur ohne gültige Zelle kann nicht wirken (interact.canAct), danach wieder“ |
+| Schießen und sofort verschwinden (Versteck, Zelle, Tod) | Wer wirkt, wird dem Betroffenen im selben Snapshot und für 3 Sekunden übertragen. Kein Versteck in den 3 Sekunden nach einer eigenen Wirkung. Wer nicht in der Welt ist, kann nicht wirken. Der Wächter `invisible_damage_total` zählt jeden Schaden von einem nicht übertragenen Schützen und blieb in allen Läufen 0. | `invariants`: „über verstecken, sterben, respawnen, Verhaftung und Reconnect, nach jedem Tick geprüft“; `hide`: „kein Versteck direkt nach dem Schuss: erst 90 Ticks nach der letzten Wirkung (Prompt 8.4 Regel 1)“; `m2-fog`: „kein Schaden ohne Übertragung: Der Schütze steht im selben Snapshot beim Getroffenen und bleibt 3 Sekunden“ |
+| Spieler über Sichtabrisse, Verstecke und Respawns hinweg verfolgen | Jeder Betrachter hat für jede Figur ein eigenes, zufälliges Handle. Nach 5 Sekunden ohne Sichtkontakt gibt es ein neues. Kein Name, keine Shard-ID. | `interest`: „vergibt ein neues Handle nach 151 Ticks ohne Sichtkontakt und dasselbe nach 149“, „gibt zwei Betrachtern verschiedene Handles für dieselbe Figur, und nie deren Shard-ID“ |
+| IDs raten und Ziele anwählen, die nie übertragen wurden | Der Server löst nur IDs auf, die er genau diesem Client gerade überträgt. Jeder Versuch mit einer ID, die dieser Client nie bekam, ist ein Verstoß (Gewicht 2), nach rund 16 Versuchen folgt der Rauswurf. Keine Tür bewegt sich, kein Container öffnet sich. Auch eine echte Tür am anderen Ende der Karte ist geraten, solange sie diesem Client nie gemeldet wurde. | `esp`: „TargetGuesser: geratene Handles und Objekt-IDs wirken nicht, werden gezählt und führen zum Rauswurf“; `interact`: „geratene Handles und Objekt-IDs wirken nicht und werden gezählt“, „trennt einen Client, der Ziele durchprobiert“, „zählt ein Handle, das der Client gerade noch hatte, nicht als Verstoß, nach 300 Ticks schon“ |
+| Sich im ersten Augenblick nach dem Start des Servers anmelden, solange der Worker der Sichtbarkeit noch lädt (dann gälte die Regel für einen Ausfall: alles bis 150 m) | Der Server öffnet seinen Port erst, wenn der Worker rechnen kann. Fällt der Worker beim Hochfahren aus oder hängt er, startet der Server nicht. | `m3-core`: „wartet auf den Worker: Wenn der Server steht, kann der Worker schon rechnen“, „startet nicht, wenn der Worker beim Hochfahren ausfällt, und räumt ihn weg“, „startet nicht, wenn der Worker hängt: Nach der Frist endet der Start mit einer Meldung“; Rauchtest Phase 3 (Server mit Worker) |
+| Info-ESP: Leben, Munition, Seite, Name, Team, Heat | Diese Felder gibt es im Datensatz einer fremden Figur nicht. Namen und Marker nur im eigenen Team, Heat nur für Polizisten. | `esp`: „Team: Marker und Name nur für das eigene Team, nichts über Figuren daneben“; `interest`: „Crew-Betrachter bekommt Heat 0, ein Polizist mit Sicht die Stufe“; `packages/protocol/test/snapshot.test.ts` |
+| Radar über Ereignisse (`Shot`, `HitConfirm`, `Died`, `Feed`) | Ereignisse gehen nur an Zeugen, mit dem Handle des Empfängers. Trifft ein Schuss eine Figur, die der Empfänger nicht bekommt, endet die Bahn für ihn an der Wand dahinter, und es gibt kein `HitConfirm`. `Feed` nennt keinen Ort. Ein Ereignis an alle darf keine Figur nennen. | `events-filter`: „Schuss auf verdecktes Opfer verrät dessen Ort nicht“, „emit an alle mit Entität schlägt fehl“; `m2-fog`: „kein HitConfirm für nicht übertragene Opfer, und die Schussbahn verrät ihren Ort nicht“ |
+| Belegung eines Verstecks herausfinden (Datenfeld, Dauer, Vorbeilaufen, Geräusch) | Es gibt kein Feld. Öffnen dauert leer und belegt gleich lang und sieht bis zum Ende Byte für Byte gleich aus. Nähe überträgt nichts, Versteckte machen kein Geräusch. 30 Sekunden vor dem Schrank: kein Byte. | `esp`: „nichts über einen Spieler im Schrank, solange niemand den Schrank öffnet: 30 Sekunden“, „ClosetProber: leer und belegt sind bis zum Ende des Öffnens Byte für Byte gleich“; `hide`: „leer und belegt sind bis Tick 30 nicht unterscheidbar: Jedes Byte an den Öffnenden ist gleich“ |
+| Aus dem Versteck schießen oder interagieren | Im Versteck und 18 Ticks nach dem Verlassen wirkt keine Eingabe. | `hide`: „keine Wirkung aus dem Versteck: kein Schuss, keine Interaktion, kein Ergeben“, „verlässt das Versteck mit neuem Tastendruck: sofort sichtbar am Ausgang, 18 Ticks wehrlos“ |
+| Loot-ESP: Inhalt vorab lesen, aus der Ferne öffnen, Instant-Open | Der Inhalt entsteht erst beim Öffnen aus dem Zufall des Servers und geht nur an den, der öffnet. Reichweite, Sicht und Dauer prüft der Server in jedem Tick. | `esp`: „kein Inhalt eines Containers ohne eigenes Öffnen aus der Nähe“; `objects`: „kein Inhalt vor Ablauf der Dauer: Er entsteht erst beim Öffnen und geht nur an den Öffnenden“, „Öffnen aus 3 m oder durch die Wand scheitert“ |
+| Tür-Spam für flackernde Sicht, Spieler in der Tür einklemmen | Pro Tür höchstens ein Wechsel je 15 Ticks, kein Schließen auf eine Figur. | `esp`: „DoorSpammer: höchstens ein Wechsel je Abklingzeit, und die Tür schließt nie auf eine Figur“; `objects`: „Abklingzeit: frühestens 15 Ticks nach dem letzten Schalten, pro Tür und nicht pro Spieler“ |
+| Geräusche mitteln, um die Quelle zu orten | Ein Geräusch nennt nur Sektor (22,5°), Entfernungsstufe und Lautstärke. Die Abweichung pro Hörer und Quelle bleibt 90 Ticks gleich. Gemessen: Fehler pro Fenster im Mittel 8,7°, über 3 Minuten gemittelt 0,7°. Grobes Peilen mit Geduld ist gewollte Spielinformation. | `esp`: „SoundLocator: ein Fenster peilt nur grob, erst viele Fenster nähern sich der Quelle“; `sound`: „nie eine Koordinate: …“, „Abweichung bleibt 90 Ticks gleich: …“ |
+| Bestätigungen fälschen, um volle Zustände zu erzwingen | Der gesendete Stand hängt nur am Gesendeten, nie an Bestätigungen. Es gibt keine Resync-Nachricht. | `snapshot-delta`: „gefälschte Acks ändern den Inhalt nicht“ |
+| Das Paket des Opfers mit vielen Figuren füllen, damit der eigene Angriff zu spät ankommt | Erzwungene Einträge stehen vor allen anderen. | `snapshot-budget`: „stellt einen Angreifer bei 79 neuen Figuren in dasselbe Paket, ganz nach vorn“ |
+| Als Toter oder Häftling weiter zusehen | Kein Interest-Set, nur Marker des eigenen Teams. | `esp`: „ein Toter bekommt keine Entität mehr, nur noch Marker seines Teams“; `interest`: „gibt einem toten Betrachter keine Entität und kein Objekt, …“ |
+| Sich in ein fremdes Team eintragen | Die Party kommt nur aus dem Ticket. `/api/token` lehnt eine Anfrage mit `party` ab. | `apps/api/test/app.test.ts` |
+| Sichtbarkeits-Tabelle, Container-Tabellen oder Grenzwerte aus dem Client lesen | Nur im Server. ESLint-Regel, Vite-Plugin und `pnpm check:bundle` (sucht `HRPV`, `objectsFrom`, `raysPerPass`). Auch die Werkzeuge `tools/pvs-bake` und `tools/fogcheck`, die Tabellen und Server-Daten einbinden, darf der Client nicht importieren. | `tools/check-client-bundle.mjs`; `packages/sim/test/lint-rules.test.ts`: „verbietet dem Client Sichtbarkeits-Tabellen und Server-Daten der Level, auch über relative Pfade“; `m3-core`: Prüfung von `isServerCode` |
+
+**Der Mitschnitt als Beweis.** `pnpm fog:capture` startet einen echten Server mit Worker und gebackener
+Tabelle, lässt Bots 10 Minuten über echte WebSockets spielen und schreibt alles mit. `pnpm fog:check`
+(`tools/fogcheck`) prüft danach: (a) jeder Datensatz, jedes Entfernen, jeder Marker, jedes Objekt und
+jedes Handle in einem Ereignis gehört zu einem Eintrag im Interest-Protokoll desselben Ticks; (b) für
+1 % der Einträge bestätigt eine unabhängige Referenz mit eigenem Code mögliche Sicht; (c) die Rohbytes
+enthalten an keiner Stelle die Lage einer nicht übertragenen Figur. Ein Eintrag aus der
+Rückfallregel macht den Lauf ungültig. Die Auswertung hat eigene Tests, die zeigen, dass sie anschlägt:
+Ein Server, der eine Figur hinter der Wand überträgt, fällt in (b) auf, ein Datensatz ohne Eintrag in
+(a) und (c).
 
 ## Fehlalarme vermeiden
 
@@ -164,6 +222,30 @@ Bekannte Grenze: Liegt ein Tab länger als fünf Minuten im Hintergrund, weckt C
 nur noch einmal pro Minute. Dann greifen die Fristen des Servers (5 Sekunden ohne Bestätigung,
 10 Sekunden ohne Eingabe), und die Verbindung wird getrennt.
 
+**Seit M3 (Fog-of-War und Interaktionen):**
+
+- **Ziele, die es eben noch gab.** Nennt ein Client beim Interagieren ein Handle, das ihm in den
+  letzten 10 Sekunden übertragen wurde, zählt das nur als `target_stale`, nicht als Verstoß: Die Figur
+  ist gerade um die Ecke gegangen. Ein Verstoß (`target_unknown`, Gewicht 2) ist nur eine ID, die
+  dieser Client nie bekam, oder ein Handle, das längst verfallen ist. Für Türen und Container gilt
+  keine Frist: Der Client behält ihre Datensätze für die ganze Verbindung, und kein Paket nimmt ihm
+  ein Objekt wieder weg. Eine Tür, die er je gemeldet bekam, nennt er deshalb auch viel später
+  ehrlich (`interact`: „zählt eine Tür, die der Client je gemeldet bekam, nie als Verstoß …“). Der
+  Fall trat in der Abnahme wirklich auf: Mit der früheren Frist von 10 Sekunden auch für Objekte
+  nannten 80 ehrliche Bots in 288.000 Eingaben zweimal eine Tür und bekamen dafür Verstoßpunkte.
+  Die Ursache war eine Eingabe, die beim Wiedereinstieg noch unterwegs war: Der Client stand in
+  seinem Bild noch vor der Tür, der Server hatte die Figur schon an den Spawn gesetzt (`interact`:
+  „macht aus einer Eingabe, die beim Wiedereinstieg noch unterwegs war, keinen Verstoß“). Tote und
+  Häftlinge bekommen keine Objekte mehr, ihre alten Ziele zählen als „falscher Zustand“ und nicht
+  als geraten (`interact`: „macht Tote und Häftlinge nicht zu Verdächtigen, wenn ihr Client alte
+  Ziele nennt“). In keinem dieser Fälle wirkt die Eingabe: Aufgelöst wird nur, was dem Client in
+  genau diesem Tick übertragen wird.
+- **Schaden aus der Dunkelheit.** Nachts endet die Übertragung unbeleuchteter Figuren bei 60 m,
+  Waffen reichen weiter. Solcher Schaden zählt in einem eigenen Zähler (`invisible_damage_env_total`)
+  ohne Alarm (Entscheidung M3-5). Wer schießt, ist durch das Mündungsfeuer eine Sekunde lang sichtbar.
+- **Pop-in ist kein Cheat-Signal.** Erscheint eine Figur erst, wenn schon echte Sicht besteht, zählt
+  der Server `late_reveal`. Das misst die Qualität der Vorhersage, nicht das Verhalten eines Spielers.
+
 ## Telemetrie
 
 Der Shard schreibt jedes relevante Ereignis als JSON-Zeile: `join` (mit `resumed` bei einem
@@ -185,15 +267,42 @@ zweite Senke dazu, die dieselben Ereignisse nach ClickHouse schreibt. Eine verdr
 Verbindung erscheint als `kick` mit dem Detail `pending_evicted`. Endet der Prozess wegen eines
 unbehandelten Fehlers, schreibt er vorher eine Zeile vom Typ `fatal` (Art, Meldung, Stack, Tick).
 
+**Seit M3:** `position_invalid` (Figur ohne gültige Zelle oder in Geometrie), `teleport` (jedes
+Zurücksetzen durch den Server, mit Grund und Ort), `vis_worker_down` (die Sichtbarkeitsberechnung
+liefert nicht), `invisible_damage` (Schaden von einem nicht übertragenen Schützen, Prompt 8.4) und alle
+10 Sekunden eine Zeile `stats` mit den Zählern des Shards: Durchläufe, Strahlen, Dauer p50 und p99,
+verschobene Paare und Rückfälle der Sichtbarkeit, `vis_budget_exceeded_total`, `late_reveal`,
+`invisible_damage_total`, `invisible_damage_env_total`, Snapshots und ihre Bytes,
+`snapshot_deferred_total`, `events_dropped_total`, Ablehnungen von Interaktionen nach Grund,
+`target_unknown` und `target_stale`. Der Mitschnitt (`CaptureRecorder`, „wer bekam wen, und warum“)
+läuft nur in Abnahme und Tests. Ab M7 ist er die Grundlage für Replays und die Auswertung von
+Pre-Aim.
+
 `audit_fail` ist ein Stolperdraht: Der Server prüft nach jedem Simulationsschritt, ob die Bewegung
 physikalisch möglich war. Schlägt das an, liegt ein Fehler im Server vor, kein Cheat. Die Figur bleibt
 dann stehen.
 
-## Was M2 noch nicht kann
+## Was M3 noch nicht kann
 
-- **ESP, Radar, Wallhack:** In M2 bekommt jeder Client alle Spieler. Fog-of-War kommt in M3. Damit
-  ist in M2 auch jeder Zeuge jedes Schusses, und der „Wächter gegen unsichtbaren Schaden“
-  (Prompt 8.4) hat noch nichts zu bewachen.
+- **Budget der Sichtbarkeit bei 80 Spielern:** Mit 80 Bots, die im dichtesten Bereich des
+  Blockviertels Türen schalten und in die Obergeschosse gehen, reicht die Rechenzeit eines Durchlaufs
+  auf der Build-Maschine nicht für alle Paare. Dann greift die Rückfallregel aus Prompt 8.2: Ein Paar
+  ohne Ergebnis gilt nach 9 Ticks bis 60 m als sichtbar. Das ist für Sekundenbruchteile ein
+  ESP-Fenster in der Nähe. Es wird gezählt und gemeldet, nie verschwiegen. Nach Entscheidung M3-7
+  gilt deshalb 48 Spieler pro Shard (Voreinstellung von `MAX_PLAYERS`), bis die Messung mit der
+  echten Map (M5) und auf Produktions-Hardware etwas anderes zeigt. Messwerte in [`M3.md`](M3.md).
+- **Der Vorhalt als kleines ESP an Ecken:** Wer an einer Ecke steht, bekommt eine Figur dahinter bis
+  zu 2,8 m früher, als er sie sieht. Das ist die erlaubte Ausnahme aus Prompt 8.2. Ohne sie erschienen
+  Gegner bei jedem Ping sichtbar zu spät.
+- **Peilen mit Geduld und über Voice:** Ein Hörer nähert sich über Minuten der Richtung einer Quelle
+  (siehe Tabelle), zwei Hörer im Voice können grob kreuzpeilen. Das ist gewollte Spielinformation.
+- **Absprachen über die Seiten hinweg (Ghosting):** Ein Polizist, der im Voice eines Räubers sitzt,
+  kennt dessen Position. Das begrenzt erst der Matchmaker (M6). Die Auswertung „zielt auf Figuren, die
+  er nicht übertragen bekam“ (Pre-Aim) kommt in M7 und nutzt den Mitschnitt aus M3.
+- **Rauch, Fahrzeuge, NPCs, Wetter und Nacht als Ablauf:** Die Sichtregeln dafür sind vorbereitet, die
+  Inhalte kommen in M5 und M6. Wetter und Tageszeit sind pro Shard fest.
+- **`late_reveal` pro Zelle:** Gezählt wird nur die Summe pro Shard. Die Aufschlüsselung, an welchen
+  Stellen der Map Figuren zu spät erscheinen, kommt mit der Auswertung in M7.
 - **Aimbot, Triggerbot, Rückstoß-Ausgleich per Makro, Spinbot:** Nicht zu verhindern, nur zu
   erkennen. Die Schuss-Datensätze dafür werden seit M2 geschrieben, die Auswertung (Suspicion
   Score) kommt in M7. Zielwinkel-Sprünge, zu alt gemeldete Sicht-Ticks und rückwärts laufende

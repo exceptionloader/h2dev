@@ -6,17 +6,18 @@ import {
   Button,
   EntityFlag,
   EventType,
+  FeedKind,
   PlayerStatus,
   SelfFlag,
   TICK_RATE,
   type ActionCode,
   type ActionMessage,
   type CharacterState,
-  type PlayerEntity,
   type SelfState,
 } from '@heatrush/protocol';
-import type { Player } from '../world/player';
+import { sameTeam, type Player, type PlayerComponents } from '../world/player';
 import type { World } from '../world/world';
+import type { EntityView, HideSystem, InteractSystem, InterestSystem, MovementApi } from './api';
 import type { LeaveReason, System } from './system';
 import type { WantedSystem } from './wanted';
 
@@ -58,6 +59,11 @@ export interface LifeState {
   jailReason: ArrestKind | 0;
   /** Nur bei Dead: In diesem Tick steigt der Server selbst ein. */
   autoRespawnTick: number;
+  /**
+   * Nur bei Dead: Ab diesem Tick ist die Figur nicht mehr Teil der Welt. Bis dahin liegt sie
+   * sichtbar am Ort ihres Todes (2 Sekunden), danach wird sie niemandem mehr übertragen.
+   */
+  vanishTick: number;
   /** Shard-ID dessen, der zuletzt Schaden gemacht hat (0 = niemand), für Prämien ab M4. */
   lastDamageFrom: number;
   /** Tick des letzten erlittenen Schadens (-Infinity = nie). */
@@ -131,16 +137,29 @@ type Penalty = {
 /**
  * Leben, Status und Spawn (M2.md 3.2). Besitzt player.comp.life. Andere Systeme ändern den
  * Status nur über applyDamage, stun, setStatus, respawn und breakProtection.
+ *
+ * Seit M3 nimmt lifecycle Figuren aus der Welt, die niemand mehr sehen soll (movement.detach):
+ * Tote 2 Sekunden nach dem Umfallen, Häftlinge sofort. Der Respawn stellt sie wieder hinein
+ * (movement.attach) und jeder Beobachter bekommt sie komplett neu (Prompt 8.4 Regel 1 und 3).
+ * Schaden und jeder Statuswechsel beenden ein Versteck und eine laufende Interaktion.
  */
 export class LifecycleSystem implements System {
   readonly name = 'lifecycle';
   readonly actions = [ActionKind.Respawn] as const;
   private world!: World;
+  private movement!: MovementApi;
+  private interact!: InteractSystem;
+  private hide!: HideSystem;
+  private interest!: InterestSystem;
   private readonly spawnCount = { crew: 0, police: 0 };
   private readonly penalties = new Map<string, Penalty>();
 
   init(world: World): void {
     this.world = world;
+    this.movement = world.system<MovementApi>('movement');
+    this.interact = world.system<InteractSystem>('interact');
+    this.hide = world.system<HideSystem>('hide');
+    this.interest = world.system<InterestSystem>('interest');
     for (const spawn of world.level.spawns) this.spawnCount[spawn.side]++;
   }
 
@@ -155,6 +174,7 @@ export class LifecycleSystem implements System {
       protectedUntilTick: tick + SPAWN_PROTECTION_TICKS,
       jailReason: 0,
       autoRespawnTick: 0,
+      vanishTick: 0,
       lastDamageFrom: 0,
       lastDamageTick: Number.NEGATIVE_INFINITY,
     };
@@ -169,6 +189,9 @@ export class LifecycleSystem implements System {
     switch (penalty.status) {
       case PlayerStatus.Dead:
         this.enterDead(player, null, penalty.remainingTicks, false);
+        // Dieser Tod ist längst gemeldet: Am Spawn liegt keine Leiche, die jemand sehen könnte.
+        life.vanishTick = tick;
+        this.movement.detach(player, player.state);
         break;
       case PlayerStatus.Jailed:
         this.enter(player, PlayerStatus.Jailed, penalty.remainingTicks);
@@ -209,6 +232,10 @@ export class LifecycleSystem implements System {
       switch (life.status) {
         case PlayerStatus.Dead:
           if (tick >= life.autoRespawnTick) this.respawn(player);
+          // Wer am Boden liegt, bleibt kurz sichtbar und ist dann nicht mehr Teil der Welt.
+          else if (!player.detached && tick >= life.vanishTick) {
+            this.movement.detach(player, player.state);
+          }
           break;
         case PlayerStatus.Stunned:
           if (life.statusTicks === 0) this.enter(player, PlayerStatus.Alive, 0);
@@ -237,7 +264,7 @@ export class LifecycleSystem implements System {
     if (this.isProtected(player)) out.flags |= SelfFlag.Protected;
   }
 
-  writeEntity(_viewer: Player, target: Player, out: PlayerEntity): void {
+  writeEntity(_viewer: Player, target: Player, out: EntityView): void {
     const life = target.comp.life;
     out.status = life.status;
     // Zielen sieht man nur an einer handlungsfähigen Figur, und nur aus der simulierten Eingabe.
@@ -285,6 +312,9 @@ export class LifecycleSystem implements System {
     const life = target.comp.life;
     const applied = Math.min(life.health, Math.floor(amount));
     if (applied <= 0) return { applied: 0, killed: false };
+    // Schaden beendet ein Versteck und jede laufende Interaktion (Prompt 8.2 und 8.5).
+    this.hide.forceLeave(target, 'damage');
+    this.interact.cancel(target, 'damage');
     life.health -= applied;
     if (source) life.lastDamageFrom = source.id;
     life.lastDamageTick = this.world.tick;
@@ -354,13 +384,16 @@ export class LifecycleSystem implements System {
     const cause = life.status;
     const count = this.spawnCount[player.side];
     const n = count > 0 ? world.random.int(count) : 0;
-    player.state = world.sim.spawnStateFor(player.side, n);
-    player.yaw = world.sim.spawnYawFor(player.side, n);
-    player.pitch = 0;
-    player.lastInput = { ...player.lastInput, moveX: 0, moveZ: 0, buttons: 0 };
+    // Zurück in die Welt: Nur movement versetzt Figuren und hebt detached auf.
+    this.movement.attach(
+      player,
+      world.sim.spawnStateFor(player.side, n),
+      world.sim.spawnYawFor(player.side, n),
+    );
     life.health = MAX_HEALTH;
     life.jailReason = 0;
     life.autoRespawnTick = 0;
+    life.vanishTick = 0;
     life.lastDamageFrom = 0;
     life.lastDamageTick = Number.NEGATIVE_INFINITY;
     life.protectedUntilTick = tick + SPAWN_PROTECTION_TICKS;
@@ -368,6 +401,9 @@ export class LifecycleSystem implements System {
     for (const system of world.systems) {
       if (system !== this) system.onRespawn?.(player);
     }
+    // Jeder Beobachter bekommt die Figur komplett neu, kein Delta über den Sprung hinweg
+    // (Prompt 8.4 Regel 3).
+    this.interest.refresh(player);
     world.telemetry.emit({
       type: 'respawn',
       tick,
@@ -381,10 +417,22 @@ export class LifecycleSystem implements System {
 
   private enter(player: Player, status: PlayerStatus, ticks: number): void {
     const life = player.comp.life;
+    if (status !== PlayerStatus.Alive) {
+      // Wer nicht mehr handlungsfähig ist, sitzt in keinem Versteck und öffnet nichts weiter.
+      // In onJoin (wiederhergestellte Strafe) gibt es die Komponenten dafür noch nicht.
+      const comp: Partial<PlayerComponents> = player.comp;
+      if (comp.hide) {
+        this.hide.forceLeave(player, status === PlayerStatus.Cuffed ? 'arrest' : 'damage');
+      }
+      if (comp.interact) this.interact.cancel(player, 'status');
+    }
     life.status = status;
     life.statusTicks = ticks;
     if (status !== PlayerStatus.Jailed && status !== PlayerStatus.Cuffed) life.jailReason = 0;
     player.frozen = status !== PlayerStatus.Alive;
+    // In der Zelle ist die Figur nicht Teil der Welt: nicht treffbar, niemandem übertragen.
+    // Wohin sie kommt, bestimmt arrest (moveToJail). Bis dahin bleibt sie, wo sie ist.
+    if (status === PlayerStatus.Jailed) this.movement.detach(player, player.state);
   }
 
   /** announce = false: Ein früherer Tod wird nur wiederhergestellt, nicht neu gemeldet. */
@@ -398,12 +446,14 @@ export class LifecycleSystem implements System {
     const tick = this.world.tick;
     life.health = 0;
     life.autoRespawnTick = tick + waitTicks + AUTO_RESPAWN_DELAY_TICKS;
+    life.vanishTick = tick + this.world.limits.fog.deadVisibleTicks;
     this.enter(target, PlayerStatus.Dead, waitTicks);
     if (!announce) return;
     this.world.emit({
       event: { type: EventType.Died, victim: target.id },
       to: { kind: 'witnesses', of: [target.id] },
     });
+    this.feed(FeedKind.Knockout, source, target);
     this.world.telemetry.emit({
       type: 'death',
       tick,
@@ -411,6 +461,29 @@ export class LifecycleSystem implements System {
       playerId: target.id,
       by: source?.id ?? 0,
     });
+  }
+
+  /**
+   * Meldung an die Beteiligten und ihr Team (Prompt 8.2): Spielnamen, kein Ort, keine Entität.
+   * Wer nicht beteiligt war, erfährt nichts. Ein Kill-Feed an alle wäre ein Radar ("wer lebt
+   * noch, wer kämpft gerade") und verriete Namen von Fremden. actor = null: niemand (Sturz,
+   * Verhaftung durch den Server).
+   */
+  feed(kind: FeedKind, actor: Player | null, subject: Player): void {
+    const event = {
+      type: EventType.Feed,
+      kind,
+      actor: actor?.name ?? '',
+      subject: subject.name,
+    } as const;
+    for (const player of this.world.players.values()) {
+      const involved =
+        player === subject ||
+        player === actor ||
+        sameTeam(player, subject) ||
+        (actor !== null && sameTeam(player, actor));
+      if (involved) this.world.emit({ event, to: { kind: 'player', id: player.id } });
+    }
   }
 
   private penaltyFor(player: Player): Penalty | null {

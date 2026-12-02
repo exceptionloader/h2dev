@@ -3,8 +3,13 @@ import {
   ActionError,
   EventType,
   Faction,
+  FeedKind,
+  HitZone,
+  ID_SELF,
   KickReason,
   MAX_EVENTS_PER_MESSAGE,
+  SoundKind,
+  SoundRange,
   type ServerEvent,
 } from '@heatrush/protocol';
 import { SimWorld } from '@heatrush/sim';
@@ -57,6 +62,17 @@ class ProbeSystem implements System {
 }
 
 const died = (victim: number): ServerEvent => ({ type: EventType.Died, victim });
+/**
+ * Eine Meldung ohne Entität und ohne Ort, unterscheidbar an ihrer Nummer. Nur so etwas darf an
+ * alle oder an eine ganze Seite gehen. 8 Byte: 32 davon passen in ein Events-Paket.
+ */
+const note = (n: number): ServerEvent => ({
+  type: EventType.Feed,
+  kind: FeedKind.Knockout,
+  actor: '',
+  subject: String(n),
+});
+const hit: ServerEvent = { type: EventType.HitConfirm, zone: HitZone.Torso, lethal: false };
 const received = (conn: FakeConnection): ServerEvent[] =>
   conn.events().flatMap((message) => message.events);
 
@@ -101,6 +117,13 @@ describe('Welt und Systeme', () => {
       'wanted',
       'combat',
       'arrest',
+      // Seit M3. interest steht am Ende und hat keinen eigenen Tick: net ruft update().
+      'env',
+      'interact',
+      'hide',
+      'objects',
+      'sound',
+      'interest',
       'probe',
     ]);
     expect(() => h.world.system('gibt-es-nicht')).toThrow();
@@ -173,14 +196,14 @@ describe('Ereignisse (ARCHITECTURE.md 2.4)', () => {
       number,
       number,
     ];
-    h.world.emit({ event: died(1), to: { kind: 'player', id: idB } });
-    h.world.emit({ event: died(2), to: { kind: 'faction', faction: Faction.Police } });
-    h.world.emit({ event: died(3), to: { kind: 'faction', faction: Faction.Crew } });
-    h.world.emit({ event: died(4), to: { kind: 'all' } });
+    h.world.emit({ event: hit, to: { kind: 'player', id: idB } });
+    h.world.emit({ event: note(2), to: { kind: 'faction', faction: Faction.Police } });
+    h.world.emit({ event: note(3), to: { kind: 'faction', faction: Faction.Crew } });
+    h.world.emit({ event: note(4), to: { kind: 'all' } });
     h.ticks(1, () => [a, b, p].forEach((conn) => h.input(conn)));
-    expect(received(a)).toEqual([died(3), died(4)]);
-    expect(received(b)).toEqual([died(1), died(3), died(4)]);
-    expect(received(p)).toEqual([died(2), died(4)]);
+    expect(received(a)).toEqual([note(3), note(4)]);
+    expect(received(b)).toEqual([hit, note(3), note(4)]);
+    expect(received(p)).toEqual([note(2), note(4)]);
     // Ein Paket pro Client und Tick, mit dem Tick, in dem verteilt wurde.
     for (const conn of [a, b, p]) {
       expect(conn.events()).toHaveLength(1);
@@ -189,38 +212,139 @@ describe('Ereignisse (ARCHITECTURE.md 2.4)', () => {
     expect(new Set([idA, idB, idP]).size).toBe(3);
   });
 
+  it('lehnt Ereignisse mit Entität oder Ort an alle oder an eine ganze Seite ab (Radar am Fog-of-War vorbei)', async () => {
+    h = await createHarness();
+    const leaky: ServerEvent[] = [
+      died(1),
+      { type: EventType.Stunned, victim: 1 },
+      { type: EventType.Arrested, suspect: 1, kind: 1 },
+      {
+        type: EventType.Shot,
+        shooter: 1,
+        weapon: 1,
+        ox: 0,
+        oy: 0,
+        oz: 0,
+        ex: 1,
+        ey: 1,
+        ez: 1,
+        impact: 0,
+      },
+      { type: EventType.Damage, amount: 5, fromYaw: 100 },
+      { type: EventType.Sound, kind: SoundKind.Shot, sector: 3, range: SoundRange.Mid, volume: 2 },
+      { type: EventType.Contents, object: 0xe000, items: [1] },
+    ];
+    for (const event of leaky) {
+      expect(() => h.world.emit({ event, to: { kind: 'all' } }), String(event.type)).toThrow(
+        /Entität oder einen Ort/,
+      );
+      expect(
+        () => h.world.emit({ event, to: { kind: 'faction', faction: Faction.Police } }),
+        String(event.type),
+      ).toThrow(/Entität oder einen Ort/);
+      // Auch nicht versteckt in der verhüllten Fassung.
+      expect(() => h.world.emit({ event: note(1), veiled: event, to: { kind: 'all' } })).toThrow();
+      // An einen Spieler oder an Zeugen ist dasselbe Ereignis erlaubt.
+      h.world.emit({ event, to: { kind: 'player', id: 1 } });
+      h.world.emit({ event, to: { kind: 'witnesses', of: [1] } });
+    }
+    expect(h.world.drainEvents()).toHaveLength(leaky.length * 2);
+    h.world.emit({ event: note(1), to: { kind: 'all' } });
+    h.world.emit({ event: hit, to: { kind: 'faction', faction: Faction.Crew } });
+    expect(h.world.drainEvents()).toHaveLength(2);
+  });
+
   it('gibt Ereignisse an Zeugen nur, wem die Figur auch im Snapshot übertragen wird', async () => {
     h = await createHarness({
-      interest: {
-        isRelevant: (viewer, target) => !(viewer.name === 'Blind' && target.name === 'X'),
-      },
+      visible: (viewer, target) => !(viewer.name === 'Blind' && target.name === 'X'),
     });
     const x = h.join('x', 'X');
     const seer = h.join('s', 'Seher');
     const blind = h.join('b', 'Blind');
-    const idX = x.welcome()!.playerId;
+    const all = (): void => [x, seer, blind].forEach((conn) => h.input(conn));
+    h.ticks(2, all);
+    const playerX = h.player('x');
+    const idX = playerX.id;
     h.world.emit({ event: died(idX), to: { kind: 'witnesses', of: [idX] } });
-    h.ticks(1, () => [x, seer, blind].forEach((conn) => h.input(conn)));
-    expect(received(seer)).toEqual([died(idX)]);
+    h.ticks(1, all);
+    // Der Zeuge bekommt das Opfer unter seinem eigenen Handle, nie mit der Shard-ID.
+    expect(received(seer)).toEqual([died(h.handleOf(seer, playerX))]);
     // Wer X nicht übertragen bekommt, erfährt auch nichts von ihm (Fog-of-War gilt mit).
     expect(received(blind)).toEqual([]);
-    expect(blind.lastSnapshot()!.entities.map((entity) => entity.id)).not.toContain(idX);
+    expect(h.handleOf(blind, playerX)).toBe(0);
+    expect(blind.lastSnapshot()!.entities).toHaveLength(1);
     // Eine Figur ist nie Zeuge ihrer selbst.
     expect(received(x)).toEqual([]);
-    // Mehrere Figuren: Es reicht, eine davon zu sehen.
-    const idSeer = seer.welcome()!.playerId;
+
+    // Mehrere Figuren: Es reicht, eine davon zu sehen, um Zeuge zu sein. Wer dabei eine
+    // genannte Figur nicht kennt, bekommt aber nur die verhüllte Fassung.
+    const veiled: ServerEvent = {
+      type: EventType.Sound,
+      kind: SoundKind.Shot,
+      sector: 4,
+      range: SoundRange.Near,
+      volume: 3,
+    };
+    const idSeer = h.player('s').id;
+    h.world.emit({ event: died(idX), veiled, to: { kind: 'witnesses', of: [idX, idSeer] } });
+    h.ticks(1, all);
+    expect(received(blind)).toEqual([veiled]);
+    expect(received(seer).at(-1)).toEqual(died(h.handleOf(seer, playerX)));
+    // X sieht den Seher und ist damit Zeuge: Die eigene Figur steht als ID_SELF im Ereignis.
+    expect(received(x)).toEqual([died(ID_SELF)]);
+    // Ohne verhüllte Fassung erfährt der Blinde gar nichts.
     h.world.emit({ event: died(idX), to: { kind: 'witnesses', of: [idX, idSeer] } });
-    h.ticks(1, () => [x, seer, blind].forEach((conn) => h.input(conn)));
-    expect(received(blind)).toEqual([died(idX)]);
+    h.ticks(1, all);
+    expect(received(blind)).toEqual([veiled]);
+  });
+
+  it('verlangt für die volle Fassung auch die Figuren, die ein Ereignis nur verrät (needs)', async () => {
+    h = await createHarness({
+      visible: (viewer, target) => !(viewer.name === 'Blind' && target.name === 'Opfer'),
+    });
+    const shooter = h.join('s', 'Schütze');
+    const victim = h.join('o', 'Opfer');
+    const seer = h.join('z', 'Zeuge');
+    const blind = h.join('b', 'Blind');
+    const all = (): void => [shooter, victim, seer, blind].forEach((conn) => h.input(conn));
+    h.ticks(2, all);
+    const shot = (ex: number, impact: 0 | 1 | 2): ServerEvent => ({
+      type: EventType.Shot,
+      shooter: h.player('s').id,
+      weapon: 1,
+      ox: 0,
+      oy: 1,
+      oz: 0,
+      ex,
+      ey: 1,
+      ez: 0,
+      impact,
+    });
+    // Die Schussbahn endet am Opfer. Wer es nicht sieht, bekommt den Einschlag dahinter.
+    h.world.emit({
+      event: shot(10, 2),
+      veiled: shot(40, 1),
+      needs: [h.player('o').id],
+      to: { kind: 'witnesses', of: [h.player('s').id] },
+    });
+    h.ticks(1, all);
+    expect(received(seer)).toEqual([{ ...shot(10, 2), shooter: h.handleOf(seer, h.player('s')) }]);
+    expect(received(blind)).toEqual([
+      { ...shot(40, 1), shooter: h.handleOf(blind, h.player('s')) },
+    ]);
+    // Das Opfer selbst kennt sich: Es bekommt die volle Fassung.
+    expect(received(victim)).toEqual([
+      { ...shot(10, 2), shooter: h.handleOf(victim, h.player('s')) },
+    ]);
   });
 
   it('sendet höchstens 32 Ereignisse pro Client und Tick, ältere zuerst, und zählt den Rest', async () => {
     h = await createHarness();
     const conn = h.join('a');
-    for (let i = 0; i < 40; i++) h.world.emit({ event: died(i), to: { kind: 'all' } });
+    for (let i = 0; i < 40; i++) h.world.emit({ event: note(i), to: { kind: 'all' } });
     h.ticks(1, () => h.input(conn));
     expect(received(conn)).toEqual(
-      Array.from({ length: MAX_EVENTS_PER_MESSAGE }, (_, i) => died(i)),
+      Array.from({ length: MAX_EVENTS_PER_MESSAGE }, (_, i) => note(i)),
     );
     expect(h.player('a').droppedEvents).toBe(40 - MAX_EVENTS_PER_MESSAGE);
     expect(h.telemetry.events).toContainEqual(
@@ -239,7 +363,7 @@ describe('Ereignisse (ARCHITECTURE.md 2.4)', () => {
     h.ticks(2, () => conns.forEach((conn) => h.input(conn)));
     const lines = () => h.telemetry.events.filter((event) => event.type === 'events_dropped');
     for (let round = 0; round < 3; round++) {
-      for (let i = 0; i < 40; i++) h.world.emit({ event: died(i), to: { kind: 'all' } });
+      for (let i = 0; i < 40; i++) h.world.emit({ event: note(i), to: { kind: 'all' } });
       h.ticks(1, () => conns.forEach((conn) => h.input(conn)));
       expect(lines()).toHaveLength(round + 1);
       expect(lines().at(-1)).toEqual({
@@ -254,7 +378,7 @@ describe('Ereignisse (ARCHITECTURE.md 2.4)', () => {
       expect(h.player(`w-${i}`).droppedEvents).toBe(3 * (40 - MAX_EVENTS_PER_MESSAGE));
     }
     // Ein Tick ohne Verluste schreibt nichts, und nichts wird in den nächsten Tick mitgezählt.
-    h.world.emit({ event: died(1), to: { kind: 'all' } });
+    h.world.emit({ event: note(1), to: { kind: 'all' } });
     h.ticks(2, () => conns.forEach((conn) => h.input(conn)));
     expect(lines()).toHaveLength(3);
   });
@@ -262,11 +386,50 @@ describe('Ereignisse (ARCHITECTURE.md 2.4)', () => {
   it('begrenzt den Ereignis-Ausgang der Welt gegen ein System, das in einer Schleife sendet', async () => {
     h = await createHarness();
     for (let i = 0; i < MAX_PENDING_EVENTS + 5; i++) {
-      h.world.emit({ event: died(1), to: { kind: 'all' } });
+      h.world.emit({ event: note(1), to: { kind: 'all' } });
     }
     expect(h.world.droppedEvents).toBe(5);
     h.ticks(1);
     expect(h.world.drainEvents()).toHaveLength(0);
+  });
+
+  it('hält Snapshot und Ereignisse eines Ticks zusammen unter 1.000 Byte und Ereignisse unter 320', async () => {
+    h = await createHarness();
+    const conns = Array.from({ length: 80 }, (_, i) => h.join(`b-${i}`));
+    const sizes = new Map<number, number>();
+    const shotFrom = (id: number): ServerEvent => ({
+      type: EventType.Shot,
+      shooter: id,
+      weapon: 1,
+      ox: 0,
+      oy: 1,
+      oz: 0,
+      ex: 5,
+      ey: 1,
+      ez: 5,
+      impact: 1,
+    });
+    for (let tick = 0; tick < 12; tick++) {
+      // Jede Figur schießt: 79 fremde Schuss-Spuren pro Zeuge und Tick, weit über der Grenze.
+      for (const player of h.shard.getPlayers()) {
+        h.world.emit({ event: shotFrom(player.id), to: { kind: 'witnesses', of: [player.id] } });
+      }
+      const before = conns.map((conn) => conn.totalBytes);
+      h.ticks(1, () => conns.forEach((conn) => h.input(conn)));
+      conns.forEach((conn, i) => {
+        const bytes = conn.totalBytes - before[i]!;
+        expect(bytes).toBeLessThanOrEqual(1000);
+        sizes.set(i, Math.max(sizes.get(i) ?? 0, bytes));
+      });
+    }
+    // Das Budget wird ausgenutzt, aber nie überschritten.
+    expect(Math.max(...sizes.values())).toBeGreaterThan(900);
+    for (const conn of conns) {
+      // Nach wenigen Ticks hält jeder Client trotzdem alle 79 anderen Figuren.
+      expect(conn.lastSnapshot()!.entities).toHaveLength(79);
+      for (const message of conn.events()) expect(message.events.length).toBeLessThanOrEqual(10);
+    }
+    expect(h.player('b-0').droppedEvents).toBeGreaterThan(0);
   });
 
   it('schickt einem Client ohne Bestätigungen und einer Figur ohne Verbindung nichts', async () => {
@@ -276,7 +439,7 @@ describe('Ereignisse (ARCHITECTURE.md 2.4)', () => {
     h.disconnect(gone);
     h.ticks(DEFAULT_LIMITS.ackPauseTicks + 2, () => h.input(silent, { ackTick: 0 }));
     const before = silent.sent.length;
-    h.world.emit({ event: died(1), to: { kind: 'all' } });
+    h.world.emit({ event: note(1), to: { kind: 'all' } });
     h.ticks(1, () => h.input(silent, { ackTick: 0 }));
     expect(silent.sent.length).toBe(before);
     expect(gone.events()).toHaveLength(0);

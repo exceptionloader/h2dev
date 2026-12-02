@@ -6,11 +6,12 @@ import {
   ArrestKind,
   Button,
   EventType,
-  Faction,
+  FeedKind,
   HitZone,
   PlayerStatus,
   SelfFlag,
   TICK_RATE,
+  isPoliceOutfit,
   unpackLook,
   type ActionCode,
   type SelfState,
@@ -322,7 +323,8 @@ export function cuffTarget(
 ): number {
   if ((buttons & Button.Interact) === 0 || side !== 'police' || !target) return 0;
   if (!self || self.status !== PlayerStatus.Alive) return 0;
-  if (unpackLook(target.look).faction !== Faction.Crew) return 0;
+  // Die Seite ist kein Datenfeld: Polizei erkennt man an der Uniform.
+  if (isPoliceOutfit(unpackLook(target.look).outfit)) return 0;
   const cuffable =
     target.status === PlayerStatus.Stunned || target.status === PlayerStatus.Surrendered;
   return cuffable ? target.id : 0;
@@ -392,8 +394,13 @@ export class DamageMarks {
 }
 
 /**
- * Zeile für die Meldungen am Rand, nur für Ereignisse, die dieser Client bekommen hat (Zeugen).
- * Eine Liste aller Tode im Spiel gibt es absichtlich nicht.
+ * Zeile für die Meldungen am Rand, nur für Ereignisse, die dieser Client bekommen hat: als Zeuge
+ * (Died, Stunned, Arrested mit dem Handle der Figur) oder als Beteiligter und dessen Team (Feed
+ * mit Spielnamen, ohne Ort). Eine Liste aller Tode im Spiel gibt es absichtlich nicht.
+ *
+ * @param selfId ID, unter der die eigene Figur in Ereignissen steht (ID_SELF)
+ * @param nameOf Name zu einem Handle oder Team-Platz. Fremde haben keinen Spielnamen: Der
+ *   Aufrufer nennt für sie, was man sieht (ihre Kleidung).
  */
 export function feedMessage(
   event: ServerEvent,
@@ -418,6 +425,17 @@ export function feedMessage(
           : 'combat.feedArrestedTaser',
         { name: name(event.suspect) },
       );
+    case EventType.Feed: {
+      const { actor, subject } = event;
+      if (event.kind === FeedKind.Knockout) {
+        return actor.length > 0
+          ? msg('feed.knockout', { actor, subject })
+          : msg('feed.knockoutNoActor', { subject });
+      }
+      return actor.length > 0
+        ? msg('feed.arrested', { actor, subject })
+        : msg('feed.arrestedNoActor', { subject });
+    }
     default:
       return null;
   }

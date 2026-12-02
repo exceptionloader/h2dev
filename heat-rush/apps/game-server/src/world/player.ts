@@ -47,6 +47,10 @@ export interface PlayerView {
   readonly instanceId: string | null;
   /** Seite des Spielers. Stammt nur aus dem Ticket, nie aus einer Nachricht des Clients. */
   readonly faction: Faction;
+  /** Party aus dem Ticket (0 = allein). Team: gleiche Seite und gleiche Party ungleich 0. */
+  readonly party: number;
+  /** Platz in der Sichtbarkeitsberechnung (0 bis VIS_SLOTS - 1), fest, solange es die Figur gibt. */
+  readonly visSlot: number;
   /**
    * Eingabegerät, das der Client beim Anmelden genannt hat. Ungeprüfte Angabe: Sie dient nur
    * der Auswertung (Anti-Cheat) und gibt keine Rechte.
@@ -67,6 +71,11 @@ export interface PlayerView {
   readonly connected: boolean;
   /** Eingefroren: Die Bewegung rechnet mit neutraler Eingabe (Status nicht Alive). */
   readonly frozen: boolean;
+  /**
+   * Die Figur ist absichtlich nicht Teil der Welt (Versteck, Zelle, tot): keine Bewegung, kein
+   * Treffer, keine Übertragung an Fremde.
+   */
+  readonly detached: boolean;
   /** Letzter Tick, in dem eine echte Eingabe des Clients simuliert wurde. */
   readonly lastAppliedTick: number;
   readonly rttMs: number;
@@ -92,6 +101,10 @@ export interface PlayerInit {
   faction: Faction;
   /** Seite in der Schreibweise der Level-Daten. */
   side: Side;
+  /** Party aus dem Ticket, 0 = allein. Ohne Angabe 0. */
+  party?: number;
+  /** Platz in der Sichtbarkeitsberechnung. Ohne Angabe 0 (nur für Tests ohne Shard). */
+  visSlot?: number;
   device: InputDevice;
   /** Der wievielte Spawn dieser Seite (für den Sturz in den Abgrund). */
   spawnIndex: number;
@@ -118,6 +131,8 @@ export class Player implements PlayerView {
   readonly instanceId: string | null;
   readonly faction: Faction;
   readonly side: Side;
+  readonly party: number;
+  readonly visSlot: number;
   readonly spawnIndex: number;
   device: InputDevice;
 
@@ -127,6 +142,12 @@ export class Player implements PlayerView {
   pitch = 0;
   /** Kernfeld: gesetzt, rechnet movement mit neutraler Eingabe (Schwerkraft läuft weiter). */
   frozen = false;
+  /**
+   * Kernfeld: Die Figur ist absichtlich nicht Teil der Welt. Nur movement setzt es (detach,
+   * attach). Solange es gesetzt ist, wird die Figur nicht simuliert, ist nicht treffbar und
+   * wird Fremden nicht übertragen.
+   */
+  detached = false;
   input: TickInput;
   /**
    * Komponenten der Systeme. Sie existieren ab onJoin des jeweiligen Systems. Fremde
@@ -186,8 +207,11 @@ export class Player implements PlayerView {
   rttMs = 0;
   private readonly sentTicks = new Uint32Array(RTT_RING);
   private readonly sentTimes = new Float64Array(RTT_RING);
-  /** IDs der Spieler, deren Stammdaten (Name) dieser Client bereits kennt. */
-  readonly known = new Set<number>();
+  /**
+   * Zählt die Verbindungen, die diese Figur gesteuert haben. Was ein Client schon bekommen hat
+   * (gesendeter Stand, bekannte Namen), gilt nur für die Verbindung, die es bekam.
+   */
+  connectionEpoch = 0;
 
   constructor(init: PlayerInit) {
     this.id = init.id;
@@ -196,6 +220,8 @@ export class Player implements PlayerView {
     this.instanceId = init.instanceId;
     this.faction = init.faction;
     this.side = init.side;
+    this.party = init.party ?? 0;
+    this.visSlot = init.visSlot ?? 0;
     this.device = init.device;
     this.spawnIndex = init.spawnIndex;
     this.state = init.state;
@@ -230,6 +256,7 @@ export class Player implements PlayerView {
    */
   attachConnection(tick: number, device: InputDevice): void {
     this.connected = true;
+    this.connectionEpoch++;
     this.device = device;
     // Was die alte Verbindung gedrückt hielt, gilt für die neue nicht weiter.
     this.lastInput = { moveX: 0, moveZ: 0, yaw: this.input.yaw, buttons: 0 };
@@ -250,7 +277,6 @@ export class Player implements PlayerView {
     this.highestReportedAck = 0;
     this.rttMs = 0;
     this.sentTicks.fill(0);
-    this.known.clear();
   }
 
   /** Die Verbindung ist weg. Die Figur bleibt und steht ab sofort still. */
@@ -259,7 +285,6 @@ export class Player implements PlayerView {
     this.disconnectedAtTick = tick;
     this.carriedViolationScore = violationScore;
     this.inputs.clear();
-    this.known.clear();
   }
 
   recordSnapshotSent(tick: number, nowMs: number): void {
@@ -278,6 +303,14 @@ export class Player implements PlayerView {
       this.rttMs = this.rttMs === 0 ? sample : this.rttMs * 0.9 + sample * 0.1;
     }
   }
+}
+
+/**
+ * Gehören zwei Figuren zum selben Team? Gleiche Seite und gleiche Party ungleich 0. Wer allein
+ * spielt (Party 0), hat kein Team. Eine Figur ist nicht ihr eigenes Teammitglied.
+ */
+export function sameTeam(a: PlayerView, b: PlayerView): boolean {
+  return a !== b && a.party !== 0 && a.party === b.party && a.faction === b.faction;
 }
 
 /** Eingabe ohne Bewegung und ohne Tasten. Blick, Slot und Darstellungsverzögerung bleiben. */

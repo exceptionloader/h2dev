@@ -5,10 +5,15 @@ import {
   Button,
   EntityFlag,
   EventType,
+  FeedKind,
   PlayerStatus,
+  SelfField,
   SelfFlag,
+  isHandle,
   type DiedEvent,
+  type FeedEvent,
   type InputMessage,
+  type ServerEvent,
 } from '@heatrush/protocol';
 import { anglesTo, type Angles } from '@heatrush/redteam';
 import { CAMERA, LOADOUTS, WEAPONS, WeaponId, cameraPosition } from '@heatrush/sim';
@@ -38,6 +43,21 @@ const NAMES: Record<PlayerStatus, string> = {
   [PlayerStatus.Cuffed]: 'Cuffed',
   [PlayerStatus.Jailed]: 'Jailed',
 };
+
+/**
+ * Restzeit des eigenen Status, wie der Client sie kennt: Seit Protokoll 3 sendet der Server sie
+ * beim Wechsel, dazwischen zählt der Client selbst herunter.
+ */
+function statusTicksLeft(conn: FakeConnection): number {
+  const snapshots = conn.snapshots();
+  const now = snapshots.at(-1)!.tick;
+  for (let i = snapshots.length - 1; i >= 0; i--) {
+    const snapshot = snapshots[i]!;
+    if ((snapshot.raw.selfMask & SelfField.Status) === 0) continue;
+    return Math.max(0, snapshot.raw.self.statusTicks - (now - snapshot.tick));
+  }
+  throw new Error('Der Client hat nie einen Status bekommen');
+}
 
 /** Bringt eine Figur über erlaubte Übergänge in den gewünschten Status. */
 function bringTo(life: LifecycleSystem, player: Player, status: PlayerStatus): void {
@@ -234,11 +254,25 @@ describe('Leben, Tod und Respawn', () => {
     });
     expect(victim.frozen).toBe(true);
     play(1, [victimConn, witness, attacker]);
-    const died: DiedEvent = { type: EventType.Died, victim: victim.id };
-    expect(witness.events().flatMap((message) => message.events)).toEqual([died]);
-    expect(attacker.events().flatMap((message) => message.events)).toEqual([died]);
+    const eventsOf = (conn: FakeConnection): ServerEvent[] =>
+      conn.events().flatMap((message) => message.events);
+    // Seit M3 bekommen die Beteiligten (und ihr Team) dazu eine Meldung mit Namen, ohne Ort.
+    // Wer nur zusah, bekommt sie nicht: Der Name eines Fremden steht nur in Ereignissen, an
+    // denen man beteiligt ist (Prompt 8.2).
+    const line: FeedEvent = {
+      type: EventType.Feed,
+      kind: FeedKind.Knockout,
+      actor: 'schuetze',
+      subject: 'opfer',
+    };
+    // Jeder Zeuge bekommt das Opfer unter seinem eigenen Handle, nie mit der Shard-ID.
+    for (const conn of [witness, attacker]) {
+      const died: DiedEvent = { type: EventType.Died, victim: h.handleOf(conn, victim) };
+      expect(isHandle(died.victim)).toBe(true);
+      expect(eventsOf(conn)).toEqual(conn === attacker ? [died, line] : [died]);
+    }
     // Das Opfer erfährt den Tod aus dem eigenen Zustand, nicht als Zeuge seiner selbst.
-    expect(victimConn.events()).toHaveLength(0);
+    expect(eventsOf(victimConn)).toEqual([line]);
     expect(victimConn.lastSnapshot()!.self).toMatchObject({
       health: 0,
       status: PlayerStatus.Dead,
@@ -292,13 +326,13 @@ describe('Leben, Tod und Respawn', () => {
       expect.objectContaining({ type: 'action_rejected', code: ActionError.TooEarly }),
     );
     // Die Wartezeit zählt im eigenen Zustand herunter.
-    const remaining = conn.lastSnapshot()!.self.statusTicks;
+    const remaining = statusTicksLeft(conn);
     expect(remaining).toBe(RESPAWN_WAIT_TICKS - 100);
     play(remaining - 1, [conn]);
     h.action(conn);
     expect(conn.actionResults().at(-1)!.code).toBe(ActionError.TooEarly);
     play(1, [conn]);
-    expect(conn.lastSnapshot()!.self.statusTicks).toBe(0);
+    expect(statusTicksLeft(conn)).toBe(0);
     h.action(conn);
     expect(conn.actionResults().at(-1)!.code).toBe(ACTION_OK);
     expect(player.comp.life).toMatchObject({ health: MAX_HEALTH, status: PlayerStatus.Alive });

@@ -1,9 +1,14 @@
 import {
+  EventType,
+  HidePhase,
   InputDevice,
   LEAD_UNKNOWN,
+  ObjectKind,
+  ObjectState,
   PROTOCOL_VERSION,
   PlayerStatus,
   ProtocolError,
+  StateFlag,
   TICK_MS,
   TICK_RATE,
   VIEW_DELAY_UNITS_PER_TICK,
@@ -14,13 +19,16 @@ import {
   type CharacterState,
   type Faction,
   type KickReason,
+  type ObjectRecord,
   type SelfState,
   type ServerEvent,
   type SnapshotMessage,
+  type TeamMarker,
   type WelcomeMessage,
 } from '@heatrush/protocol';
 import { substituteInput, type SimInput, type SimWorld } from '@heatrush/sim';
 import { SnapshotInterpolator, type RemoteEntity } from './interpolation';
+import { SnapshotState } from './snapshot';
 
 /** Kleinster gemeinsamer Nenner von Browser-WebSocket und der Node-Bibliothek "ws". */
 export interface SocketLike {
@@ -44,13 +52,17 @@ export interface InputSample {
   buttons: number;
   /** Gewählter Waffen-Slot, 0 bis WEAPON_SLOTS - 1. */
   slot: number;
-  /** Entität für "interagieren" (0 = keine). */
+  /**
+   * Ziel für "interagieren" (0 = keins): das Handle einer Entität (RemoteEntity.id) oder die ID
+   * eines Welt-Objekts. Die Shard-ID einer Figur kennt der Client nicht.
+   */
   target: number;
 }
 
 /**
- * Stammdaten eines anderen Spielers, wie der Server sie mitgeteilt hat. Die Seite gehört nicht
- * dazu: Ob jemand Polizist ist, zeigt nur seine Uniform (unpackLook(entity.look).faction).
+ * Stammdaten eines Teammitglieds, wie der Server sie mitgeteilt hat. Fremde haben keinen Namen.
+ * Die Seite gehört nie dazu: Ob jemand Polizist ist, zeigt nur seine Uniform
+ * (isPoliceOutfit(unpackLook(entity.look).outfit)).
  */
 export interface PlayerInfo {
   name: string;
@@ -198,7 +210,12 @@ export class GameClient {
   private readonly options: GameClientOptions;
   private readonly now: () => number;
   private readonly interpolator = new SnapshotInterpolator();
+  /** Namen der Teammitglieder nach Team-Platz (1 bis 15). */
   private readonly infos = new Map<number, PlayerInfo>();
+  /** Der Stand aus den Delta-Snapshots: Entitäten nach Handle, Objekte, Team-Marker. */
+  private readonly snapshots = new SnapshotState();
+  /** Inhalt der Container, die dieser Spieler geöffnet hat, nach Objekt-ID. */
+  private readonly contents = new Map<number, readonly number[]>();
 
   private currentStatus: ClientStatus = 'connecting';
   private closeCause: CloseCause | null = null;
@@ -293,6 +310,11 @@ export class GameClient {
     return this.welcome?.resumed ?? false;
   }
 
+  /** Wetter und Tageszeit des Shards (siehe unpackEnv, displayRange). 0 vor der Anmeldung. */
+  get env(): number {
+    return this.welcome?.env ?? 0;
+  }
+
   /**
    * Eigener Zustand aus dem letzten Snapshot: Leben, Status, Heat, Munition. Diese Werte werden
    * nie vorhergesagt, sie kommen immer vom Server. null, solange noch kein Snapshot da ist.
@@ -310,13 +332,33 @@ export class GameClient {
     return this.predicted;
   }
 
+  /** Name zu einem Team-Platz (RemoteEntity.id 1 bis 15). Fremde haben keinen Namen. */
   getName(id: number): string | undefined {
     return this.infos.get(id)?.name;
   }
 
-  /** Stammdaten (Name) eines anderen Spielers, solange er übertragen wird. */
+  /** Stammdaten (Name) eines Teammitglieds nach Team-Platz. */
   getPlayerInfo(id: number): Readonly<PlayerInfo> | undefined {
     return this.infos.get(id);
+  }
+
+  /** Zuletzt gemeldeter Zustand der Türen und Container, die dieser Client je gesehen hat. */
+  getObjects(): ReadonlyMap<number, ObjectRecord> {
+    return this.snapshots.objects;
+  }
+
+  /** Teammitglieder ohne Sichtkontakt: grobe Lage (TEAM_MARKER_UNIT) und Status. */
+  getTeamMarkers(): ReadonlyMap<number, TeamMarker> {
+    return this.snapshots.team;
+  }
+
+  /**
+   * Inhalt eines Containers (Nummern aus ITEMS in packages/content), den dieser Spieler selbst
+   * geöffnet hat. undefined: nie geöffnet. Den Inhalt fremder oder geschlossener Container
+   * kennt der Client nicht, der Server schickt ihn erst nach dem Öffnen und nur dem Öffnenden.
+   */
+  getContents(objectId: number): readonly number[] | undefined {
+    return this.contents.get(objectId);
   }
 
   // -------------------------------------------------------------------------
@@ -401,7 +443,14 @@ export class GameClient {
         this.handleWelcome(message);
         break;
       case 'snapshot':
-        if (this.currentStatus === 'playing') this.handleSnapshot(message);
+        if (this.currentStatus !== 'playing') break;
+        try {
+          this.handleSnapshot(message);
+        } catch (error) {
+          // Ein Delta für eine Entität, die dieser Client nicht hält: Der Stand ist kaputt.
+          if (!(error instanceof ProtocolError)) throw error;
+          this.finish({ kind: 'protocol_error', detail: error.message });
+        }
         break;
       case 'playerInfo':
         this.infos.set(message.id, { name: message.name });
@@ -412,6 +461,7 @@ export class GameClient {
       case 'events':
         if (this.currentStatus !== 'playing') break;
         for (const event of message.events) {
+          if (event.type === EventType.Contents) this.contents.set(event.object, event.items);
           this.options.onEvent?.(event, message.tick);
           // Ein Callback darf die Verbindung schließen. Danach wird nichts mehr gemeldet.
           if (this.currentStatus !== 'playing') break;
@@ -436,6 +486,11 @@ export class GameClient {
       return;
     }
     this.welcome = message;
+    // Die Simulationswelt kann von einer früheren Verbindung stammen: Türen zurück auf den
+    // Stand der Level-Daten. Was davon abweicht, meldet der Server, sobald die Tür in Sicht ist.
+    for (const door of this.world.level.doors ?? []) {
+      if (this.world.occluderIds().includes(door.id)) this.world.setOccluder(door.id, door.closed);
+    }
     this.predicted = message.state;
     this.previous = message.state;
     this.lastRealInput = { moveX: 0, moveZ: 0, yaw: message.yaw, buttons: 0 };
@@ -563,10 +618,36 @@ export class GameClient {
     return { moveX: 0, moveZ: 0, yaw: input.yaw, buttons: 0 };
   }
 
+  /**
+   * Nimmt der Server die Figur aus der Welt, simuliert er sie nicht mehr: Sie steht ohne
+   * Geschwindigkeit und ohne Bodenkontakt an ihrem Platz (im Versteck am Anker, in der Zelle,
+   * tot nach kurzer Zeit). Die Vorhersage rechnet dann ebenfalls nicht, sonst wiche sie in
+   * jedem Tick vom Server ab.
+   *
+   * Für das Versteck gibt es ein Feld (hidePhase). Für Tod und Zelle gibt es keins: Dort zeigt
+   * es der Zustand selbst. Eine Figur, die nicht lebt und noch simuliert wird, steht am Boden
+   * oder fällt, sie schwebt nie reglos.
+   */
+  private frozen(): boolean {
+    const self = this.selfState;
+    if (self === null) return false;
+    if (self.hidePhase === HidePhase.Hidden) return true;
+    if (self.status === PlayerStatus.Alive) return false;
+    const state = self.state;
+    return (
+      state.vx === 0 && state.vy === 0 && state.vz === 0 && (state.flags & StateFlag.Grounded) === 0
+    );
+  }
+
+  /** Ein Tick der eigenen Figur, wie der Server ihn rechnet. */
+  private predict(state: CharacterState, input: SimInput): CharacterState {
+    return this.frozen() ? state : this.world.step(state, this.effectiveInput(input));
+  }
+
   /** Simuliert einen Tick der eigenen Figur und merkt ihn für den späteren Abgleich. */
   private advance(input: SimInput, nowMs: number, synthetic: boolean): void {
     this.previous = this.predicted;
-    this.predicted = this.world.step(this.predicted, this.effectiveInput(input));
+    this.predicted = this.predict(this.predicted, input);
     this.pending.push({
       tick: this.clientTick,
       input,
@@ -676,17 +757,16 @@ export class GameClient {
     this.lastSnapshotAtMs = nowMs;
     this.stats.snapshotsReceived++;
 
-    this.interpolator.push(snapshot.tick, snapshot.entities, nowMs);
-    if (this.infos.size > snapshot.entities.length) {
-      const present = new Set(snapshot.entities.map((entity) => entity.id));
-      for (const id of this.infos.keys()) {
-        if (!present.has(id)) this.infos.delete(id);
-      }
-    }
-
     const wasAlive = this.selfState === null || this.selfState.status === PlayerStatus.Alive;
-    this.selfState = snapshot.self;
-    const isAlive = snapshot.self.status === PlayerStatus.Alive;
+    const wasFrozen = this.frozen();
+    // Jeder Snapshot ist ein Delta gegen den Stand, den dieser Client hält (snapshot.ts). Passt
+    // er nicht dazu, wirft apply(), und die Verbindung endet: Der Stand wäre kaputt.
+    const changes = this.snapshots.apply(snapshot);
+    for (const record of changes.objects) this.applyObject(record);
+    this.interpolator.push(snapshot.tick, changes.removed, changes.updated, nowMs);
+    const self = this.snapshots.self!;
+    this.selfState = self;
+    const isAlive = self.status === PlayerStatus.Alive;
 
     // --- Abgleich der eigenen Figur
     // Der Snapshot enthält den Zustand nach Server-Tick T. Alle eigenen Einträge bis T sind
@@ -708,33 +788,52 @@ export class GameClient {
     if (dropCount > 0) this.pending.splice(0, dropCount);
     this.stats.pendingInputs = this.pending.length;
 
-    if (!(expected && statesMatch(expected, snapshot.self.state))) {
-      this.rebase(snapshot, expected !== null);
-    } else if (wasAlive !== isAlive && this.pending.length > 0) {
-      // Der Status hat gewechselt: Die offenen Ticks wurden mit der falschen Annahme
-      // vorhergesagt (mit Tasten statt ohne oder umgekehrt). Das ist keine Korrektur der
-      // Bewegung, der bestätigte Tick stimmte ja.
-      this.rebase(snapshot, false);
+    const hideChanged = wasFrozen !== this.frozen();
+    if (!(expected && statesMatch(expected, self.state))) {
+      // Nimmt der Server die Figur aus der Welt oder stellt er sie wieder hinein (Versteck,
+      // Zelle, Tod), versetzt er sie: Das ist kein Fehler der Vorhersage.
+      this.rebase(snapshot.tick, self.state, expected !== null && !hideChanged);
+    } else if ((wasAlive !== isAlive || hideChanged) && this.pending.length > 0) {
+      // Der Status hat gewechselt, oder die Figur ist jetzt aus der Welt genommen (oder wieder da):
+      // Die offenen Ticks wurden mit der falschen Annahme vorhergesagt (mit Tasten statt ohne,
+      // mit Bewegung statt ohne, oder umgekehrt). Das ist keine Korrektur der Bewegung, der
+      // bestätigte Tick stimmte ja.
+      this.rebase(snapshot.tick, self.state, false);
     }
     this.steer(snapshot, nowMs);
   }
 
+  /**
+   * Türen schaltet der Client auch in seiner eigenen Simulation: So sagt er die Bewegung mit
+   * demselben Türzustand vorher wie der Server.
+   */
+  private applyObject(record: ObjectRecord): void {
+    if (record.kind !== ObjectKind.Door) return;
+    const closed = record.state === ObjectState.Closed;
+    // Eine Tür, die das Level dieses Clients nicht kennt, ändert nichts an der Vorhersage.
+    if (this.world.occluderIds().includes(record.id)) this.world.setOccluder(record.id, closed);
+  }
+
   /** Vorhersage war falsch oder nicht prüfbar: vom Server-Zustand aus neu vorhersagen. */
-  private rebase(snapshot: SnapshotMessage, countAsCorrection: boolean): void {
+  private rebase(
+    snapshotTick: number,
+    serverState: CharacterState,
+    countAsCorrection: boolean,
+  ): void {
     const before = this.predicted;
-    let state = snapshot.self.state;
+    let state = serverState;
 
     // Ticks zwischen dem Snapshot und der ersten eigenen Eingabe (direkt nach dem Verbinden):
     // Der Server rechnet dort ohne Tasten. Die Vorhersage tut dasselbe.
     const first = this.pending[0];
     const lastTick = first ? first.tick - 1 : this.clientTick;
-    const gap = Math.min(Math.max(0, lastTick - snapshot.tick), MAX_PENDING_INPUTS);
+    const gap = Math.min(Math.max(0, lastTick - snapshotTick), MAX_PENDING_INPUTS);
     const idle: SimInput = { moveX: 0, moveZ: 0, yaw: this.lastRealInput.yaw, buttons: 0 };
-    for (let i = 0; i < gap; i++) state = this.world.step(state, idle);
+    for (let i = 0; i < gap; i++) state = this.predict(state, idle);
 
     for (const entry of this.pending) {
       // Mit dem Status aus diesem Snapshot: Er gilt für die offenen Ticks als beste Annahme.
-      state = this.world.step(state, this.effectiveInput(entry.input));
+      state = this.predict(state, entry.input);
       entry.after = state;
     }
     this.predicted = state;

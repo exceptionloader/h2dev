@@ -16,14 +16,24 @@ export interface CombatHudFrame {
   nowMs: number;
   /** Blickrichtung der Kamera in Protokoll-Einheiten (für die Treffer-Richtungen). */
   cameraYaw: number;
-  /** Ring um das Fadenkreuz: Ergeben oder Handschellen, 0 bis 1. null ohne Halten. */
-  hold: { kind: 'surrender' | 'cuff'; progress: number } | null;
+  /**
+   * Ring um das Fadenkreuz, 0 bis 1: Ergeben (zählt der Client mit, als Hinweis) oder eine
+   * Interaktion, deren Fortschritt der Server meldet (Handschellen, Öffnen, Versteck verlassen).
+   * seconds ist die Restzeit in ganzen Sekunden. null ohne Halten.
+   */
+  hold: {
+    kind: 'surrender' | 'cuff' | 'open' | 'leave';
+    progress: number;
+    seconds: number;
+  } | null;
   /** Hinweis, warum Ergeben gerade nicht geht. */
   surrenderNeedsHeat: boolean;
   ammo: AmmoWarning;
   /** Nachladen: Anteil 0..1, NaN bei unbekanntem Fortschritt, null ohne Nachladen. */
   reload: number | null;
   downed: DownedScreen | null;
+  /** Ob der Spieler ein Team hat: Dann nennt der Bildschirm für K. o. und Zelle dessen Marker. */
+  hasTeam: boolean;
 }
 
 const NOTICE_MS = 3500;
@@ -64,6 +74,7 @@ export class CombatHud {
   private readonly downedTitle = el('h2', 'downed-title');
   private readonly downedTime = el('p', 'downed-time');
   private readonly downedHint = el('p', 'downed-hint');
+  private readonly downedView = el('p', 'downed-view');
   private readonly respawn = el('button', 'downed-respawn');
 
   private hitUntilMs = 0;
@@ -103,18 +114,20 @@ export class CombatHud {
       this.holdRing,
       this.holdLabel,
       this.clickCue,
-      this.feedList,
       this.notice,
       this.ammoWarning,
       this.reloadBar,
     );
+    // Die Meldungen liegen über dem Bildschirm für K. o. und Zelle: Wer dort wartet, sieht die
+    // Welt nicht mehr, aber weiter, was mit ihm und seinem Team passiert (Entwurf M3, 6).
+    byId('hud-top').append(this.feedList);
 
     // Eigene Ebene über der Touch-Bedienung: Der Knopf muss auch dort antippbar sein.
     this.respawn.type = 'button';
     bindText(this.respawn, msg('combat.respawn'));
     this.respawn.addEventListener('click', () => onRespawn());
     const panel = el('div', 'downed-panel');
-    panel.append(this.downedTitle, this.downedTime, this.respawn, this.downedHint);
+    panel.append(this.downedTitle, this.downedTime, this.respawn, this.downedHint, this.downedView);
     this.downed.append(panel);
     this.downed.setAttribute('role', 'dialog');
     this.downed.hidden = true;
@@ -186,7 +199,7 @@ export class CombatHud {
     this.updateFeed(now, localeChanged);
     this.updateHold(frame, localeChanged);
     this.updateAmmo(frame, localeChanged);
-    this.updateDowned(frame.downed, localeChanged);
+    this.updateDowned(frame.downed, frame.hasTeam, localeChanged);
   }
 
   /** Für den Browser-Test: was gerade sichtbar ist. */
@@ -238,13 +251,18 @@ export class CombatHud {
     if (hold) {
       this.holdRing.style.setProperty('--progress', hold.progress.toFixed(3));
     }
-    const state = hold ? hold.kind : frame.surrenderNeedsHeat ? 'needHeat' : '';
+    const kind = hold ? hold.kind : frame.surrenderNeedsHeat ? 'needHeat' : '';
+    // Die Restzeit steht nur bei Dingen, deren Dauer der Server zählt und meldet.
+    const state = hold && hold.kind === 'open' ? `open:${hold.seconds}` : kind;
     this.holdLabel.hidden = state === '';
     if (state === this.shownHold && !localeChanged) return;
     this.shownHold = state;
-    if (state === 'surrender') this.holdLabel.textContent = t('combat.surrendering');
-    else if (state === 'cuff') this.holdLabel.textContent = t('combat.cuffing');
-    else if (state === 'needHeat') this.holdLabel.textContent = t('combat.surrenderNeedHeat');
+    if (kind === 'surrender') this.holdLabel.textContent = t('combat.surrendering');
+    else if (kind === 'cuff') this.holdLabel.textContent = t('combat.cuffing');
+    else if (kind === 'leave') this.holdLabel.textContent = t('hide.leaving');
+    else if (kind === 'open') {
+      this.holdLabel.textContent = t('interact.progress', { seconds: hold?.seconds ?? 0 });
+    } else if (kind === 'needHeat') this.holdLabel.textContent = t('combat.surrenderNeedHeat');
   }
 
   private updateAmmo(frame: CombatHudFrame, localeChanged: boolean): void {
@@ -269,8 +287,14 @@ export class CombatHud {
     }
   }
 
-  private updateDowned(downed: DownedScreen | null, localeChanged: boolean): void {
-    const signature = downed ? `${downed.kind}:${downed.seconds}:${downed.canRespawn}` : '';
+  private updateDowned(
+    downed: DownedScreen | null,
+    hasTeam: boolean,
+    localeChanged: boolean,
+  ): void {
+    const signature = downed
+      ? `${downed.kind}:${downed.seconds}:${downed.canRespawn}:${hasTeam}`
+      : '';
     if (signature === this.shownDowned && !localeChanged) return;
     this.shownDowned = signature;
     this.downed.hidden = downed === null;
@@ -293,6 +317,10 @@ export class CombatHud {
     this.respawn.disabled = !downed.canRespawn;
     this.downedHint.hidden = !(dead && downed.canRespawn);
     this.downedHint.textContent = t('combat.respawnAuto');
+    // Tote und Häftlinge bekommen vom Server keine Figuren mehr, nur die Marker ihres Teams.
+    this.downedView.textContent = dead
+      ? t(hasTeam ? 'death.teamOnly' : 'death.noView')
+      : t('death.jailNoView');
     if (dead && downed.canRespawn && document.activeElement !== this.respawn) {
       this.respawn.focus({ preventScroll: true });
     }

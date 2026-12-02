@@ -2,17 +2,26 @@ import { GameClient, type InputSample, type SocketLike } from '@heatrush/client-
 import { GRAYBOX_LEVEL } from '@heatrush/content';
 import {
   Button,
+  HANDLE_MIN,
   KickReason,
   PITCH_LIMIT,
   PlayerStatus,
   SNAPSHOT_RATE,
   TICK_MS,
 } from '@heatrush/protocol';
-import { issueTicket } from '@heatrush/session';
+import { issueTicket, type TicketSide } from '@heatrush/session';
 import { SimWorld } from '@heatrush/sim';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { MemoryTelemetry, Shard, type Connection } from '../src/index';
-import { SECRET } from './helpers';
+import {
+  MemoryTelemetry,
+  SeededRandom,
+  Shard,
+  type Connection,
+  type InterestSystem,
+  type LifecycleSystem,
+  type Player,
+} from '../src/index';
+import { SECRET, ScriptedVisibility } from './helpers';
 
 /**
  * Netzwerk im Zeitraffer: Client und Shard laufen im selben Prozess an einer virtuellen Uhr.
@@ -238,7 +247,10 @@ function wander(sim: Simulation): (elapsedMs: number) => void {
       pitch: (yaw % (2 * PITCH_LIMIT + 1)) - PITCH_LIMIT,
       buttons: movement | combat,
       slot: yaw & 3,
-      target: yaw >> 6,
+      // Seit Protokoll 3 ist der Bereich 16 bis 255 reserviert. Das Feld wechselt weiter mit,
+      // aber nie zusammen mit Interact: Ein ehrlicher Client interagiert nur mit Zielen, die
+      // er bekommen hat, und allein in der Welt hat er keins.
+      target: (yaw & 32) !== 0 ? 0 : HANDLE_MIN + (yaw >> 6),
     };
   };
 }
@@ -258,7 +270,7 @@ describe('Netcode im Zeitraffer', () => {
   });
 
   const settleAndCompare = (sim: Simulation): void => {
-    sim.input = { ...NEUTRAL, pitch: -1234, buttons: Button.Aim, slot: 2, target: 77 };
+    sim.input = { ...NEUTRAL, pitch: -1234, buttons: Button.Aim, slot: 2, target: 300 };
     sim.run(3000);
     const server = sim.serverState.state;
     const predicted = sim.client.predictedState;
@@ -271,7 +283,7 @@ describe('Netcode im Zeitraffer', () => {
       pitch: -1234,
       buttons: Button.Aim,
       slot: 2,
-      target: 77,
+      target: 300,
     });
     expect(sim.client.self).toMatchObject({ slot: 2, health: 100, status: PlayerStatus.Alive });
     // Der letzte Snapshot ist ein paar Ticks alt (Laufzeit). Die Figur steht längst still.
@@ -787,5 +799,322 @@ describe('Netcode im Zeitraffer', () => {
       expect(fast.path).toBeLessThan(5);
       expect(kick.tick).toBeLessThan(10 * 30);
     });
+  });
+});
+
+/**
+ * Mehrere Clients an einem Shard, jeder über eine eigene Leitung mit Verzögerung und Schwankung.
+ * Die Sicht folgt einem Drehbuch (ScriptedVisibility), damit Figuren ständig auftauchen und
+ * verschwinden. Nach jedem Tick merkt sich der Test, wen der Server wem übertragen wollte.
+ */
+interface Peer {
+  uid: string;
+  client: GameClient;
+  world: SimWorld;
+  input: InputSample;
+  connection: Connection;
+  socket: SocketLike;
+  toServer: Queued[];
+  toClient: Queued[];
+  lastToServerAt: number;
+  lastToClientAt: number;
+  /** Bis zu diesem Zeitpunkt hängt die Leitung dieses Clients in beiden Richtungen. */
+  stalledUntil: number;
+  closedByServer: boolean;
+  /** Tick -> Handles und Team-Plätze, die interest diesem Betrachter in dem Tick zugeteilt hat. */
+  owed: Map<number, { entities: number[]; team: number[] }>;
+  /** Wie oft der Stand des Clients mit dem Interest-Set seines letzten Snapshots verglichen wurde. */
+  checks: number;
+}
+
+class Party {
+  now = 0;
+  readonly telemetry = new MemoryTelemetry();
+  readonly visibility = new ScriptedVisibility();
+  readonly shard: Shard;
+  readonly peers: Peer[] = [];
+  private readonly random = rng(0xc0ffee);
+  private nextTickAt = TICK_MS;
+  private nextFrameAt = 0;
+
+  constructor(
+    serverWorld: SimWorld,
+    private readonly link: { delayMs: number; jitterMs: number },
+  ) {
+    this.shard = new Shard({
+      sim: serverWorld,
+      sessionSecret: SECRET,
+      maxPlayers: 8,
+      telemetry: this.telemetry,
+      now: () => this.now,
+      random: new SeededRandom(0xfade),
+      visibility: this.visibility,
+    });
+  }
+
+  get interest(): InterestSystem {
+    return this.shard.world.system<InterestSystem>('interest');
+  }
+
+  player(peer: Peer): Player {
+    return this.shard.getPlayerByUid(peer.uid)!;
+  }
+
+  /** Verbindet einen Client. Mit `previous` übernimmt er dessen Welt und Konto (Reconnect). */
+  join(uid: string, world: SimWorld, options: { side?: TicketSide; party?: number } = {}): Peer {
+    const peer: Peer = {
+      uid,
+      world,
+      input: { ...NEUTRAL },
+      toServer: [],
+      toClient: [],
+      lastToServerAt: 0,
+      lastToClientAt: 0,
+      stalledUntil: 0,
+      closedByServer: false,
+      owed: new Map(),
+      checks: 0,
+      connection: undefined as never,
+      socket: undefined as never,
+      client: undefined as never,
+    };
+    peer.connection = {
+      send: (bytes) => this.enqueue(peer, peer.toClient, bytes, false),
+      close: () => {
+        peer.closedByServer = true;
+      },
+      bufferedAmount: () => 0,
+    };
+    this.shard.onConnect(peer.connection);
+    peer.socket = {
+      binaryType: 'arraybuffer',
+      readyState: 1,
+      send: (bytes) => this.enqueue(peer, peer.toServer, bytes, true),
+      close: () => undefined,
+      onopen: null,
+      onmessage: null,
+      onclose: null,
+      onerror: null,
+    };
+    peer.client = new GameClient({
+      socket: peer.socket,
+      ticket: issueTicket({ uid, name: uid, secret: SECRET, now: this.now, ...options }),
+      world,
+      now: () => this.now,
+    });
+    this.peers.push(peer);
+    return peer;
+  }
+
+  /** Die Verbindung reißt ab, ohne dass eine Seite sich verabschiedet. */
+  drop(peer: Peer): void {
+    this.shard.onDisconnect(peer.connection);
+    peer.client.close();
+    this.peers.splice(this.peers.indexOf(peer), 1);
+  }
+
+  private enqueue(peer: Peer, queue: Queued[], bytes: Uint8Array, up: boolean): void {
+    let at = this.now + this.link.delayMs + this.random() * this.link.jitterMs;
+    at = Math.max(at, peer.stalledUntil, up ? peer.lastToServerAt : peer.lastToClientAt);
+    if (up) peer.lastToServerAt = at;
+    else peer.lastToClientAt = at;
+    queue.push({ at, bytes: bytes.slice() });
+  }
+
+  /**
+   * Vergleicht, was der Client hält, mit dem, was interest ihm im Tick seines letzten Snapshots
+   * zugeteilt hat: dieselben Figuren, dieselben Team-Marker, nichts darüber hinaus.
+   */
+  private check(peer: Peer): void {
+    const tick = peer.client.stats.lastSnapshotTick;
+    const owed = peer.owed.get(tick);
+    if (!owed) return;
+    peer.checks++;
+    const held = peer.client
+      .getRemoteEntities(this.now)
+      .map((entity) => entity.id)
+      .sort((a, b) => a - b);
+    expect(held, `${peer.uid} nach Snapshot ${tick}`).toEqual(owed.entities);
+    expect(
+      [...peer.client.getTeamMarkers().keys()].sort((a, b) => a - b),
+      `${peer.uid} Marker nach Snapshot ${tick}`,
+    ).toEqual(owed.team);
+  }
+
+  run(durationMs: number, onFrame?: () => void): void {
+    const end = this.now + durationMs;
+    while (this.now < end) {
+      this.now += 1;
+      for (const peer of this.peers) {
+        while (peer.toServer.length > 0 && peer.toServer[0]!.at <= this.now) {
+          this.shard.onMessage(peer.connection, peer.toServer.shift()!.bytes, true);
+        }
+      }
+      while (this.now >= this.nextTickAt) {
+        this.shard.tick();
+        this.nextTickAt += TICK_MS;
+        const tick = this.shard.currentTick;
+        for (const peer of this.peers) {
+          const player = this.shard.getPlayerByUid(peer.uid);
+          if (!player) continue;
+          const view = this.interest.view(player);
+          peer.owed.set(tick, {
+            entities: view.entities.map((entry) => entry.handle).sort((a, b) => a - b),
+            team: view.team.map((member) => member.slot).sort((a, b) => a - b),
+          });
+          peer.owed.delete(tick - 600);
+        }
+      }
+      for (const peer of this.peers) {
+        let delivered = false;
+        while (peer.toClient.length > 0 && peer.toClient[0]!.at <= this.now) {
+          const { bytes } = peer.toClient.shift()!;
+          const handler = peer.socket.onmessage as ((event: { data: unknown }) => void) | null;
+          handler?.({
+            data: bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength),
+          });
+          delivered = true;
+        }
+        if (delivered && peer.client.status === 'playing') this.check(peer);
+      }
+      if (this.now >= this.nextFrameAt) {
+        this.nextFrameAt += 1000 / 60;
+        onFrame?.();
+        for (const peer of this.peers) peer.client.update(this.now, () => peer.input);
+      }
+    }
+  }
+}
+
+describe('Delta-Stand über eine Leitung (docs/design/M3.md 8.1)', () => {
+  let serverWorld: SimWorld;
+  const clientWorlds: SimWorld[] = [];
+
+  beforeAll(async () => {
+    serverWorld = await SimWorld.create(GRAYBOX_LEVEL);
+    for (let i = 0; i < 4; i++) clientWorlds.push(await SimWorld.create(GRAYBOX_LEVEL));
+  });
+
+  afterAll(() => {
+    serverWorld.dispose();
+    for (const world of clientWorlds) world.dispose();
+  });
+
+  it('der Stand des Clients gleicht dem Interest-Set, auch nach Hänger und Reconnect', () => {
+    const party = new Party(serverWorld, { delayMs: 40, jitterMs: 25 });
+    // Die Sicht wechselt pro Paar alle halbe Sekunde: Figuren tauchen auf und verschwinden,
+    // Teammitglieder wechseln zwischen Figur und Marker.
+    party.visibility.rule = (viewerSlot, targetSlot, frame) =>
+      ((frame.tick >> 4) + viewerSlot * 3 + targetSlot * 5) % 3 === 0 ? 0 : 3;
+    const anna = party.join('anna', clientWorlds[0]!, { party: 6 });
+    const ben = party.join('ben', clientWorlds[1]!, { party: 6 });
+    const cora = party.join('cora', clientWorlds[2]!, { side: 'police' });
+    const dirk = party.join('dirk', clientWorlds[3]!, { side: 'police' });
+    const random = rng(0xbeef);
+    let nextChangeAt = 0;
+    let moving = true;
+    const wanderAll = (): void => {
+      if (party.now < nextChangeAt) return;
+      nextChangeAt = party.now + 700;
+      for (const peer of party.peers) {
+        peer.input = {
+          ...NEUTRAL,
+          moveX: moving ? Math.floor(random() * 255) - 127 : 0,
+          moveZ: moving ? 127 : 0,
+          yaw: Math.floor(random() * 65536),
+          buttons: moving && random() < 0.5 ? Button.Sprint : 0,
+        };
+      }
+    };
+
+    // 1. Zwölf Sekunden Spiel. Nach jedem angekommenen Paket wird verglichen (in check()).
+    party.run(12_000, wanderAll);
+    for (const peer of [anna, ben, cora, dirk]) {
+      expect(peer.client.status).toBe('playing');
+      expect(peer.checks).toBeGreaterThan(300);
+    }
+    // Es gab wirklich Wechsel: Marker fürs Team und Figuren, die kamen und gingen.
+    expect(anna.client.getPlayerInfo(1)?.name).toBe('ben');
+    expect(party.shard.world.stats.get('snapshot_count')).toBeGreaterThan(4 * 300);
+
+    // 2. Hänger: Annas Leitung steht zwei Sekunden in beiden Richtungen. Der Server pausiert
+    // ihre Snapshots. Danach geht es mit Deltas gegen den gesendeten Stand weiter.
+    const checksBefore = anna.checks;
+    const tickBefore = anna.client.stats.lastSnapshotTick;
+    anna.stalledUntil = party.now + 2000;
+    party.run(1900, wanderAll);
+    // Nur was schon unterwegs war, kam noch an.
+    expect(anna.client.stats.lastSnapshotTick).toBeLessThan(tickBefore + 5);
+    party.run(4100, wanderAll);
+    expect(anna.closedByServer).toBe(false);
+    expect(anna.client.status).toBe('playing');
+    expect(anna.checks).toBeGreaterThan(checksBefore + 60);
+    expect(anna.client.stats.lastSnapshotTick).toBeGreaterThan(party.shard.currentTick - 10);
+
+    // 3. Reconnect: Die Verbindung reißt ab, ein neuer Client übernimmt die Figur. Er beginnt
+    // ohne Stand und bekommt alles neu.
+    party.drop(anna);
+    party.run(1000, wanderAll);
+    const annaAgain = party.join('anna', clientWorlds[0]!, { party: 6 });
+    party.run(4000, wanderAll);
+    expect(annaAgain.client.resumed).toBe(true);
+    expect(annaAgain.client.status).toBe('playing');
+    expect(annaAgain.checks).toBeGreaterThan(80);
+    expect(annaAgain.client.getPlayerInfo(1)?.name).toBe('ben');
+
+    // 4. Ruhe bei freier Sicht: Jeder Client zeigt jede andere Figur dort, wo der Server sie hat.
+    party.visibility.rule = null;
+    moving = false;
+    nextChangeAt = 0;
+    party.run(2500, wanderAll);
+    for (const peer of party.peers) {
+      const viewer = party.player(peer);
+      const shown = peer.client.getRemoteEntities(party.now);
+      expect(shown).toHaveLength(3);
+      for (const other of party.peers) {
+        if (other === peer) continue;
+        const target = party.player(other);
+        const entity = shown.find((e) => e.id === party.interest.handleOf(viewer, target))!;
+        expect(entity, `${peer.uid} sieht ${other.uid}`).toBeDefined();
+        // Auf die Rundung der Leitung genau (1/64 m).
+        expect(Math.abs(entity.x - target.state.x)).toBeLessThanOrEqual(0.008);
+        expect(Math.abs(entity.y - target.state.y)).toBeLessThanOrEqual(0.008);
+        expect(Math.abs(entity.z - target.state.z)).toBeLessThanOrEqual(0.008);
+        expect(entity.status).toBe(PlayerStatus.Alive);
+      }
+      // Der eigene Zustand stimmt ebenfalls, Feld für Feld aus Deltas zusammengesetzt.
+      expect(peer.client.self!.state).toEqual(viewer.state);
+      expect(peer.client.self).toMatchObject({ health: 100, status: PlayerStatus.Alive });
+      expect(peer.client.getTeamMarkers().size).toBe(0);
+    }
+    // 5. Cora stirbt. Zwei Sekunden später nimmt der Server ihre Figur aus der Welt: Sie steht
+    // dann reglos an ihrem Platz. Die Vorhersage ihres Clients bleibt dabei im Einklang mit dem
+    // Server, statt in jedem Tick korrigiert zu werden, und die anderen verlieren sie ohne Nachbild.
+    const coraPlayer = party.player(cora);
+    coraPlayer.comp.life.protectedUntilTick = 0;
+    const life = party.shard.world.system<LifecycleSystem>('lifecycle');
+    expect(life.applyDamage(coraPlayer, 1000, null).killed).toBe(true);
+    party.run(1000, wanderAll);
+    const correctionsBefore = cora.client.stats.corrections;
+    party.run(4000, wanderAll);
+    expect(coraPlayer.detached).toBe(true);
+    expect(cora.client.self).toMatchObject({ status: PlayerStatus.Dead, health: 0 });
+    expect(cora.client.self!.state).toEqual(coraPlayer.state);
+    expect(cora.client.predictedState).toEqual(coraPlayer.state);
+    expect(cora.client.stats.corrections - correctionsBefore).toBeLessThanOrEqual(1);
+    // Die Wartezeit zählt ihr Client selbst herunter, gleichauf mit dem Server.
+    const serverWait = coraPlayer.comp.life.statusTicks;
+    expect(Math.abs(cora.client.self!.statusTicks - serverWait)).toBeLessThanOrEqual(8);
+    // Als Tote bekommt sie keine Figur mehr, und niemand bekommt sie.
+    expect(cora.client.getRemoteEntities(party.now)).toEqual([]);
+    for (const peer of party.peers) {
+      if (peer === cora) continue;
+      expect(party.interest.handleOf(party.player(peer), coraPlayer)).toBe(0);
+      expect(peer.client.getRemoteEntities(party.now)).toHaveLength(2);
+    }
+
+    // Kein ehrlicher Client wurde getrennt oder als Verstoß gezählt.
+    expect(party.telemetry.violations()).toHaveLength(0);
+    expect(party.telemetry.count('kick')).toBe(0);
   });
 });

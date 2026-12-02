@@ -7,55 +7,82 @@ import {
   ArrestKind,
   BUTTON_MASK,
   Button,
+  CONTAINER_ID_BASE,
   ClientOp,
-  ENTITY_PITCH_MAX,
+  DOOR_ID_BASE,
+  EVENTS_HEADER_BYTES,
   EntityFlag,
   EventType,
   Faction,
+  FeedKind,
+  HANDLE_MAX,
+  HANDLE_MIN,
+  HIDE_SPOT_ID_BASE,
   HitZone,
+  ID_SELF,
   INPUT_MESSAGE_BYTES,
   InputDevice,
   KickReason,
-  LEAD_UNKNOWN,
+  LootTier,
   MAX_CLIENT_MESSAGE_BYTES,
+  MAX_CONTENTS_ITEMS,
+  MAX_EVENTS_BYTES,
   MAX_EVENTS_PER_MESSAGE,
   MAX_HEAT,
   MAX_NAME_CHARS,
-  MAX_SNAPSHOT_ENTITIES,
   MAX_TICKET_BYTES,
   PITCH_LIMIT,
+  POS_UNIT,
   PROTOCOL_VERSION,
-  PlayerStatus,
   ProtocolError,
   SNAPSHOT_RATE,
-  SelfFlag,
+  SOUND_SECTORS,
   ServerOp,
   ShotImpact,
-  StateFlag,
+  SoundKind,
+  SoundRange,
   TICK_MS,
   TICK_RATE,
+  TIER_COUNT,
   WEAPON_SLOTS,
+  Weather,
   decodeClientMessage,
   decodeServerMessage,
+  dequantizePos,
   encodeClientMessage,
   encodeServerMessage,
+  eventSize,
+  isContainerId,
+  isDoorId,
+  isEntityId,
+  isHandle,
+  isHideSpotId,
+  isObjectId,
+  isPoliceOutfit,
+  isTargetId,
+  isTeamSlot,
+  isValidEnv,
   isValidLook,
-  packEntityPitch,
+  packActivityLeft,
+  packEnv,
   packLook,
+  packPose,
+  packYaw8,
   peekHelloVersion,
-  unpackEntityPitch,
+  quantizeMarker,
+  quantizePos,
+  unpackEnv,
   unpackLook,
+  unpackPose,
+  unpackYaw8,
   type ActionCode,
   type ActionMessage,
   type ClientMessage,
   type EventsMessage,
   type HelloMessage,
   type InputMessage,
-  type PlayerEntity,
-  type SelfState,
   type ServerEvent,
   type ServerMessage,
-  type SnapshotMessage,
   type WelcomeMessage,
 } from '../src/index';
 
@@ -318,6 +345,17 @@ describe('Client-Nachrichten', () => {
       rejects((v) => v.setUint16(16, 0xffff, true), /Tasten/);
     });
 
+    it('Ziel im reservierten Bereich 16 bis 255 (kein Team-Platz, kein Handle, kein Objekt)', () => {
+      for (const target of [16, 17, 100, 255]) {
+        rejects((v) => v.setUint16(19, target, true), /Ziel im reservierten Bereich/);
+      }
+      // Nichts, Team-Plätze, Handles und Objekt-IDs sind der Form nach gültig.
+      for (const target of [0, 1, 15, HANDLE_MIN, HANDLE_MAX, DOOR_ID_BASE, 0xffff]) {
+        const message = { ...input, target };
+        expect(decodeClientMessage(encodeClientMessage(message))).toEqual(message);
+      }
+    });
+
     it('Waffen-Slot außerhalb von 0 bis 3', () => {
       for (const slot of [WEAPON_SLOTS, WEAPON_SLOTS + 1, 128, 255]) {
         rejects((v) => v.setUint8(18, slot), /Waffen-Slot/);
@@ -420,59 +458,14 @@ describe('Server-Nachrichten', () => {
     yaw: 8192,
     faction: Faction.Police,
     resumed: true,
+    env: packEnv({ weather: Weather.Fog, night: true }),
     state,
-  };
-
-  const self: SelfState = {
-    state,
-    health: 100,
-    status: PlayerStatus.Stunned,
-    statusTicks: 65535,
-    heat: MAX_HEAT,
-    slot: WEAPON_SLOTS - 1,
-    ammo: 255,
-    reserve: 65535,
-    burst: 255,
-    flags: SelfFlag.Protected | SelfFlag.Reloading,
-  };
-
-  const entity: PlayerEntity = {
-    id: 1,
-    x: 1,
-    y: 2,
-    z: 3,
-    yaw: 100,
-    pitch: -ENTITY_PITCH_MAX,
-    flags: EntityFlag.Grounded | EntityFlag.Aiming,
-    status: PlayerStatus.Jailed,
-    look: packLook(3, Faction.Police),
-  };
-
-  const snapshot: SnapshotMessage = {
-    type: 'snapshot',
-    tick: 1000,
-    lead: -3,
-    self,
-    entities: [
-      entity,
-      {
-        id: 65535,
-        x: -1000.5,
-        y: 0,
-        z: 1000.5,
-        yaw: 65535,
-        pitch: ENTITY_PITCH_MAX,
-        flags: 0,
-        status: PlayerStatus.Alive,
-        look: packLook(0, Faction.Crew),
-      },
-    ],
   };
 
   const allEvents: ServerEvent[] = [
     {
       type: EventType.Shot,
-      shooter: 65535,
+      shooter: HANDLE_MAX,
       weapon: 5,
       ox: 1.5,
       oy: 1.25,
@@ -486,7 +479,16 @@ describe('Server-Nachrichten', () => {
     { type: EventType.Damage, amount: 255, fromYaw: 65535 },
     { type: EventType.Died, victim: 12 },
     { type: EventType.Arrested, suspect: 13, kind: ArrestKind.Taser },
-    { type: EventType.Stunned, victim: 14 },
+    { type: EventType.Stunned, victim: HANDLE_MIN },
+    {
+      type: EventType.Sound,
+      kind: SoundKind.Hide,
+      sector: SOUND_SECTORS - 1,
+      range: SoundRange.Far,
+      volume: 3,
+    },
+    { type: EventType.Contents, object: CONTAINER_ID_BASE + 7, items: [1, 2, 65535] },
+    { type: EventType.Feed, kind: FeedKind.Arrested, actor: 'Jörg 🚓', subject: 'Anna' },
   ];
   const events: EventsMessage = { type: 'events', tick: 4242, events: allEvents };
 
@@ -496,9 +498,7 @@ describe('Server-Nachrichten', () => {
     tick: 1,
     events: [event],
   });
-  const EVENT_AT = 6;
-  /** Im Snapshot beginnt die erste Entität bei Byte 43. */
-  const ENTITY_AT = 43;
+  const EVENT_AT = EVENTS_HEADER_BYTES;
 
   it('kodiert und dekodiert Welcome für beide Seiten, neu und nach einem Reconnect', () => {
     for (const faction of Object.values(Faction)) {
@@ -507,59 +507,19 @@ describe('Server-Nachrichten', () => {
         expect(decodeServerMessage(encodeServerMessage(message))).toEqual(message);
       }
     }
-    expect(encodeServerMessage(welcome).byteLength).toBe(41);
+    // Ein Byte mehr als in Version 2: env steht vor dem Zustand.
+    expect(encodeServerMessage(welcome).byteLength).toBe(42);
   });
 
-  it('kodiert und dekodiert Snapshots mit eigenem Zustand und Entitäten', () => {
-    const bytes = encodeServerMessage(snapshot);
-    // Kopf 6, eigener Zustand 36, Anzahl 1, je Entität 20 Byte
-    expect(bytes.byteLength).toBe(6 + 36 + 1 + 2 * 20);
-    expect(decodeServerMessage(bytes)).toEqual(snapshot);
-
-    const empty: SnapshotMessage = {
-      type: 'snapshot',
-      tick: 1,
-      lead: LEAD_UNKNOWN,
-      self: {
-        state: { ...state, flags: StateFlag.Grounded | StateFlag.JumpHeld },
-        health: 0,
-        status: PlayerStatus.Alive,
-        statusTicks: 0,
-        heat: 0,
-        slot: 0,
-        ammo: 0,
-        reserve: 0,
-        burst: 0,
-        flags: 0,
-      },
-      entities: [],
-    };
-    expect(decodeServerMessage(encodeServerMessage(empty))).toEqual(empty);
-  });
-
-  it('kodiert und dekodiert jeden Status, im eigenen Zustand und in Entitäten', () => {
-    const statuses = Object.values(PlayerStatus);
-    expect(statuses).toEqual([0, 1, 2, 3, 4, 5, 6]);
-    for (const status of statuses) {
-      const message: SnapshotMessage = {
-        ...snapshot,
-        self: { ...self, status },
-        entities: [{ ...entity, status }],
-      };
-      expect(decodeServerMessage(encodeServerMessage(message))).toEqual(message);
+  it('kodiert und dekodiert Welcome für jedes Wetter, bei Tag und Nacht', () => {
+    for (const weather of Object.values(Weather)) {
+      for (const night of [false, true]) {
+        const message: WelcomeMessage = { ...welcome, env: packEnv({ weather, night }) };
+        const decoded = decodeServerMessage(encodeServerMessage(message));
+        expect(decoded).toEqual(message);
+        expect(decoded.type === 'welcome' && unpackEnv(decoded.env)).toEqual({ weather, night });
+      }
     }
-  });
-
-  it('kodiert und dekodiert einen vollen Snapshot mit 255 Entitäten', () => {
-    const entities = Array.from({ length: MAX_SNAPSHOT_ENTITIES }, (_, i) => ({
-      ...entity,
-      id: i + 1,
-    }));
-    const message: SnapshotMessage = { ...snapshot, entities };
-    expect(decodeServerMessage(encodeServerMessage(message))).toEqual(message);
-    expect(() => encodeServerMessage({ ...snapshot, entities: [...entities, entity] })).toThrow(
-      ProtocolError,
-    );
   });
 
   it('kodiert und dekodiert PlayerInfo und Kick', () => {
@@ -571,31 +531,48 @@ describe('Server-Nachrichten', () => {
     }
   });
 
-  it('überträgt in PlayerInfo nur ID und Namen, nie die Seite als Datenfeld', () => {
+  it('überträgt in PlayerInfo nur Team-Platz und Namen, nie die Seite als Datenfeld', () => {
     // Aufbau: Opcode, id u16, Länge u16, Name. Kein Byte für die Seite.
-    const bytes = encodeServerMessage({ type: 'playerInfo', id: 0x0102, name: 'Ben' });
-    expect([...bytes]).toEqual([ServerOp.PlayerInfo, 0x02, 0x01, 3, 0, 0x42, 0x65, 0x6e]);
+    const bytes = encodeServerMessage({ type: 'playerInfo', id: 12, name: 'Ben' });
+    expect([...bytes]).toEqual([ServerOp.PlayerInfo, 12, 0, 3, 0, 0x42, 0x65, 0x6e]);
     expect(Object.keys(decodeServerMessage(bytes)).sort()).toEqual(['id', 'name', 'type']);
     // Der Encoder schreibt auch dann keine Seite, wenn ein Aufrufer sie mitgibt.
-    const withFaction = { type: 'playerInfo' as const, id: 0x0102, name: 'Ben', faction: 1 };
+    const withFaction = { type: 'playerInfo' as const, id: 12, name: 'Ben', faction: 1 };
     expect(encodeServerMessage(withFaction)).toEqual(bytes);
     // Das alte Format mit einem Byte für die Seite liest der Decoder nicht mehr.
-    const old = new Uint8Array([ServerOp.PlayerInfo, 0x02, 0x01, 1, 3, 0, 0x42, 0x65, 0x6e]);
+    const old = new Uint8Array([ServerOp.PlayerInfo, 12, 0, 1, 3, 0, 0x42, 0x65, 0x6e]);
     expect(() => decodeServerMessage(old)).toThrow(ProtocolError);
   });
 
-  it('kodiert und dekodiert jeden der sechs Ereignistypen', () => {
-    expect(Object.values(EventType)).toEqual([1, 2, 3, 4, 5, 6]);
+  it('gibt Namen nur für Team-Plätze heraus: kein Name für ein Handle oder eine Shard-ID', () => {
+    for (const id of [0, 16, 255, HANDLE_MIN, HANDLE_MAX, DOOR_ID_BASE, 0xffff]) {
+      expect(
+        () => encodeServerMessage({ type: 'playerInfo', id, name: 'Ben' }),
+        String(id),
+      ).toThrow(/Team-Platz/);
+      const bytes = encodeServerMessage({ type: 'playerInfo', id: 1, name: 'Ben' });
+      new DataView(bytes.buffer).setUint16(1, id, true);
+      expect(() => decodeServerMessage(bytes), String(id)).toThrow(/Team-Platz/);
+    }
+    for (let id = 1; id <= 15; id++) {
+      const info = { type: 'playerInfo' as const, id, name: 'Ben' };
+      expect(decodeServerMessage(encodeServerMessage(info))).toEqual(info);
+    }
+  });
+
+  it('kodiert und dekodiert jeden der neun Ereignistypen', () => {
+    expect(Object.values(EventType)).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 9]);
     expect(allEvents.map((event) => event.type)).toEqual(Object.values(EventType));
     for (const event of allEvents) {
       const message = single(event);
-      expect(decodeServerMessage(encodeServerMessage(message)), String(event.type)).toEqual(
-        message,
-      );
+      const bytes = encodeServerMessage(message);
+      expect(decodeServerMessage(bytes), String(event.type)).toEqual(message);
+      // eventSize nennt genau die Bytes, die der Encoder schreibt.
+      expect(bytes.byteLength, String(event.type)).toBe(EVENT_AT + eventSize(event));
     }
     // Alle zusammen in einem Paket, Reihenfolge bleibt erhalten.
     expect(decodeServerMessage(encodeServerMessage(events))).toEqual(events);
-    // Shot ist das größte Ereignis: Typ-Byte plus 28 Byte.
+    // Shot: Typ-Byte plus 28 Byte.
     expect(encodeServerMessage(single(allEvents[0]!)).byteLength).toBe(EVENT_AT + 29);
   });
 
@@ -603,7 +580,8 @@ describe('Server-Nachrichten', () => {
     const variants: ServerEvent[] = [
       {
         type: EventType.Shot,
-        shooter: 0,
+        // Die eigene Figur des Empfängers
+        shooter: ID_SELF,
         weapon: 1,
         ox: 0,
         oy: 0,
@@ -628,10 +606,33 @@ describe('Server-Nachrichten', () => {
       { type: EventType.HitConfirm, zone: HitZone.Torso, lethal: false },
       { type: EventType.HitConfirm, zone: HitZone.Legs, lethal: false },
       { type: EventType.Damage, amount: 0, fromYaw: 0 },
-      { type: EventType.Arrested, suspect: 0, kind: ArrestKind.Surrender },
+      { type: EventType.Arrested, suspect: ID_SELF, kind: ArrestKind.Surrender },
+      { type: EventType.Sound, kind: SoundKind.Step, sector: 0, range: SoundRange.Near, volume: 1 },
+      { type: EventType.Sound, kind: SoundKind.Shot, sector: 8, range: SoundRange.Mid, volume: 2 },
+      {
+        type: EventType.Sound,
+        kind: SoundKind.Taser,
+        sector: 3,
+        range: SoundRange.Near,
+        volume: 3,
+      },
+      { type: EventType.Sound, kind: SoundKind.Door, sector: 15, range: SoundRange.Far, volume: 1 },
+      { type: EventType.Contents, object: CONTAINER_ID_BASE, items: [] },
+      { type: EventType.Feed, kind: FeedKind.Knockout, actor: '', subject: '' },
     ];
     const message: EventsMessage = { type: 'events', tick: 0xffffffff, events: variants };
     expect(decodeServerMessage(encodeServerMessage(message))).toEqual(message);
+  });
+
+  it('zeigt einen vollen Container mit 12 Einträgen und nicht mehr', () => {
+    const items = Array.from({ length: MAX_CONTENTS_ITEMS }, (_, i) => i + 1);
+    const full = single({ type: EventType.Contents, object: CONTAINER_ID_BASE + 4095, items });
+    expect(decodeServerMessage(encodeServerMessage(full))).toEqual(full);
+    expect(() =>
+      encodeServerMessage(
+        single({ type: EventType.Contents, object: CONTAINER_ID_BASE, items: [...items, 13] }),
+      ),
+    ).toThrow(/Zu viele Einträge/);
   });
 
   it('erlaubt höchstens 32 Ereignisse pro Paket', () => {
@@ -657,6 +658,25 @@ describe('Server-Nachrichten', () => {
     expect(decodeServerMessage(encodeServerMessage(none))).toEqual(none);
   });
 
+  it('erlaubt höchstens 320 Byte pro Events-Paket', () => {
+    expect(MAX_EVENTS_BYTES).toBe(320);
+    const shot = allEvents[0]!;
+    // 10 Schüsse: 6 + 290 = 296 Byte passen, der elfte nicht mehr.
+    const ten: EventsMessage = { type: 'events', tick: 5, events: Array(10).fill(shot) };
+    const bytes = encodeServerMessage(ten);
+    expect(bytes.byteLength).toBe(296);
+    expect(decodeServerMessage(bytes)).toEqual(ten);
+    expect(() => encodeServerMessage({ ...ten, events: Array(11).fill(shot) })).toThrow(
+      /Events-Paket zu groß/,
+    );
+    // Von Hand gebaut: Auch der Decoder nimmt kein größeres Paket an.
+    const big = new Uint8Array(6 + 11 * 29);
+    big.set(bytes);
+    big[5] = 11;
+    big.set(bytes.subarray(6, 6 + 29), 6 + 10 * 29);
+    expect(() => decodeServerMessage(big)).toThrow(/Events-Paket zu groß/);
+  });
+
   it('kodiert und dekodiert ActionResult für Erfolg und jeden Fehlercode', () => {
     const codes: ActionCode[] = [ACTION_OK, ...Object.values(ActionError)];
     expect(codes).toEqual([0, 1, 2, 3]);
@@ -672,7 +692,6 @@ describe('Server-Nachrichten', () => {
   it('lehnt abgeschnittene Nachrichten und angehängte Bytes bei jedem Typ ab', () => {
     const messages: ServerMessage[] = [
       welcome,
-      snapshot,
       { type: 'playerInfo', id: 3, name: 'Ben' },
       { type: 'kick', reason: KickReason.Timeout },
       events,
@@ -713,94 +732,17 @@ describe('Server-Nachrichten', () => {
       for (const value of [2, 255]) rejects(welcome, (v) => v.setUint8(15, value), /resumed/);
     });
 
+    it('Welcome: unbekanntes Wetter und reservierte Bits in env', () => {
+      for (const env of [3, 7, 8, 0x10, 0x80, 0xff]) {
+        rejects(welcome, (v) => v.setUint8(16, env), /Umgebung/);
+        expect(() => encodeServerMessage({ ...welcome, env })).toThrow(/Umgebung/);
+      }
+    });
+
     it('Welcome: unbekannte Zustands-Flags und nicht endliche Zahlen', () => {
-      rejects(welcome, (v) => v.setUint8(40, 4), /Zustands-Flags/);
-      rejects(welcome, (v) => v.setFloat32(16, Number.NaN, true), /Fließkommazahl/);
-      rejects(welcome, (v) => v.setFloat32(36, Number.POSITIVE_INFINITY, true), /Fließkommazahl/);
-    });
-
-    it('Snapshot: NaN und Unendlich im eigenen Zustand', () => {
-      for (const offset of [6, 10, 14, 18, 22, 26]) {
-        rejects(snapshot, (v) => v.setFloat32(offset, Number.NaN, true), /Fließkommazahl/);
-        rejects(
-          snapshot,
-          (v) => v.setFloat32(offset, Number.NEGATIVE_INFINITY, true),
-          /Fließkommazahl/,
-        );
-      }
-      const bytes = encodeServerMessage({
-        ...snapshot,
-        self: { ...self, state: { ...state, x: Number.NaN } },
-      });
-      expect(() => decodeServerMessage(bytes)).toThrow(ProtocolError);
-    });
-
-    it('Snapshot: unbekannte Zustands-Flags der eigenen Figur', () => {
-      rejects(snapshot, (v) => v.setUint8(30, 0x80), /Zustands-Flags/);
-    });
-
-    it('Snapshot: unbekannter eigener Status', () => {
-      for (const status of [7, 8, 255]) {
-        rejects(snapshot, (v) => v.setUint8(32, status), /Status/);
-      }
-    });
-
-    it('Snapshot: Heat über 5', () => {
-      for (const heat of [MAX_HEAT + 1, 255])
-        rejects(snapshot, (v) => v.setUint8(35, heat), /Heat/);
-    });
-
-    it('Snapshot: eigener Waffen-Slot außerhalb von 0 bis 3', () => {
-      for (const slot of [WEAPON_SLOTS, 255]) {
-        rejects(snapshot, (v) => v.setUint8(36, slot), /Waffen-Slot/);
-      }
-    });
-
-    it('Snapshot: unbekannte Flags im eigenen Zustand', () => {
-      for (const flags of [4, 8, 0x80, 0xff]) {
-        rejects(snapshot, (v) => v.setUint8(41, flags), /Flags im eigenen Zustand/);
-      }
-    });
-
-    it('Entität: NaN und Unendlich in der Position', () => {
-      for (const offset of [2, 6, 10]) {
-        rejects(
-          snapshot,
-          (v) => v.setFloat32(ENTITY_AT + offset, Number.NaN, true),
-          /Fließkommazahl/,
-        );
-        rejects(
-          snapshot,
-          (v) => v.setFloat32(ENTITY_AT + offset, Number.POSITIVE_INFINITY, true),
-          /Fließkommazahl/,
-        );
-      }
-    });
-
-    it('Entität: Pitch -128', () => {
-      rejects(snapshot, (v) => v.setInt8(ENTITY_AT + 16, -128), /Pitch/);
-    });
-
-    it('Entität: unbekannte Flags', () => {
-      for (const flags of [4, 0x40, 0xff]) {
-        rejects(snapshot, (v) => v.setUint8(ENTITY_AT + 17, flags), /Entitäts-Flags/);
-      }
-    });
-
-    it('Entität: unbekannter Status', () => {
-      for (const status of [7, 255]) {
-        rejects(snapshot, (v) => v.setUint8(ENTITY_AT + 18, status), /Status/);
-      }
-    });
-
-    it('Entität: reservierte Bits oder ungültiger Slot im Aussehen', () => {
-      for (const look of [0x08, 0x10, 0x20, 0x40, 0x04, 0x07, 0x84, 0xff]) {
-        rejects(snapshot, (v) => v.setUint8(ENTITY_AT + 19, look), /Aussehen/);
-      }
-    });
-
-    it('Entität: Fehler in der zweiten Entität fällt ebenfalls auf', () => {
-      rejects(snapshot, (v) => v.setUint8(ENTITY_AT + 20 + 18, 7), /Status/);
+      rejects(welcome, (v) => v.setUint8(41, 4), /Zustands-Flags/);
+      rejects(welcome, (v) => v.setFloat32(17, Number.NaN, true), /Fließkommazahl/);
+      rejects(welcome, (v) => v.setFloat32(37, Number.POSITIVE_INFINITY, true), /Fließkommazahl/);
     });
 
     it('PlayerInfo: kaputtes UTF-8, zu langer Name', () => {
@@ -818,8 +760,20 @@ describe('Server-Nachrichten', () => {
     });
 
     it('Events: unbekannter Ereignistyp', () => {
-      for (const type of [0, 7, 255]) {
+      for (const type of [0, 10, 255]) {
         rejects(single(allEvents[3]!), (v) => v.setUint8(EVENT_AT, type), /Ereignistyp/);
+      }
+    });
+
+    it('Ereignisse nennen nie eine Shard-ID: Entitäten im reservierten Bereich oder im Bereich der Objekte', () => {
+      for (const id of [16, 100, 255, HANDLE_MAX + 1, DOOR_ID_BASE, 0xffff]) {
+        rejects(single(allEvents[0]!), (v) => v.setUint16(EVENT_AT + 1, id, true), /Schütze/);
+        rejects(single(allEvents[3]!), (v) => v.setUint16(EVENT_AT + 1, id, true), /Entität/);
+        rejects(single(allEvents[4]!), (v) => v.setUint16(EVENT_AT + 1, id, true), /Verdächtiger/);
+        rejects(single(allEvents[5]!), (v) => v.setUint16(EVENT_AT + 1, id, true), /Entität/);
+        expect(() => encodeServerMessage(single({ type: EventType.Died, victim: id }))).toThrow(
+          ProtocolError,
+        );
       }
     });
 
@@ -862,6 +816,58 @@ describe('Server-Nachrichten', () => {
       }
     });
 
+    it('Sound: unbekannte Art, Sektor ab 16, Entfernung und Lautstärke außerhalb von 1 bis 3', () => {
+      const sound = single(allEvents[6]!);
+      for (const kind of [0, 6, 255]) rejects(sound, (v) => v.setUint8(EVENT_AT + 1, kind), /Art/);
+      for (const sector of [16, 17, 255]) {
+        rejects(sound, (v) => v.setUint8(EVENT_AT + 2, sector), /Sektor/);
+      }
+      for (const range of [0, 4, 255]) {
+        rejects(sound, (v) => v.setUint8(EVENT_AT + 3, range), /Entfernungsstufe/);
+      }
+      for (const volume of [0, 4, 255]) {
+        rejects(sound, (v) => v.setUint8(EVENT_AT + 4, volume), /Lautstärke/);
+      }
+    });
+
+    it('Sound hat kein Feld für eine Koordinate oder die Quelle: genau 4 Byte nach dem Typ', () => {
+      const bytes = encodeServerMessage(single(allEvents[6]!));
+      expect(bytes.byteLength).toBe(EVENT_AT + 5);
+      expect(Object.keys(allEvents[6]!).sort()).toEqual([
+        'kind',
+        'range',
+        'sector',
+        'type',
+        'volume',
+      ]);
+    });
+
+    it('Contents: kein Container, zu viele Einträge, Gegenstand 0', () => {
+      const contents = single(allEvents[7]!);
+      for (const object of [0, 1, HANDLE_MIN, DOOR_ID_BASE, HIDE_SPOT_ID_BASE, 0xf000]) {
+        rejects(contents, (v) => v.setUint16(EVENT_AT + 1, object, true), /Container/);
+      }
+      rejects(contents, (v) => v.setUint8(EVENT_AT + 3, MAX_CONTENTS_ITEMS + 1), /Zu viele/);
+      rejects(contents, (v) => v.setUint16(EVENT_AT + 4, 0, true), /Gegenstand/);
+    });
+
+    it('Feed: unbekannte Art, kaputtes UTF-8, zu lange Namen', () => {
+      const feed = single(allEvents[8]!);
+      for (const kind of [0, 3, 255]) rejects(feed, (v) => v.setUint8(EVENT_AT + 1, kind), /Art/);
+      rejects(feed, (v) => v.setUint8(EVENT_AT + 4, 0xff), /UTF-8/);
+      rejects(feed, (v) => v.setUint16(EVENT_AT + 2, MAX_NAME_CHARS * 4 + 1, true), /String/);
+      expect(() =>
+        encodeServerMessage(
+          single({
+            type: EventType.Feed,
+            kind: FeedKind.Knockout,
+            actor: '🚓'.repeat(MAX_NAME_CHARS + 1),
+            subject: 'x',
+          }),
+        ),
+      ).toThrow(ProtocolError);
+    });
+
     it('Events: Zähler passt nicht zum Inhalt', () => {
       // Ein Ereignis mehr angekündigt, als vorhanden ist
       rejects(events, (v) => v.setUint8(5, allEvents.length + 1), /zu kurz/);
@@ -882,21 +888,15 @@ describe('Server-Nachrichten', () => {
   it('wirft bei zufälligen und bei verfälschten Bytes ausschließlich ProtocolError (Fuzzing)', () => {
     const samples = [
       encodeServerMessage(welcome),
-      encodeServerMessage(snapshot),
-      encodeServerMessage({ ...snapshot, entities: [] }),
       encodeServerMessage({ type: 'playerInfo', id: 3, name: 'Jörg 🚓' }),
       encodeServerMessage({ type: 'kick', reason: KickReason.Violation }),
       encodeServerMessage(events),
       ...allEvents.map((event) => encodeServerMessage(single(event))),
       encodeServerMessage({ type: 'actionResult', requestId: 9, code: ActionError.TooEarly }),
     ];
-    const result = fuzz(
-      0x9e3779b9,
-      Object.values(ServerOp),
-      samples,
-      decodeServerMessage,
-      encodeServerMessage,
-    );
+    // Ohne den Snapshot: Der hat sein eigenes Fuzzing in snapshot.test.ts.
+    const opcodes = Object.values(ServerOp).filter((op) => op !== ServerOp.Snapshot);
+    const result = fuzz(0x9e3779b9, opcodes, samples, decodeServerMessage, encodeServerMessage);
     expect(result.rejected).toBeGreaterThan(5000);
     expect(result.accepted).toBeGreaterThan(500);
   });
@@ -909,56 +909,164 @@ describe('Hilfsfunktionen', () => {
     expect(TICK_MS * TICK_RATE).toBeCloseTo(1000, 9);
   });
 
-  it('rechnet den Blick vertikal zwischen int16 und int8 um', () => {
-    expect(packEntityPitch(0)).toBe(0);
-    expect(packEntityPitch(PITCH_LIMIT)).toBe(ENTITY_PITCH_MAX);
-    expect(packEntityPitch(-PITCH_LIMIT)).toBe(-ENTITY_PITCH_MAX);
-    expect(unpackEntityPitch(ENTITY_PITCH_MAX)).toBe(PITCH_LIMIT);
-    expect(unpackEntityPitch(-ENTITY_PITCH_MAX)).toBe(-PITCH_LIMIT);
-    // Kleine negative Winkel ergeben 0 und nicht -0.
-    expect(Object.is(packEntityPitch(-1), 0)).toBe(true);
-    expect(Object.is(unpackEntityPitch(0), 0)).toBe(true);
-    // Jeder der 255 Schritte übersteht Hin- und Rückweg.
-    for (let step = -ENTITY_PITCH_MAX; step <= ENTITY_PITCH_MAX; step++) {
-      expect(packEntityPitch(unpackEntityPitch(step))).toBe(step);
+  it('teilt die IDs in feste Bereiche: Team 1 bis 15, Handles 256 bis 49151, Objekte ab 0xC000', () => {
+    expect([1, 15].every(isTeamSlot)).toBe(true);
+    expect([0, 16, 255, 256].some(isTeamSlot)).toBe(false);
+    expect([HANDLE_MIN, 1000, HANDLE_MAX].every(isHandle)).toBe(true);
+    expect([0, 15, 255, HANDLE_MAX + 1, 0xffff, 300.5].some(isHandle)).toBe(false);
+    expect([1, 15, 256, 49151].every(isEntityId)).toBe(true);
+    expect([0, 16, 255, 49152].some(isEntityId)).toBe(false);
+    expect(HANDLE_MAX + 1).toBe(DOOR_ID_BASE);
+    expect([DOOR_ID_BASE, DOOR_ID_BASE + 4095].every(isDoorId)).toBe(true);
+    expect([HIDE_SPOT_ID_BASE, HIDE_SPOT_ID_BASE + 4095].every(isHideSpotId)).toBe(true);
+    expect([CONTAINER_ID_BASE, CONTAINER_ID_BASE + 4095].every(isContainerId)).toBe(true);
+    expect(isDoorId(HIDE_SPOT_ID_BASE) || isHideSpotId(CONTAINER_ID_BASE)).toBe(false);
+    expect(isContainerId(0xf000)).toBe(false);
+    expect([DOOR_ID_BASE, HIDE_SPOT_ID_BASE, CONTAINER_ID_BASE].every(isObjectId)).toBe(true);
+    expect([0, 1, 256, 0xf000, 0xffff].some(isObjectId)).toBe(false);
+    // Form eines Ziels: alles außer dem reservierten Bereich.
+    for (let id = 0; id <= 0xffff; id++) {
+      expect(isTargetId(id), String(id)).toBe(id <= 15 || id >= 256);
     }
-    // Der Rundungsfehler bleibt unter einem halben Schritt (rund 0,35°).
-    const halfStep = PITCH_LIMIT / ENTITY_PITCH_MAX / 2;
-    for (let pitch = -PITCH_LIMIT; pitch <= PITCH_LIMIT; pitch += 37) {
-      const packed = packEntityPitch(pitch);
-      expect(Number.isInteger(packed)).toBe(true);
-      expect(Math.abs(unpackEntityPitch(packed) - pitch)).toBeLessThanOrEqual(halfStep + 0.5);
+    expect(isTargetId(-1) || isTargetId(0x10000) || isTargetId(1.5)).toBe(false);
+  });
+
+  it('rechnet Positionen in 1/64 m um und begrenzt sie auf 3 Byte', () => {
+    expect(POS_UNIT).toBe(64);
+    expect(quantizePos(1)).toBe(64);
+    expect(quantizePos(-0.5)).toBe(-32);
+    expect(dequantizePos(quantizePos(123.456))).toBeCloseTo(123.456, 1);
+    // Der Fehler bleibt unter einem halben Schritt (0,8 cm).
+    for (let meters = -300; meters <= 300; meters += 0.137) {
+      expect(Math.abs(dequantizePos(quantizePos(meters)) - meters)).toBeLessThanOrEqual(1 / 128);
+    }
+    expect(Object.is(quantizePos(-0.001), 0)).toBe(true);
+    expect(quantizePos(1e9)).toBe(0x7fffff);
+    expect(quantizePos(-1e9)).toBe(-0x800000);
+    expect(quantizePos(Number.NaN)).toBe(0);
+    expect(quantizeMarker(10.25)).toBe(21);
+    expect(quantizeMarker(1e9)).toBe(0x7fff);
+    expect(quantizeMarker(Number.POSITIVE_INFINITY)).toBe(0);
+  });
+
+  it('rundet den Blick horizontal auf 256 Schritte', () => {
+    expect(packYaw8(0)).toBe(0);
+    expect(packYaw8(127)).toBe(0);
+    expect(packYaw8(128)).toBe(1);
+    // Knapp unter einer vollen Drehung ist wieder Schritt 0.
+    expect(packYaw8(65535)).toBe(0);
+    for (let step = 0; step < 256; step++) expect(packYaw8(unpackYaw8(step))).toBe(step);
+    for (let yaw = 0; yaw < 65536; yaw += 97) {
+      const back = unpackYaw8(packYaw8(yaw));
+      const error = Math.min((yaw - back) & 0xffff, (back - yaw) & 0xffff);
+      expect(error).toBeLessThanOrEqual(128);
     }
   });
 
-  it('begrenzt Werte außerhalb des Bereichs, statt überzulaufen', () => {
-    expect(packEntityPitch(PITCH_LIMIT + 5000)).toBe(ENTITY_PITCH_MAX);
-    expect(packEntityPitch(-32768)).toBe(-ENTITY_PITCH_MAX);
-    expect(unpackEntityPitch(-128)).toBe(-PITCH_LIMIT);
-  });
-
-  it('packt Waffen-Slot und Seite in ein Byte und wieder zurück', () => {
-    for (const faction of Object.values(Faction)) {
-      for (let slot = 0; slot < WEAPON_SLOTS; slot++) {
-        const look = packLook(slot, faction);
-        expect(isValidLook(look)).toBe(true);
-        expect(unpackLook(look)).toEqual({ slot, faction });
+  it('packt den Blick vertikal in 16 Stufen mit genauer Mitte, dazu Flags und Stufe', () => {
+    expect(unpackPose(packPose(0, 0, 0))).toEqual({ pitch: 0, flags: 0, tier: 0 });
+    expect(Object.is(unpackPose(packPose(-1, 0, 0)).pitch, 0)).toBe(true);
+    expect(unpackPose(packPose(PITCH_LIMIT, 0, 0)).pitch).toBe(PITCH_LIMIT);
+    expect(unpackPose(packPose(-PITCH_LIMIT, 0, 0)).pitch).toBe(-PITCH_LIMIT);
+    // Werte außerhalb werden begrenzt, statt überzulaufen.
+    expect(unpackPose(packPose(30000, 0, 0)).pitch).toBe(PITCH_LIMIT);
+    expect(unpackPose(packPose(-32768, 0, 0)).pitch).toBe(-PITCH_LIMIT);
+    const seen = new Set<number>();
+    for (let pitch = -PITCH_LIMIT; pitch <= PITCH_LIMIT; pitch += 13) {
+      const pose = packPose(pitch, 0, 0);
+      seen.add(pose);
+      // Höchstens eine halbe Stufe daneben (unter 7°).
+      expect(Math.abs(unpackPose(pose).pitch - pitch)).toBeLessThanOrEqual(PITCH_LIMIT / 14 + 1);
+      // Einmal gerundet bleibt der Wert stehen.
+      expect(packPose(unpackPose(pose).pitch, 0, 0)).toBe(pose);
+    }
+    expect(seen.size).toBe(16);
+    for (let tier = 0; tier < TIER_COUNT; tier++) {
+      for (const flags of [0, EntityFlag.Grounded, EntityFlag.Aiming, 3]) {
+        const pose = packPose(1234, flags, tier);
+        expect(pose).toBeGreaterThanOrEqual(0);
+        expect(pose).toBeLessThanOrEqual(255);
+        expect(unpackPose(pose)).toMatchObject({ flags, tier });
       }
     }
-    expect(packLook(0, Faction.Crew)).toBe(0);
-    expect(packLook(2, Faction.Police)).toBe(0x82);
-  });
-
-  it('lehnt beim Packen ungültige Slots ab', () => {
-    for (const slot of [-1, WEAPON_SLOTS, 7, 1.5, Number.NaN]) {
-      expect(() => packLook(slot, Faction.Crew), String(slot)).toThrow(RangeError);
+    for (const tier of [-1, 4, 1.5, Number.NaN]) {
+      expect(() => packPose(0, 0, tier), String(tier)).toThrow(RangeError);
     }
   });
 
-  it('erkennt ungültiges Aussehen', () => {
-    const valid = new Set([0, 1, 2, 3, 0x80, 0x81, 0x82, 0x83]);
-    for (let look = 0; look <= 255; look++) {
-      expect(isValidLook(look), String(look)).toBe(valid.has(look));
+  it('packt Waffe, Outfit, Beute, heiße Ware und Heat in 15 Bit und wieder zurück', () => {
+    for (let weapon = 0; weapon <= 5; weapon++) {
+      for (const outfit of [0, 1, 31, 32, 63]) {
+        for (const loot of Object.values(LootTier)) {
+          for (const hot of [false, true]) {
+            for (let heat = 0; heat <= MAX_HEAT; heat++) {
+              const look = packLook({ weapon, outfit, loot, hot, heat });
+              expect(isValidLook(look)).toBe(true);
+              expect(look & 0x8000).toBe(0);
+              expect(unpackLook(look)).toEqual({ weapon, outfit, loot, hot, heat });
+            }
+          }
+        }
+      }
     }
+    expect(packLook({ weapon: 0, outfit: 0, loot: 0, hot: false, heat: 0 })).toBe(0);
+    expect(packLook({ weapon: 2, outfit: 32, loot: 0, hot: false, heat: 0 })).toBe(0x102);
+  });
+
+  it('kennt die Seite nur als Uniform: Outfits ab 32 gehören der Polizei', () => {
+    expect([0, 1, 31].some(isPoliceOutfit)).toBe(false);
+    expect([32, 33, 63].every(isPoliceOutfit)).toBe(true);
+    expect(isPoliceOutfit(64)).toBe(false);
+    // Im Aussehen gibt es kein Feld für die Seite.
+    expect(Object.keys(unpackLook(0)).sort()).toEqual(['heat', 'hot', 'loot', 'outfit', 'weapon']);
+  });
+
+  it('lehnt beim Packen ungültige Werte ab', () => {
+    const base = { weapon: 0, outfit: 0, loot: LootTier.None, hot: false, heat: 0 };
+    for (const weapon of [-1, 6, 7, 1.5, Number.NaN]) {
+      expect(() => packLook({ ...base, weapon }), String(weapon)).toThrow(RangeError);
+    }
+    for (const outfit of [-1, 64, 0.5]) {
+      expect(() => packLook({ ...base, outfit }), String(outfit)).toThrow(RangeError);
+    }
+    expect(() => packLook({ ...base, loot: 3 as LootTier })).toThrow(RangeError);
+    for (const heat of [-1, 6, 7]) {
+      expect(() => packLook({ ...base, heat }), String(heat)).toThrow(RangeError);
+    }
+  });
+
+  it('erkennt ungültiges Aussehen: Waffe über 5, Beute-Stufe 3, Heat über 5, Bit 15', () => {
+    expect(isValidLook(6)).toBe(false);
+    expect(isValidLook(7)).toBe(false);
+    expect(isValidLook(3 << 9)).toBe(false);
+    expect(isValidLook(6 << 12)).toBe(false);
+    expect(isValidLook(7 << 12)).toBe(false);
+    expect(isValidLook(0x8000)).toBe(false);
+    expect(isValidLook(-1)).toBe(false);
+    let valid = 0;
+    for (let look = 0; look <= 0xffff; look++) if (isValidLook(look)) valid++;
+    // 6 Waffen × 64 Outfits × 3 Beute-Stufen × 2 × 6 Heat-Stufen
+    expect(valid).toBe(6 * 64 * 3 * 2 * 6);
+  });
+
+  it('packt Wetter und Nacht in ein Byte', () => {
+    expect(packEnv({ weather: Weather.Clear, night: false })).toBe(0);
+    expect(packEnv({ weather: Weather.Rain, night: false })).toBe(1);
+    expect(packEnv({ weather: Weather.Fog, night: true })).toBe(6);
+    for (let value = 0; value <= 255; value++) {
+      expect(isValidEnv(value), String(value)).toBe([0, 1, 2, 4, 5, 6].includes(value));
+    }
+    expect(() => packEnv({ weather: 3 as Weather, night: false })).toThrow(RangeError);
+  });
+
+  it('rechnet die Restzeit einer Aktivität in Zehntelsekunden um, aufgerundet', () => {
+    expect(packActivityLeft(0)).toBe(0);
+    expect(packActivityLeft(-5)).toBe(0);
+    expect(packActivityLeft(Number.NaN)).toBe(0);
+    expect(packActivityLeft(1)).toBe(1);
+    expect(packActivityLeft(3)).toBe(1);
+    expect(packActivityLeft(30)).toBe(10);
+    expect(packActivityLeft(90)).toBe(30);
+    expect(packActivityLeft(100000)).toBe(255);
   });
 });

@@ -1,0 +1,82 @@
+import { performance } from 'node:perf_hooks';
+import type { SimWorld } from '@heatrush/sim';
+import type { Limits } from '../limits';
+import { VisibilityPass } from './pass';
+import { PvsMask } from './pvs-mask';
+import { StatsWindow } from './stats';
+import {
+  VIS_SLOTS,
+  type Pvs,
+  type VisFrame,
+  type VisRow,
+  type VisStats,
+  type VisibilityBackend,
+} from './types';
+
+export interface InlineVisibilityOptions {
+  /** Die Welt des Haupt-Threads. Der Durchlauf liest sie nur. */
+  sim: SimWorld;
+  pvs: Pvs;
+  limits: Limits;
+  /**
+   * Uhr für den Abbruch eines Durchlaufs (FogLimits.passAbortMs). Standard: keine, ein
+   * Durchlauf rechnet immer zu Ende. So hängt kein Testergebnis an der Geschwindigkeit der
+   * Maschine.
+   */
+  clock?: () => number;
+  /** Nur Tests: false schaltet die Beweise ohne Strahl ab (siehe PassOptions.proofs). */
+  proofs?: boolean;
+}
+
+const EMPTY_ROW: VisRow = Object.freeze({ tick: -1, state: new Uint8Array(VIS_SLOTS) });
+
+/**
+ * Sichtbarkeitsberechnung im Haupt-Thread: submit() rechnet den Durchlauf sofort, row() liefert
+ * danach den Stand dieses Ticks. Für Tests und die Entwicklung (VIS_WORKER=off). In Produktion
+ * rechnet WorkerVisibility denselben Durchlauf in einem eigenen Thread, damit die Strahlen
+ * nicht vom Zeitbudget des Ticks abgehen.
+ */
+export class InlineVisibility implements VisibilityBackend {
+  /** Der Durchlauf selbst, für Tests lesbar (Blickpunkte, Zähler). */
+  readonly pass: VisibilityPass;
+  private readonly mask: PvsMask;
+  private readonly window = new StatsWindow();
+  private readonly views: VisRow[] = [];
+
+  constructor(options: InlineVisibilityOptions) {
+    this.pass = new VisibilityPass({
+      sim: options.sim,
+      fog: options.limits.fog,
+      ownsWorld: false,
+      ...(options.clock ? { clock: options.clock } : {}),
+      ...(options.proofs === undefined ? {} : { proofs: options.proofs }),
+    });
+    this.mask = new PvsMask(options.pvs, options.sim.level);
+    for (let slot = 0; slot < VIS_SLOTS; slot++) {
+      const from = slot * VIS_SLOTS;
+      this.views.push({ tick: -1, state: this.pass.rows.subarray(from, from + VIS_SLOTS) });
+    }
+  }
+
+  submit(frame: VisFrame): void {
+    // Die Messung dient nur der Telemetrie, am Ergebnis ändert sie nichts.
+    const started = performance.now();
+    this.mask.update(frame);
+    this.pass.run(frame, this.mask.bits);
+    this.window.duration(performance.now() - started);
+    this.window.absorb(this.pass.counters);
+  }
+
+  row(viewerSlot: number): VisRow {
+    const view = this.views[viewerSlot];
+    if (!view) return EMPTY_ROW;
+    view.tick = this.pass.rowTick[viewerSlot]!;
+    return view;
+  }
+
+  stats(): VisStats {
+    return this.window.drain();
+  }
+
+  dispose(): void {}
+}

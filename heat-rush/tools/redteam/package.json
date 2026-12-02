@@ -10,6 +10,7 @@
     "typecheck": "tsc --noEmit -p tsconfig.json"
   },
   "dependencies": {
+    "@heatrush/content": "workspace:*",
     "@heatrush/protocol": "workspace:*",
     "ws": "^8.18.0"
   },

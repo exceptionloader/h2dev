@@ -159,8 +159,55 @@ importers:
         specifier: ^7.0.0
         version: 7.3.8(@types/node@22.20.7)(tsx@4.23.15)
 
+  tools/fogcheck:
+    dependencies:
+      '@heatrush/content':
+        specifier: workspace:*
+        version: link:../../packages/content
+      '@heatrush/game-server':
+        specifier: workspace:*
+        version: link:../../apps/game-server
+      '@heatrush/protocol':
+        specifier: workspace:*
+        version: link:../../packages/protocol
+      '@heatrush/pvs-bake':
+        specifier: workspace:*
+        version: link:../pvs-bake
+      '@heatrush/redteam':
+        specifier: workspace:*
+        version: link:../redteam
+      '@heatrush/session':
+        specifier: workspace:*
+        version: link:../../packages/session
+      '@heatrush/sim':
+        specifier: workspace:*
+        version: link:../../packages/sim
+    devDependencies:
+      tsx:
+        specifier: ^4.19.2
+        version: 4.23.15
+
+  tools/pvs-bake:
+    dependencies:
+      '@heatrush/content':
+        specifier: workspace:*
+        version: link:../../packages/content
+      '@heatrush/sim':
+        specifier: workspace:*
+        version: link:../../packages/sim
+    devDependencies:
+      '@heatrush/protocol':
+        specifier: workspace:*
+        version: link:../../packages/protocol
+      tsx:
+        specifier: ^4.19.2
+        version: 4.23.15
+
   tools/redteam:
     dependencies:
+      '@heatrush/content':
+        specifier: workspace:*
+        version: link:../../packages/content
       '@heatrush/protocol':
         specifier: workspace:*
         version: link:../../packages/protocol

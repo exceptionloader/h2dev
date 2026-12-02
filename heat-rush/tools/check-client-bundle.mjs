@@ -2,8 +2,10 @@
 /**
  * CI-Prüfung: Im ausgelieferten Client-Bundle darf kein serverseitiger Code stehen.
  * Sucht in apps/client/dist nach Merkmalen, die nur in Server-Paketen vorkommen
- * (Sitzungs-Geheimnis, Anti-Cheat-Grenzwerte, Entwickler-Login) und nach Source-Maps.
+ * (Sitzungs-Geheimnis, Anti-Cheat-Grenzwerte, Entwickler-Login, Sichtbarkeits-Tabellen und
+ * Server-Daten der Level) und nach Source-Maps.
  */
+import { Buffer } from 'node:buffer';
 import { readFileSync, readdirSync, statSync } from 'node:fs';
 import { dirname, join, relative } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -26,7 +28,23 @@ const FORBIDDEN = [
   // apps/game-server (Grenzwerte für Reconnect und Aktionen)
   'reconnectHoldTicks',
   'actionBucketCapacity',
+  // Fog-of-War (M3): Kennung der PVS-Datei, Zugriff auf die Tabelle, Budget der Sichtbarkeit.
+  // Die Kennung nur als Zeichenkette mit Anführungszeichen: Die vier Buchstaben allein kommen
+  // mit etwas Pech auch in eingebettetem Base64 vor (Rapier-WASM) und wären dann falscher Alarm.
+  '"HRPV"',
+  "'HRPV'",
+  '`HRPV`',
+  'objectsFrom',
+  'raysPerPass',
+  // apps/game-server/src/content (Beute-Tabellen und Container der Level)
+  'LOOT_TABLES',
+  'pvsLayers',
 ];
+
+/** Dateien, die gar nicht im Bundle liegen dürfen: gebackene Sichtbarkeits-Tabellen, Mitschnitte. */
+const FORBIDDEN_FILES = /\.(pvs|hrcap)$/;
+/** So beginnt jede PVS-Datei, egal unter welchem Namen sie im Bundle läge. */
+const PVS_MAGIC = Buffer.from('HRPV', 'latin1');
 
 function walk(dir) {
   const files = [];
@@ -55,8 +73,17 @@ for (const file of files) {
     problems.push(`${name}: Source-Maps dürfen nicht ausgeliefert werden`);
     continue;
   }
+  if (FORBIDDEN_FILES.test(file)) {
+    problems.push(`${name}: Sichtbarkeits-Tabellen und Mitschnitte bleiben auf dem Server`);
+    continue;
+  }
+  const bytes = readFileSync(file);
+  if (bytes.subarray(0, PVS_MAGIC.length).equals(PVS_MAGIC)) {
+    problems.push(`${name}: ist eine Sichtbarkeits-Tabelle (PVS)`);
+    continue;
+  }
   if (!/\.(js|mjs|html|css|json)$/.test(file)) continue;
-  const text = readFileSync(file, 'utf8');
+  const text = bytes.toString('utf8');
   for (const needle of FORBIDDEN) {
     if (text.includes(needle)) problems.push(`${name}: enthält "${needle}"`);
   }

@@ -1,0 +1,26 @@
+{
+  "name": "@heatrush/fogcheck",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "scripts": {
+    "capture": "tsx src/capture.ts",
+    "check": "tsx src/main.ts",
+    "typecheck": "tsc --noEmit -p tsconfig.json"
+  },
+  "dependencies": {
+    "@heatrush/content": "workspace:*",
+    "@heatrush/game-server": "workspace:*",
+    "@heatrush/protocol": "workspace:*",
+    "@heatrush/pvs-bake": "workspace:*",
+    "@heatrush/redteam": "workspace:*",
+    "@heatrush/session": "workspace:*",
+    "@heatrush/sim": "workspace:*"
+  },
+  "devDependencies": {
+    "tsx": "^4.19.2"
+  }
+}

@@ -1,16 +1,16 @@
 import type { ShotRecord, ShotSink, ViewAngles } from '@heatrush/anticheat';
 import type { Side } from '@heatrush/content';
 import {
+  Activity,
   Button,
   EventType,
   Faction,
   PlayerStatus,
   SelfFlag,
   ShotImpact,
+  SoundKind,
   TICK_RATE,
   VIEW_DELAY_UNITS_PER_TICK,
-  packLook,
-  type PlayerEntity,
   type SelfState,
   type ShotEvent,
 } from '@heatrush/protocol';
@@ -35,6 +35,7 @@ import {
   type WeaponDef,
 } from '@heatrush/sim';
 import type { OutgoingEvent } from '../net/events';
+import type { EntityView, InteractSystem, InterestSystem, SoundSystem } from './api';
 import type { Player } from '../world/player';
 import type { World } from '../world/world';
 import { PoseHistory, type Pose } from './history';
@@ -217,6 +218,15 @@ interface Pellet {
   zone: HitZone | 0;
   /** Mündung bis Einschlag in Metern, 0 ohne Einschlag. */
   distance: number;
+  /**
+   * Wo der Strahl ohne die getroffene Figur geendet hätte: Einschlag in der Welt dahinter oder
+   * das Ende der Reichweite. Das ist der Endpunkt für alle, denen das Opfer nicht übertragen
+   * wird. Ohne getroffene Figur gleich dem echten Endpunkt.
+   */
+  wx: number;
+  wy: number;
+  wz: number;
+  worldImpact: ShotImpact;
 }
 
 /** Ein Schuss dieses Ticks, berechnet gegen die zurückgespulte Welt, noch ohne Wirkung. */
@@ -271,6 +281,9 @@ export class CombatSystem implements System {
   private world!: World;
   private lifecycle!: LifecycleSystem;
   private wanted!: WantedSystem;
+  private interact!: InteractSystem;
+  private interest!: InterestSystem;
+  private sound: SoundSystem | undefined;
   private shotSink: ShotSink;
   /**
    * Munition und Stand der Waffe von Figuren, die wegen eines Verstoßes entfernt wurden, nach
@@ -299,6 +312,9 @@ export class CombatSystem implements System {
     this.world = world;
     this.lifecycle = world.system<LifecycleSystem>('lifecycle');
     this.wanted = world.system<WantedSystem>('wanted');
+    this.interact = world.system<InteractSystem>('interact');
+    this.interest = world.system<InterestSystem>('interest');
+    this.sound = world.findSystem<SoundSystem>('sound');
   }
 
   onJoin(player: Player, resumed: boolean): void {
@@ -379,7 +395,9 @@ export class CombatSystem implements System {
     // 1. Historie: die Posen dieses Ticks, wie sie gleich im Snapshot stehen. Dazu der Stand der
     // Fahndung vor allen Schüssen dieses Ticks (siehe CombatState.heatAtTickStart).
     for (const player of world.players.values()) {
-      const present = !NO_BODY.has(player.comp.life.status);
+      // Wer nicht Teil der Welt ist (Versteck, Zelle), hat keinen Körper: Auch ein
+      // zurückgespulter Schuss trifft ihn für diese Ticks nicht.
+      const present = !player.detached && !NO_BODY.has(player.comp.life.status);
       this.history.record(tick, player.id, player.state, player.yaw, present);
       const combat = player.comp.combat;
       combat.heatAtTickStart = this.wanted.heatOf(player);
@@ -417,9 +435,15 @@ export class CombatSystem implements System {
     if (combat.reloadTicks > 0) out.flags |= SelfFlag.Reloading;
   }
 
-  writeEntity(_viewer: Player, target: Player, out: PlayerEntity): void {
+  writeEntity(_viewer: Player, target: Player, out: EntityView): void {
+    const combat = target.comp.combat;
     // Andere sehen die Waffe, die der Server führt, nicht den Wunsch aus der Eingabe.
-    out.look = packLook(target.comp.combat.slot, target.faction);
+    out.weapon = weaponInSlot(target.side, combat.slot)?.id ?? 0;
+    // Nachladen sieht man der Figur an. Munition und Magazin stehen nie im Datensatz.
+    if (combat.reloadTicks > 0) {
+      out.activity = Activity.Reload;
+      out.activityTicks = combat.reloadTicks;
+    }
   }
 
   // -------------------------------------------------------------------------
@@ -489,8 +513,10 @@ export class CombatSystem implements System {
       ) {
         combat.reloadTicks = weapon.reloadTicks;
       }
-      // 3. Schuss.
-      const trigger = fire && (weapon.automatic || !combat.fireHeld);
+      // 3. Schuss. Wer nicht wirken darf (Versteck, beim Verlassen, ohne gültige Position),
+      // dessen Abzug verfällt: Wer nicht übertragen wird, schießt nicht (Prompt 8.4 Regel 1).
+      const trigger =
+        fire && (weapon.automatic || !combat.fireHeld) && this.interact.canAct(player);
       if (trigger && combat.reloadTicks === 0 && combat.cooldownTicks === 0) {
         if (ammo.ammo > 0) {
           plan = this.fire(player, weapon, tick);
@@ -573,6 +599,11 @@ export class CombatSystem implements System {
     // Wer schießt, verliert den Spawn-Schutz und gilt als "hat geschossen" (Heat).
     this.lifecycle.breakProtection(shooter);
     this.wanted.onShot(shooter, weapon.lethal);
+    // Ein Schuss ist eine Wirkung: Danach gibt es 3 Sekunden lang kein Versteck, und eine
+    // laufende Interaktion endet (Prompt 8.4 Regel 1, 8.5).
+    this.interact.markEffect(shooter);
+    // Wer den Schützen nicht übertragen bekommt, hört ihn nur: als Richtung, nie als Ort.
+    this.sound?.noise(shooter, weapon.stunTicks > 0 ? SoundKind.Taser : SoundKind.Shot);
 
     const view = this.viewTickOf(shooter, tick);
     // Dieselben Figuren für den Zielstrahl der Kamera und für jede Kugel: Sonst bliebe der
@@ -639,6 +670,10 @@ export class CombatSystem implements System {
         target: null,
         zone: 0,
         distance: 0,
+        wx: chest.x + cx * t,
+        wy: chest.y + cy * t,
+        wz: chest.z + cz * t,
+        worldImpact: ShotImpact.World,
       });
       return plan;
     }
@@ -663,8 +698,10 @@ export class CombatSystem implements System {
         world.random.next(),
       );
       const hit = sim.raycast(muzzle.x, muzzle.y, muzzle.z, dir.x, dir.y, dir.z, range);
-      let distance = hit ? hit.distance : range;
-      let impact: ShotImpact = hit ? ShotImpact.World : ShotImpact.None;
+      const worldDistance = hit ? hit.distance : range;
+      const worldImpact: ShotImpact = hit ? ShotImpact.World : ShotImpact.None;
+      let distance = worldDistance;
+      let impact: ShotImpact = worldImpact;
       let target: Player | null = null;
       let zone: HitZone | 0 = 0;
       const body = this.nearestBody(muzzle.x, muzzle.y, muzzle.z, dir.x, dir.y, dir.z, distance);
@@ -685,6 +722,10 @@ export class CombatSystem implements System {
         target,
         zone,
         distance: impact === ShotImpact.None ? 0 : distance,
+        wx: muzzle.x + dir.x * worldDistance,
+        wy: muzzle.y + dir.y * worldDistance,
+        wz: muzzle.z + dir.z * worldDistance,
+        worldImpact,
       });
     }
     return plan;
@@ -703,6 +744,9 @@ export class CombatSystem implements System {
     let count = 0;
     for (const other of this.world.players.values()) {
       if (other === shooter) continue;
+      // Wer jetzt nicht Teil der Welt ist (Versteck, Zelle, tot), ist nicht treffbar, auch nicht
+      // an der Stelle, an der ihn der Schütze vor ein paar Ticks noch sah.
+      if (other.detached) continue;
       if (police && other.faction === Faction.Crew) {
         const state = other.comp.combat;
         const effect = hitEffect(
@@ -775,20 +819,19 @@ export class CombatSystem implements System {
 
     // Ereignis Shot: an den Schützen jeder Strahl mit seinem echten Einschlag, an die Zeugen
     // einer pro Schuss (der erste, der eine Figur trifft). Das spart Platz im Ereignis-Paket.
+    // Endet ein Strahl an einer Figur, verrät sein Endpunkt deren Ort. Wer das Opfer nicht
+    // übertragen bekommt (auch der Schütze selbst, der ins Dunkle schießt), erhält deshalb die
+    // verhüllte Fassung: Einschlag in der Welt dahinter, ohne Treffer an einer Figur.
     let shown = plan.pellets[0]!;
     for (const pellet of plan.pellets) {
-      world.emit({
-        event: shotEvent(shooter, weapon, muzzle, pellet),
-        to: { kind: 'player', id: shooter.id },
-      });
+      world.emit(shotFor(shooter, weapon, muzzle, pellet, { kind: 'player', id: shooter.id }));
       if (shown.impact !== ShotImpact.Character && pellet.impact === ShotImpact.Character) {
         shown = pellet;
       }
     }
-    this.witnessShots.push({
-      event: shotEvent(shooter, weapon, muzzle, shown),
-      to: { kind: 'witnesses', of: [shooter.id] },
-    });
+    this.witnessShots.push(
+      shotFor(shooter, weapon, muzzle, shown, { kind: 'witnesses', of: [shooter.id] }),
+    );
 
     // Treffer pro Ziel zusammenfassen (Schrot: mehrere Kugeln, ein Ereignis pro Ziel).
     const hits: TargetHits[] = [];
@@ -821,11 +864,13 @@ export class CombatSystem implements System {
       if (effect === 'stun') {
         if (!this.lifecycle.canTakeDamage(target)) continue;
         if (!this.lifecycle.stun(target, weapon.stunTicks)) continue;
+        this.reveal(shooter, target);
         this.confirm(shooter, target, hit.zone, false, 0, fromYaw);
         continue;
       }
       const result = this.lifecycle.applyDamage(target, hit.damage, shooter);
       if (result.applied <= 0) continue;
+      this.reveal(shooter, target);
       this.confirm(shooter, target, hit.zone, result.killed, result.applied, fromYaw);
     }
 
@@ -851,7 +896,21 @@ export class CombatSystem implements System {
     this.shotSink.record(record);
   }
 
-  /** HitConfirm an den Schützen, Damage an den Getroffenen (nur Richtung, nie Position). */
+  /**
+   * Wer wirkt, muss sichtbar sein (Prompt 8.4 Regel 1): Der Schütze wird dem Getroffenen ab dem
+   * Snapshot dieses Ticks übertragen und bleibt es 3 Sekunden. Davor prüft der Wächter, ob er
+   * ihm schon übertragen wurde. Wenn nicht, ist das ein Fehler bei uns und wird gezählt.
+   */
+  private reveal(shooter: Player, target: Player): void {
+    this.interest.auditDamage(shooter, target);
+    this.interest.force(target, shooter, this.world.limits.fog.forceTicks);
+  }
+
+  /**
+   * HitConfirm an den Schützen, Damage an den Getroffenen (nur Richtung, nie Position). Die
+   * Bestätigung gibt es nur, wenn das Opfer dem Schützen übertragen wird: Sonst wäre jeder
+   * Schuss ins Dunkle oder durch Nebel ein Sonar.
+   */
   private confirm(
     shooter: Player,
     target: Player,
@@ -863,6 +922,7 @@ export class CombatSystem implements System {
     this.world.emit({
       event: { type: EventType.HitConfirm, zone, lethal },
       to: { kind: 'player', id: shooter.id },
+      needs: [target.id],
     });
     this.world.emit({
       event: { type: EventType.Damage, amount: Math.min(0xff, amount), fromYaw },
@@ -892,6 +952,28 @@ function shotEvent(shooter: Player, weapon: WeaponDef, muzzle: Vec3, pellet: Pel
     ey: pellet.ey,
     ez: pellet.ez,
     impact: pellet.impact,
+  };
+}
+
+/**
+ * Das Shot-Ereignis eines Strahls für einen Empfängerkreis. Trifft der Strahl eine Figur, gilt
+ * die echte Fassung nur für Empfänger, denen diese Figur übertragen wird. Alle anderen
+ * bekommen die verhüllte: denselben Schuss mit dem Einschlag in der Welt hinter dem Opfer.
+ */
+function shotFor(
+  shooter: Player,
+  weapon: WeaponDef,
+  muzzle: Vec3,
+  pellet: Pellet,
+  to: OutgoingEvent['to'],
+): OutgoingEvent {
+  const event = shotEvent(shooter, weapon, muzzle, pellet);
+  if (pellet.target === null) return { event, to };
+  return {
+    event,
+    to,
+    needs: [pellet.target.id],
+    veiled: { ...event, ex: pellet.wx, ey: pellet.wy, ez: pellet.wz, impact: pellet.worldImpact },
   };
 }
 

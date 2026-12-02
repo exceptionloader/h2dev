@@ -1,6 +1,7 @@
 /**
- * Level-Daten, die Client und Server teilen (nur statische Geometrie und Spawns).
- * Hier stehen KEINE geheimen Server-Daten (keine Loot-Tabellen, keine Event-Zeitpläne).
+ * Level-Daten, die Client und Server teilen (statische Geometrie, Spawns, Türen, Verstecke).
+ * Hier stehen KEINE geheimen Server-Daten (keine Loot-Tabellen, keine Container, keine
+ * Sichtbarkeits-Tabellen, keine Event-Zeitpläne).
  */
 
 export type Vec3 = readonly [x: number, y: number, z: number];
@@ -42,6 +43,61 @@ export interface SpawnPoint {
   side: Side;
 }
 
+/**
+ * Feste IDs der Welt-Objekte auf der Leitung. Dieselben Zahlen stehen in packages/protocol
+ * (DOOR_ID_BASE, HIDE_SPOT_ID_BASE, CONTAINER_ID_BASE). Sie stehen hier noch einmal, weil die
+ * Level-Daten ohne das Protokoll auskommen. Ein Test in packages/sim hält beide Seiten gleich.
+ */
+export const DOOR_ID_BASE = 0xc000;
+export const HIDE_SPOT_ID_BASE = 0xd000;
+export const CONTAINER_ID_BASE = 0xe000;
+export const OBJECTS_PER_KIND = 4096;
+/** Mehr schaltbare Verdecker (Türen) verwaltet ein Level nicht. */
+export const MAX_OCCLUDERS = 512;
+
+/**
+ * Eine Tür: ein Quader, der geschlossen Bewegung, Schüsse und Sicht blockiert und offen gar
+ * nichts. Den Zustand schaltet nur der Server.
+ */
+export interface DoorDef {
+  /** Objekt-ID auf der Leitung: DOOR_ID_BASE + laufende Nummer. */
+  id: number;
+  center: Vec3;
+  halfExtents: Vec3;
+  /** Wie bei BoxDef: nur feste Zahlen-Literale. */
+  rotation?: Quat;
+  /** Zustand zu Beginn der Runde. */
+  closed: boolean;
+}
+
+export type HideSpotKind = 'closet' | 'crate';
+
+/**
+ * Ein Versteck (Schrank, Kiste). Ob jemand darin sitzt, weiß nur der Server: Dafür gibt es
+ * kein Datenfeld, weder hier noch auf der Leitung.
+ */
+export interface HideSpotDef {
+  /** Objekt-ID auf der Leitung: HIDE_SPOT_ID_BASE + laufende Nummer. */
+  id: number;
+  kind: HideSpotKind;
+  /** Hier steht die versteckte Figur (Fußpunkt). Sie ist solange nicht Teil der Welt. */
+  anchor: Vec3;
+  /** Hier steht die Figur nach dem Verlassen (Fußpunkt, muss frei sein) mit dieser Blickrichtung. */
+  exit: Vec3;
+  exitYaw: number;
+  /**
+   * Sehschlitz: Aus dem Versteck sieht man nur von origin aus in einen Kegel um yaw. Winkel in
+   * Protokoll-Einheiten (65536 = 360°). origin liegt außerhalb der Geometrie des Verstecks.
+   */
+  slit: { origin: Vec3; yaw: number; halfAngle: number; halfPitch: number };
+}
+
+/** Achsenparalleler Bereich (Grenzen des Levels, beleuchtete Zonen). */
+export interface ZoneDef {
+  center: Vec3;
+  halfExtents: Vec3;
+}
+
 export interface LevelDef {
   id: number;
   name: string;
@@ -54,6 +110,14 @@ export interface LevelDef {
    */
   spawns: readonly SpawnPoint[];
   boxes: readonly BoxDef[];
+  /** Bereich, in dem sich Figuren aufhalten können (Raster der Sichtbarkeit). Ohne Angabe: aus boxes. */
+  bounds?: ZoneDef;
+  /** Türen als schaltbare Verdecker. Ohne Angabe: keine. */
+  doors?: readonly DoorDef[];
+  /** Verstecke. Ohne Angabe: keine. */
+  hideSpots?: readonly HideSpotDef[];
+  /** Beleuchtete Bereiche: Wer nachts hier steht, ist so weit zu sehen wie am Tag. */
+  lightZones?: readonly ZoneDef[];
 }
 
 export const IDENTITY_QUAT: Quat = [0, 0, 0, 1];

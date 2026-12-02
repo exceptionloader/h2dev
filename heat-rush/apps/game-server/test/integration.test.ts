@@ -21,12 +21,14 @@ import {
   PROTOCOL_VERSION,
   PlayerStatus,
   encodeClientMessage,
+  isHandle,
+  isPoliceOutfit,
   unpackLook,
   type ActionCode,
 } from '@heatrush/protocol';
 import { RawClient, brokenFrames, malformedSamples, rawUpgrade } from '@heatrush/redteam';
 import { issueTicket, type TicketSide } from '@heatrush/session';
-import { MOVE, SimWorld } from '@heatrush/sim';
+import { LOADOUTS, MOVE, SimWorld } from '@heatrush/sim';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import WebSocket from 'ws';
 import {
@@ -38,8 +40,8 @@ import {
 import { SECRET } from './helpers';
 
 const sleep = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
-const ticket = (uid: string, name = uid, side: TicketSide = 'crew'): string =>
-  issueTicket({ uid, name, secret: SECRET, side });
+const ticket = (uid: string, name = uid, side: TicketSide = 'crew', party = 0): string =>
+  issueTicket({ uid, name, secret: SECRET, side, party });
 
 const NEUTRAL: InputSample = {
   moveX: 0,
@@ -96,6 +98,8 @@ interface DriveOptions {
   /** Abstand zwischen zwei update()-Aufrufen in Millisekunden. */
   intervalMs?: number;
   side?: TicketSide;
+  /** Party im Ticket (0 = allein). Gleiche Seite und gleiche Party: ein Team. */
+  party?: number;
   client?: Partial<Pick<GameClientOptions, 'device' | 'onEvent' | 'onActionResult'>>;
 }
 
@@ -105,7 +109,7 @@ function drive(uid: string, name: string, options: DriveOptions = {}): Driven {
   const socket = new WebSocket(url);
   const client = new GameClient({
     socket,
-    ticket: ticket(uid, name, options.side),
+    ticket: ticket(uid, name, options.side, options.party),
     world,
     ...options.client,
   });
@@ -166,9 +170,9 @@ describe('Ehrlicher Client über echten WebSocket', () => {
     expect(telemetry.count('audit_fail')).toBe(0);
   });
 
-  it('zeigt zwei Clients einander mit Namen und interpolierten Positionen', async () => {
-    const a = drive('100', 'Anna');
-    const b = drive('200', 'Ben');
+  it('zeigt zwei Clients eines Teams einander mit Namen und interpolierten Positionen', async () => {
+    const a = drive('100', 'Anna', { party: 5 });
+    const b = drive('200', 'Ben', { party: 5 });
     await waitUntil(() => a.client.status === 'playing' && b.client.status === 'playing');
     b.input = { ...NEUTRAL, moveZ: 127 };
     await waitUntil(() => a.client.getRemoteEntities(performance.now()).length === 1);
@@ -176,13 +180,15 @@ describe('Ehrlicher Client über echten WebSocket', () => {
 
     const seenByA = a.client.getRemoteEntities(performance.now());
     expect(seenByA).toHaveLength(1);
-    expect(seenByA[0]!.id).toBe(b.client.playerId);
+    // Ein Teammitglied hat einen festen Platz ab 1 und einen Namen. Seine Shard-ID erfährt A nie.
+    expect(seenByA[0]!.id).toBe(1);
     expect(a.client.getName(seenByA[0]!.id)).toBe('Ben');
 
     // Die interpolierte Position liegt leicht hinter der echten (Darstellungsverzögerung).
     const serverB = server.shard.getPlayerByUid('200')!.state;
     expect(Math.abs(seenByA[0]!.z - serverB.z)).toBeLessThan(2);
-    expect(seenByA[0]!.z).toBeLessThanOrEqual(serverB.z + 1e-3);
+    // (Positionen anderer kommen in 1/64 m an: bis 8 mm Rundung.)
+    expect(seenByA[0]!.z).toBeLessThanOrEqual(serverB.z + 0.01);
 
     // Bricht die Verbindung ab, bleibt die Figur für die Reconnect-Frist stehen (M2.md 3.1):
     // Niemand entkommt per Disconnect. A sieht sie weiter, still an derselben Stelle.
@@ -193,7 +199,8 @@ describe('Ehrlicher Client über echten WebSocket', () => {
     await sleep(300);
     const later = a.client.getRemoteEntities(performance.now());
     expect(later.map((entity) => entity.id)).toEqual([seenByA[0]!.id]);
-    expect(later[0]!.z).toBeCloseTo(standing.z, 3);
+    expect(later[0]!.z).toBeCloseTo(standing.z, 1);
+    expect(Math.abs(later[0]!.z - standing.z)).toBeLessThanOrEqual(1 / 128 + 1e-6);
     expect(server.shard.getPlayerByUid('200')!.state.z).toBeCloseTo(standing.z, 6);
     expect(a.client.getName(seenByA[0]!.id)).toBe('Ben');
   });
@@ -226,20 +233,25 @@ describe('Ehrlicher Client über echten WebSocket', () => {
     // Der Räuber sieht den Polizisten als Polizisten, mit Slot und Blickwinkel aus dessen Eingabe.
     const pitch = quantizePitch(0.5);
     cop.input = { ...NEUTRAL, pitch, slot: 2, buttons: Button.Aim };
+    const rifle = LOADOUTS.police[2]!;
     await waitUntil(() => {
       const seen = robber.client.getRemoteEntities(performance.now())[0];
-      return seen !== undefined && unpackLook(seen.look).slot === 2;
+      return seen !== undefined && unpackLook(seen.look).weapon === rifle;
     });
     await sleep(200);
     const seen = robber.client.getRemoteEntities(performance.now())[0]!;
-    expect(seen.id).toBe(cop.client.playerId);
-    expect(unpackLook(seen.look)).toEqual({ slot: 2, faction: Faction.Police });
+    // Ein Fremder hat nur ein Handle, weder seine Shard-ID noch einen Namen.
+    expect(isHandle(seen.id)).toBe(true);
+    expect(seen.id).not.toBe(cop.client.playerId);
+    expect(robber.client.getPlayerInfo(seen.id)).toBeUndefined();
+    // Die Seite ist kein Datenfeld: Den Polizisten zeigt seine Uniform (Outfit ab 32).
+    expect(unpackLook(seen.look)).toMatchObject({ weapon: rifle, loot: 0, hot: false, heat: 0 });
+    expect(isPoliceOutfit(unpackLook(seen.look).outfit)).toBe(true);
     expect(seen.status).toBe(PlayerStatus.Alive);
     expect(seen.flags & EntityFlag.Grounded).toBe(EntityFlag.Grounded);
-    // Der Blickwinkel anderer kommt in 127 Schritten an: höchstens ein halber Schritt Abweichung.
-    expect(Math.abs(seen.pitch - pitch)).toBeLessThanOrEqual(PITCH_LIMIT / 127 / 2 + 1);
-    // Die Stammdaten nennen nur den Namen. Die Seite steht allein im Aussehen (siehe oben).
-    expect(robber.client.getPlayerInfo(seen.id)).toEqual({ name: 'Clara' });
+    expect(seen.flags & EntityFlag.Aiming).toBe(EntityFlag.Aiming);
+    // Der Blickwinkel anderer kommt in 16 Stufen an: höchstens eine halbe Stufe Abweichung.
+    expect(Math.abs(seen.pitch - pitch)).toBeLessThanOrEqual(PITCH_LIMIT / 7 / 2 + 1);
 
     // Der eigene Zustand kommt vollständig vom Server.
     await waitUntil(() => cop.client.self?.slot === 2);

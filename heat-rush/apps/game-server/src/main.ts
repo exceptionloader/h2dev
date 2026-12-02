@@ -57,6 +57,9 @@ console.log(
     port: running.port,
     path: config.path,
     maxPlayers: config.maxPlayers,
+    levelId: config.levelId,
     originCheck: config.allowedOrigins !== null,
+    pvs: config.pvsFile ?? 'off',
+    visibilityWorker: config.visibilityWorker === true,
   }),
 );

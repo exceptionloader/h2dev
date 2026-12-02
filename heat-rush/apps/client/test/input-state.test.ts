@@ -1,6 +1,7 @@
-import { BUTTON_MASK, Button, PITCH_LIMIT } from '@heatrush/protocol';
+import { BUTTON_MASK, Button, MOVE_AXIS_MAX, PITCH_LIMIT } from '@heatrush/protocol';
+import { MOVE, SNEAK_SPEED } from '@heatrush/sim';
 import { describe, expect, it } from 'vitest';
-import { InputState, START_PITCH } from '../src/input-state';
+import { InputState, SNEAK_AXIS_MAX, START_PITCH, limitAxes } from '../src/input-state';
 
 describe('Eingabe-Frame', () => {
   it('ist ohne Eingabe neutral', () => {
@@ -21,9 +22,10 @@ describe('Eingabe-Frame', () => {
     for (const [action, bit] of cases) {
       const state = new InputState();
       state.setHeld(action, true);
-      expect(state.sample(0).buttons, action).toBe(bit);
+      // Mit einem Ziel im Blick: "interagieren" zählt seit M3 erst dann als gedrückt.
+      expect(state.sample(300).buttons, action).toBe(bit);
       state.setHeld(action, false);
-      expect(state.sample(0).buttons, action).toBe(0);
+      expect(state.sample(300).buttons, action).toBe(0);
     }
   });
 
@@ -63,13 +65,183 @@ describe('Eingabe-Frame', () => {
     expect(state.aiming).toBe(true);
   });
 
-  it('gibt das Ziel für "interagieren" weiter und verwirft ungültige Werte', () => {
+  it('nennt ein Ziel nur zusammen mit der Taste "interagieren" und verwirft ungültige Werte', () => {
     const state = new InputState();
-    expect(state.sample(7).target).toBe(7);
+    // Ohne die Taste steht kein Ziel im Frame: Der Client nennt dem Server nur, was er anwählt.
+    expect(state.sample(7).target).toBe(0);
+    state.setHeld('interact', true);
+    expect(state.sample(7)).toMatchObject({ target: 7, buttons: Button.Interact });
+    state.setHeld('interact', false);
+    state.sample(0);
+    state.setHeld('interact', true);
     expect(state.sample(65535).target).toBe(65535);
     for (const bad of [-1, 65536, 1.5, Number.NaN, Infinity]) {
-      expect(state.sample(bad).target, String(bad)).toBe(0);
+      const fresh = new InputState();
+      fresh.setHeld('interact', true);
+      const sample = fresh.sample(bad);
+      expect(sample.target, String(bad)).toBe(0);
+      // Ohne gültiges Ziel gilt die Taste noch nicht als gedrückt.
+      expect(sample.buttons & Button.Interact, String(bad)).toBe(0);
     }
+  });
+});
+
+describe('Taste "interagieren" (Regeln des Servers, Entwurf M3 4.6)', () => {
+  const interact = (state: InputState, candidate: number) => {
+    const sample = state.sample(candidate);
+    return { pressed: (sample.buttons & Button.Interact) !== 0, target: sample.target };
+  };
+
+  it('hält das Ziel fest, solange die Taste unten bleibt, auch wenn der Blick wandert', () => {
+    const state = new InputState();
+    state.setHeld('interact', true);
+    expect(interact(state, 0xc001)).toEqual({ pressed: true, target: 0xc001 });
+    // Ein anderes Ziel im Blick wäre für den Server eine zweite Aktion und bräche die erste ab.
+    expect(interact(state, 0xc002)).toEqual({ pressed: true, target: 0xc001 });
+    expect(interact(state, 0)).toEqual({ pressed: true, target: 0xc001 });
+    expect(state.interactTarget).toBe(0xc001);
+  });
+
+  it('drückt erst, wenn es ein Ziel gibt (Taste auf dem Weg zur Tür schon gehalten)', () => {
+    const state = new InputState();
+    state.setHeld('interact', true);
+    expect(interact(state, 0)).toEqual({ pressed: false, target: 0 });
+    expect(interact(state, 0)).toEqual({ pressed: false, target: 0 });
+    // Jetzt kommt die Tür in Reichweite: Für den Server ist das der neue Tastendruck.
+    expect(interact(state, 0xc001)).toEqual({ pressed: true, target: 0xc001 });
+  });
+
+  it('braucht für jede weitere Interaktion ein Loslassen und einen neuen Druck', () => {
+    const state = new InputState();
+    state.setHeld('interact', true);
+    interact(state, 0xc001);
+    // Der Server hat abgelehnt oder abgebrochen. Weiterhalten ändert am Frame nichts: Es
+    // entsteht keine neue Flanke und kein neues Ziel.
+    for (let i = 0; i < 10; i++) {
+      expect(interact(state, 0xd000)).toEqual({ pressed: true, target: 0xc001 });
+    }
+    state.setHeld('interact', false);
+    expect(interact(state, 0xd000)).toEqual({ pressed: false, target: 0 });
+    state.setHeld('interact', true);
+    expect(interact(state, 0xd000)).toEqual({ pressed: true, target: 0xd000 });
+  });
+
+  it('heißt im Versteck "verlassen": Druck ohne Ziel, aber erst nach neuem Tastendruck', () => {
+    const state = new InputState();
+    state.setHeld('interact', true);
+    interact(state, 0xd000);
+    // Die Figur sitzt jetzt im Versteck, die Taste ist vom Öffnen noch unten: kein Verlassen.
+    state.hidden = true;
+    expect(interact(state, 0)).toEqual({ pressed: true, target: 0xd000 });
+    state.setHeld('interact', false);
+    expect(interact(state, 0)).toEqual({ pressed: false, target: 0 });
+    state.setHeld('interact', true);
+    // Im Versteck nennt der Client kein Ziel, auch wenn eines im Blick wäre.
+    expect(interact(state, 0xc001)).toEqual({ pressed: true, target: 0 });
+  });
+
+  it('gilt auch für Touch und Gamepad', () => {
+    const state = new InputState();
+    state.touch = { moveX: 0, moveZ: 0, buttons: Button.Interact };
+    expect(interact(state, 0)).toEqual({ pressed: false, target: 0 });
+    expect(interact(state, 300)).toEqual({ pressed: true, target: 300 });
+    state.touch = { moveX: 0, moveZ: 0, buttons: 0 };
+    expect(interact(state, 300)).toEqual({ pressed: false, target: 0 });
+  });
+
+  it('vergisst Druck und Versteck bei einer neuen Verbindung', () => {
+    const state = new InputState();
+    state.hidden = true;
+    state.setHeld('interact', true);
+    interact(state, 0);
+    state.reset(0);
+    expect(state.hidden).toBe(false);
+    expect(state.interactTarget).toBe(0);
+    expect(interact(state, 0)).toEqual({ pressed: false, target: 0 });
+  });
+});
+
+describe('Schleichen', () => {
+  const speed = (moveX: number, moveZ: number): number =>
+    (Math.hypot(moveX, moveZ) / MOVE_AXIS_MAX) * MOVE.walkSpeed;
+
+  it('hält das Tempo unter der Grenze, ab der der Server Schritte macht', () => {
+    expect(SNEAK_AXIS_MAX).toBe(56);
+    // Die Grenze selbst: 56 von 127 ist lautlos, 57 wäre zu hören.
+    expect(speed(SNEAK_AXIS_MAX, 0)).toBeLessThanOrEqual(SNEAK_SPEED);
+    expect(speed(SNEAK_AXIS_MAX + 1, 0)).toBeGreaterThan(SNEAK_SPEED);
+    const state = new InputState();
+    state.setHeld('sneak', true);
+    const directions = [
+      ['moveForward'],
+      ['moveBack'],
+      ['moveLeft'],
+      ['moveRight'],
+      ['moveForward', 'moveRight'],
+      ['moveBack', 'moveLeft'],
+    ] as const;
+    for (const held of directions) {
+      for (const action of held) state.setHeld(action, true);
+      const sample = state.sample(0);
+      expect(speed(sample.moveX, sample.moveZ), held.join('+')).toBeLessThanOrEqual(SNEAK_SPEED);
+      expect(Math.hypot(sample.moveX, sample.moveZ), held.join('+')).toBeGreaterThan(50);
+      for (const action of held) state.setHeld(action, false);
+    }
+  });
+
+  it('halbiert nicht bloß die Achsen: Das wäre mit 63 von 127 noch zu hören', () => {
+    expect(speed(63, 0)).toBeGreaterThan(SNEAK_SPEED);
+    // Diagonal zählt die Länge des Vektors, nicht jede Achse für sich.
+    expect(speed(SNEAK_AXIS_MAX, SNEAK_AXIS_MAX)).toBeGreaterThan(SNEAK_SPEED);
+    const [x, z] = limitAxes(127, 127, SNEAK_AXIS_MAX);
+    expect(Math.hypot(x, z)).toBeLessThanOrEqual(SNEAK_AXIS_MAX);
+    expect(x).toBe(z);
+  });
+
+  it('behält die Richtung und lässt kleine Auslenkungen, wie sie sind', () => {
+    expect(limitAxes(30, -20, SNEAK_AXIS_MAX)).toEqual([30, -20]);
+    expect(limitAxes(0, 0, SNEAK_AXIS_MAX)).toEqual([0, 0]);
+    expect(limitAxes(-127, 0, SNEAK_AXIS_MAX)).toEqual([-56, 0]);
+    const [x, z] = limitAxes(100, -50, SNEAK_AXIS_MAX);
+    expect(x / z).toBeCloseTo(-2, 0);
+    expect(Math.hypot(x, z)).toBeLessThanOrEqual(SNEAK_AXIS_MAX);
+  });
+
+  it('sprintet nicht beim Schleichen (Sprint wäre auch mit kleiner Auslenkung zu hören)', () => {
+    const state = new InputState();
+    state.setHeld('moveForward', true);
+    state.setHeld('sprint', true);
+    expect(state.sample(0).buttons & Button.Sprint).toBe(Button.Sprint);
+    state.setHeld('sneak', true);
+    const sample = state.sample(0);
+    expect(sample.buttons & Button.Sprint).toBe(0);
+    expect(sample.moveZ).toBe(SNEAK_AXIS_MAX);
+  });
+
+  it('begrenzt auch den Stick eines Gamepads und endet mit dem Loslassen aller Tasten', () => {
+    const state = new InputState();
+    state.setHeld('sneak', true);
+    state.pad = { moveX: 0.8, moveZ: 0.9, buttons: Button.Sprint };
+    const sample = state.sample(0);
+    expect(speed(sample.moveX, sample.moveZ)).toBeLessThanOrEqual(SNEAK_SPEED);
+    expect(sample.buttons & Button.Sprint).toBe(0);
+    state.releaseAll();
+    expect(state.sneak).toBe(false);
+  });
+
+  it('schleicht genau so lange, wie die Aktion gehalten wird, und setzt dafür kein Bit im Frame', () => {
+    const state = new InputState();
+    state.setHeld('moveForward', true);
+    const before = state.sample(0);
+    state.setHeld('sneak', true);
+    expect(state.sneak).toBe(true);
+    const sneaking = state.sample(0);
+    expect(sneaking.moveZ).toBe(SNEAK_AXIS_MAX);
+    // Der Server erfährt vom Schleichen nur das Tempo: gleiche Tasten-Bits wie ohne.
+    expect(sneaking.buttons).toBe(before.buttons);
+    state.setHeld('sneak', false);
+    expect(state.sneak).toBe(false);
+    expect(state.sample(0).moveZ).toBe(before.moveZ);
   });
 });
 

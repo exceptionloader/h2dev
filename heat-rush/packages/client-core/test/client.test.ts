@@ -1,43 +1,69 @@
-import { GRAYBOX_LEVEL } from '@heatrush/content';
+import { DOOR_ID_BASE, GRAYBOX_LEVEL, type LevelDef } from '@heatrush/content';
 import {
   ACTION_OK,
   ActionError,
   ActionKind,
+  Activity,
   ArrestKind,
   BUTTON_MASK,
   Button,
+  EntityField,
   EntityFlag,
+  EntityKind,
   EventType,
   Faction,
+  FeedKind,
+  HANDLE_MIN,
+  HIDE_SPOT_ID_BASE,
+  CONTAINER_ID_BASE,
+  HidePhase,
   HitZone,
   InputDevice,
   KickReason,
   LEAD_UNKNOWN,
+  ObjectKind,
+  ObjectState,
   PITCH_LIMIT,
   PROTOCOL_VERSION,
   PlayerStatus,
+  SELF_FIELD_MASK,
+  SelfField,
   SelfFlag,
   ShotImpact,
+  SoundKind,
+  SoundRange,
   TICK_MS,
   TICK_RATE,
+  Weather,
   decodeClientMessage,
+  diffEntityState,
   encodeServerMessage,
+  fullEntityRecord,
+  isPoliceOutfit,
+  packEnv,
   packLook,
+  packPose,
+  packYaw8,
+  quantizePos,
   unpackLook,
   type ActionCode,
   type ActionMessage,
   type CharacterState,
   type ClientMessage,
+  type EntityRecord,
+  type EntityState,
   type InputMessage,
-  type PlayerEntity,
+  type ObjectRecord,
   type SelfState,
   type ServerEvent,
   type ServerMessage,
+  type TeamMarker,
 } from '@heatrush/protocol';
 import { SimWorld, type SimInput } from '@heatrush/sim';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import {
   GameClient,
+  SnapshotState,
   VIEW_DELAY_UNKNOWN,
   type GameClientOptions,
   type InputSample,
@@ -129,8 +155,59 @@ function selfState(state: CharacterState, overrides: Partial<SelfState> = {}): S
     reserve: 0,
     burst: 0,
     flags: 0,
+    activity: Activity.None,
+    activityLeft: 0,
+    activityTarget: 0,
+    hideSpot: 0,
+    hidePhase: HidePhase.None,
     ...overrides,
   };
+}
+
+/** Aussehen: Waffe in der Hand und Outfit (ab 32 Uniform der Polizei). */
+const look = (weapon: number, outfit: number): number =>
+  packLook({ weapon, outfit, loot: 0, hot: false, heat: 0 });
+
+/** Eine fremde Figur, wie ein Test sie beschreibt: in Metern und Protokoll-Winkeln. */
+interface TestEntity {
+  id: number;
+  x: number;
+  y: number;
+  z: number;
+  yaw: number;
+  pitch: number;
+  flags: number;
+  status: PlayerStatus;
+  look: number;
+}
+
+/** Stand einer Figur aus einem Test in Leitungs-Einheiten. */
+function wireState(entity: TestEntity): EntityState {
+  return {
+    kind: EntityKind.Character,
+    x: quantizePos(entity.x),
+    y: quantizePos(entity.y),
+    z: quantizePos(entity.z),
+    yaw: packYaw8(entity.yaw),
+    pose: packPose(entity.pitch, entity.flags, 0),
+    status: entity.status,
+    look: entity.look,
+    activity: Activity.None,
+    left: 0,
+  };
+}
+
+/** Voller Datensatz zu einer Figur aus einem Test. */
+function fullRecord(entity: TestEntity): EntityRecord {
+  return fullEntityRecord(entity.id, wireState(entity));
+}
+
+interface SnapshotExtras {
+  removed?: number[];
+  records?: EntityRecord[];
+  objects?: ObjectRecord[];
+  team?: TeamMarker[];
+  selfMask?: number;
 }
 
 interface Rig {
@@ -143,12 +220,21 @@ interface Rig {
    * Liefert einen Snapshot aus. Ohne `lead` meldet er keinen Vorlauf: Dann regelt der Client
    * sein Tempo nicht nach, und die Tests bleiben auf den Tick genau steuerbar.
    */
-  snapshot(tick: number, self?: Partial<SelfState>, entities?: PlayerEntity[], lead?: number): void;
+  /**
+   * entities ist die vollständige Liste der Figuren, die der Client danach halten soll. Gesendet
+   * wird wie vom Server nur der Unterschied: Eine neue Figur kommt als voller Datensatz, eine
+   * geänderte als Delta, eine unveränderte gar nicht, und wer in der Liste des vorigen Aufrufs
+   * stand und jetzt fehlt, wird entfernt.
+   */
+  snapshot(tick: number, self?: Partial<SelfState>, entities?: TestEntity[], lead?: number): void;
+  /** Liefert einen Snapshot mit frei gewählten Abschnitten aus (Deltas, Objekte, Team). */
+  raw(tick: number, extras: SnapshotExtras, self?: Partial<SelfState>): void;
   /** Lässt die Uhr des Clients laufen und führt genau `count` Simulations-Ticks aus. */
   ticks(count: number, sample?: InputSample): void;
 }
 
 function createRig(options: Partial<GameClientOptions> = {}): Rig {
+  const held = new Map<number, EntityState>();
   const socket = new FakeSocket();
   const clock = { now: WELCOME_TICK * TICK_MS };
   const start = standingState();
@@ -176,6 +262,7 @@ function createRig(options: Partial<GameClientOptions> = {}): Rig {
         yaw: 0,
         faction: Faction.Crew,
         resumed: false,
+        env: 0,
         state: start,
         ...overrides,
       });
@@ -183,7 +270,41 @@ function createRig(options: Partial<GameClientOptions> = {}): Rig {
     },
     snapshot(tick, self = {}, entities = [], lead = LEAD_UNKNOWN) {
       if (self.state) confirmed = self.state;
-      socket.deliver({ type: 'snapshot', tick, lead, self: selfState(confirmed, self), entities });
+      const present = entities.map((entity) => entity.id);
+      const removed = [...held.keys()].filter((id) => !present.includes(id));
+      for (const id of removed) held.delete(id);
+      const records: EntityRecord[] = [];
+      for (const entity of entities) {
+        const next = wireState(entity);
+        const record = diffEntityState(entity.id, held.get(entity.id), next);
+        held.set(entity.id, next);
+        if (record) records.push(record);
+      }
+      socket.deliver({
+        type: 'snapshot',
+        tick,
+        lead,
+        selfMask: SELF_FIELD_MASK,
+        self: selfState(confirmed, self),
+        removed,
+        entities: records,
+        objects: [],
+        team: [],
+      });
+    },
+    raw(tick, extras, self = {}) {
+      if (self.state) confirmed = self.state;
+      socket.deliver({
+        type: 'snapshot',
+        tick,
+        lead: LEAD_UNKNOWN,
+        selfMask: extras.selfMask ?? SELF_FIELD_MASK,
+        self: selfState(confirmed, self),
+        removed: extras.removed ?? [],
+        entities: extras.records ?? [],
+        objects: extras.objects ?? [],
+        team: extras.team ?? [],
+      });
     },
     ticks(count, sample = NEUTRAL) {
       for (let i = 0; i < count; i++) {
@@ -203,9 +324,9 @@ function createRig(options: Partial<GameClientOptions> = {}): Rig {
 }
 
 describe('Anmeldung', () => {
-  it('meldet sich mit Protokoll Version 2 und Maus und Tastatur als Standardgerät an', () => {
+  it('meldet sich mit Protokoll Version 3 und Maus und Tastatur als Standardgerät an', () => {
     const { socket, client } = createRig();
-    expect(PROTOCOL_VERSION).toBe(2);
+    expect(PROTOCOL_VERSION).toBe(3);
     expect(socket.sent).toEqual([
       {
         type: 'hello',
@@ -258,11 +379,15 @@ describe('Anmeldung', () => {
       type: 'snapshot',
       tick: WELCOME_TICK + 1,
       lead: LEAD_UNKNOWN,
+      selfMask: SELF_FIELD_MASK,
       self: selfState(rig.start),
+      removed: [],
       entities: [],
+      objects: [],
+      team: [],
     });
-    // Status 7 gibt es nicht.
-    bytes[32] = 7;
+    // Status 7 gibt es nicht. Er steht hinter Kopf (8 Byte), Bewegungszustand (25) und Leben (1).
+    bytes[34] = 7;
     rig.socket.deliverBytes(bytes);
     expect(rig.client.status).toBe('closed');
     expect(rig.client.cause?.kind).toBe('protocol_error');
@@ -710,8 +835,9 @@ describe('Eigener Zustand', () => {
 });
 
 describe('Andere Spieler', () => {
-  const entity = (overrides: Partial<PlayerEntity> = {}): PlayerEntity => ({
-    id: 9,
+  const STRANGER = HANDLE_MIN + 9;
+  const entity = (overrides: Partial<TestEntity> = {}): TestEntity => ({
+    id: STRANGER,
     x: 0,
     y: 0,
     z: 0,
@@ -719,7 +845,7 @@ describe('Andere Spieler', () => {
     pitch: 0,
     flags: EntityFlag.Grounded,
     status: PlayerStatus.Alive,
-    look: packLook(0, Faction.Crew),
+    look: look(1, 0),
     ...overrides,
   });
 
@@ -733,21 +859,34 @@ describe('Andere Spieler', () => {
     rig.snapshot(t0 + 2, {}, [
       entity({
         x: 4,
-        pitch: 127,
+        pitch: PITCH_LIMIT,
         flags: EntityFlag.Aiming,
         status: PlayerStatus.Surrendering,
-        look: packLook(2, Faction.Police),
+        look: look(4, 32),
       }),
     ]);
 
     // Dargestellt wird 3 Ticks hinter der Server-Zeit: bei t0 + 3,5 also ein Viertel des Wegs.
     const seen = rig.client.getRemoteEntities((t0 + 3.5) * TICK_MS)[0]!;
     expect(Object.keys(seen).sort()).toEqual(
-      ['flags', 'id', 'look', 'pitch', 'status', 'x', 'y', 'yaw', 'z'].sort(),
+      [
+        'activity',
+        'flags',
+        'id',
+        'left',
+        'look',
+        'pitch',
+        'status',
+        'tier',
+        'x',
+        'y',
+        'yaw',
+        'z',
+      ].sort(),
     );
     expect(seen.x).toBeCloseTo(1, 6);
     expect(seen).toMatchObject({
-      id: 9,
+      id: STRANGER,
       y: 0,
       z: 0,
       yaw: 0,
@@ -756,28 +895,40 @@ describe('Andere Spieler', () => {
       // Flags, Status und Aussehen springen, sie werden nicht interpoliert.
       flags: EntityFlag.Aiming,
       status: PlayerStatus.Surrendering,
-      look: packLook(2, Faction.Police),
+      look: look(4, 32),
     });
     // Am Ende des Abschnitts gilt der volle Blickwinkel in Protokoll-Einheiten.
     expect(rig.client.getRemoteEntities((t0 + 5) * TICK_MS)[0]!.pitch).toBe(PITCH_LIMIT);
     expect(rig.client.getRemoteEntities((t0 + 3) * TICK_MS)[0]!.pitch).toBe(0);
   });
 
-  it('merkt sich Namen und vergisst sie, wenn jemand nicht mehr übertragen wird', () => {
+  it('merkt sich die Namen der Teammitglieder nach Team-Platz, Fremde haben keinen Namen', () => {
     const rig = createRig();
     rig.welcome();
     rig.socket.deliver({ type: 'playerInfo', id: 9, name: 'Paul' });
     rig.socket.deliver({ type: 'playerInfo', id: 10, name: 'Rita' });
-    rig.snapshot(WELCOME_TICK + 1, {}, [entity({ id: 9 }), entity({ id: 10 })]);
+    rig.snapshot(WELCOME_TICK + 1, {}, [entity({ id: 9 }), entity({ id: 10 }), entity()]);
     expect(rig.client.getName(9)).toBe('Paul');
     expect(rig.client.getPlayerInfo(9)).toEqual({ name: 'Paul' });
     expect(rig.client.getPlayerInfo(10)).toEqual({ name: 'Rita' });
     expect(rig.client.getPlayerInfo(11)).toBeUndefined();
+    // Ein Fremder hat nur ein Handle.
+    expect(rig.client.getName(STRANGER)).toBeUndefined();
 
+    // Team-Plätze gelten für die ganze Sitzung: Der Name bleibt, auch ohne Sichtkontakt.
     rig.snapshot(WELCOME_TICK + 2, {}, [entity({ id: 10 })]);
-    expect(rig.client.getPlayerInfo(9)).toBeUndefined();
-    expect(rig.client.getName(9)).toBeUndefined();
+    expect(rig.client.getName(9)).toBe('Paul');
     expect(rig.client.getName(10)).toBe('Rita');
+  });
+
+  it('nimmt keinen Namen für ein Handle an: Ein solches Paket ist ein Protokollfehler', () => {
+    const rig = createRig();
+    rig.welcome();
+    const bytes = encodeServerMessage({ type: 'playerInfo', id: 9, name: 'Paul' });
+    new DataView(bytes.buffer).setUint16(1, STRANGER, true);
+    rig.socket.deliverBytes(bytes);
+    expect(rig.client.status).toBe('closed');
+    expect(rig.client.cause?.kind).toBe('protocol_error');
   });
 
   it('kennt die Seite anderer nur aus dem, was man sieht (Uniform), nicht aus den Stammdaten', () => {
@@ -786,10 +937,344 @@ describe('Andere Spieler', () => {
     rig.socket.deliver({ type: 'playerInfo', id: 9, name: 'Paul' });
     const t0 = WELCOME_TICK + 1;
     rig.clock.now = t0 * TICK_MS;
-    rig.snapshot(t0, {}, [entity({ id: 9, look: packLook(1, Faction.Police) })]);
+    rig.snapshot(t0, {}, [entity({ id: 9, look: look(5, 33) })]);
     expect(Object.keys(rig.client.getPlayerInfo(9)!)).toEqual(['name']);
     const seen = rig.client.getRemoteEntities(t0 * TICK_MS)[0]!;
-    expect(unpackLook(seen.look)).toEqual({ slot: 1, faction: Faction.Police });
+    expect(unpackLook(seen.look)).toMatchObject({ weapon: 5, outfit: 33 });
+    expect(isPoliceOutfit(unpackLook(seen.look).outfit)).toBe(true);
+    expect(seen).not.toHaveProperty('faction');
+  });
+
+  it('hält den Stand jeder Figur, bis ein Datensatz ihn ändert oder der Server sie entfernt', () => {
+    const rig = createRig();
+    rig.welcome();
+    const t0 = WELCOME_TICK + 1;
+    const other = STRANGER + 1;
+    rig.clock.now = t0 * TICK_MS;
+    rig.raw(t0, {
+      records: [fullRecord(entity({ x: 2 })), fullRecord(entity({ id: other, z: 5 }))],
+    });
+    // Ein Snapshot ohne Datensatz für eine Figur lässt sie stehen, wo sie war.
+    rig.clock.now = (t0 + 1) * TICK_MS;
+    rig.raw(t0 + 1, {});
+    const at = (id: number, nowTick: number) =>
+      rig.client.getRemoteEntities(nowTick * TICK_MS).find((seen) => seen.id === id);
+    expect(at(STRANGER, t0 + 10)).toMatchObject({ x: 2, z: 0 });
+    expect(at(other, t0 + 10)).toMatchObject({ x: 0, z: 5 });
+
+    // Deltas ändern nur die genannten Felder.
+    const delta: EntityRecord = {
+      ...fullRecord(entity()),
+      mask: EntityField.Pos8 | EntityField.Yaw | EntityField.Status,
+      dx: 64,
+      dy: 0,
+      dz: -32,
+      yaw: 64,
+      status: PlayerStatus.Stunned,
+    };
+    rig.clock.now = (t0 + 2) * TICK_MS;
+    rig.raw(t0 + 2, { records: [delta] });
+    // (Drei Ticks später ist die Darstellung genau bei diesem Stand angekommen.)
+    expect(at(STRANGER, t0 + 5)).toMatchObject({
+      x: 3,
+      z: -0.5,
+      yaw: 16384,
+      status: PlayerStatus.Stunned,
+      look: look(1, 0),
+    });
+
+    // Entfernt heißt: sofort weg, ohne Nachbild.
+    rig.clock.now = (t0 + 3) * TICK_MS;
+    rig.raw(t0 + 3, { removed: [STRANGER] });
+    expect(at(STRANGER, t0 + 3)).toBeUndefined();
+    expect(at(other, t0 + 10)).toMatchObject({ z: 5 });
+  });
+
+  it('trennt bei einem Delta für eine Figur, die es nicht hält: Der Stand wäre kaputt', () => {
+    const rig = createRig();
+    rig.welcome();
+    const delta: EntityRecord = { ...fullRecord(entity()), mask: EntityField.Yaw, yaw: 3 };
+    rig.raw(WELCOME_TICK + 1, { records: [delta] });
+    expect(rig.client.status).toBe('closed');
+    expect(rig.client.cause?.kind).toBe('protocol_error');
+  });
+
+  it('führt den eigenen Zustand aus Deltas zusammen', () => {
+    const rig = createRig();
+    rig.welcome();
+    rig.snapshot(WELCOME_TICK + 1, { health: 80, heat: 2, ammo: 7, reserve: 30 });
+    // Nur Leben und Flags stehen im nächsten Snapshot. Alles andere bleibt, wie es war.
+    rig.raw(
+      WELCOME_TICK + 2,
+      { selfMask: SelfField.Health | SelfField.Flags },
+      { health: 55, flags: SelfFlag.Reloading, heat: 5, ammo: 0 },
+    );
+    expect(rig.client.self).toMatchObject({
+      health: 55,
+      flags: SelfFlag.Reloading,
+      heat: 2,
+      ammo: 7,
+      reserve: 30,
+    });
+    expect(rig.client.self!.state).toEqual(rig.start);
+  });
+
+  it('merkt sich Türen, Container und Team-Marker', () => {
+    const rig = createRig();
+    rig.welcome({ env: packEnv({ weather: Weather.Fog, night: true }) });
+    expect(rig.client.env).toBe(6);
+    const doorRecord: ObjectRecord = {
+      id: DOOR_ID_BASE + 3,
+      kind: ObjectKind.Door,
+      state: ObjectState.Open,
+    };
+    const marker: TeamMarker = { slot: 2, x: 10, y: 0, z: -20, status: PlayerStatus.Dead };
+    rig.raw(WELCOME_TICK + 1, { objects: [doorRecord], team: [marker] });
+    expect(rig.client.getObjects().get(DOOR_ID_BASE + 3)).toEqual(doorRecord);
+    expect(rig.client.getTeamMarkers().get(2)).toEqual(marker);
+    // Sieht er das Teammitglied wieder, ersetzt die Entität den Marker.
+    rig.raw(WELCOME_TICK + 2, { records: [fullRecord(entity({ id: 2 }))] });
+    expect(rig.client.getTeamMarkers().has(2)).toBe(false);
+    // Der Zustand der Tür bleibt bekannt, auch wenn kein neuer Datensatz kommt.
+    expect(rig.client.getObjects().get(DOOR_ID_BASE + 3)?.state).toBe(ObjectState.Open);
+  });
+
+  it('sagt die eigene Bewegung mit dem Türzustand aus dem letzten Datensatz vorher', async () => {
+    const level: LevelDef = {
+      ...GRAYBOX_LEVEL,
+      id: 77,
+      doors: [{ id: DOOR_ID_BASE, center: [0, 1.1, 8], halfExtents: [3, 1.1, 0.1], closed: true }],
+    };
+    const doorWorld = await SimWorld.create(level);
+    try {
+      const rig = createRig({ world: doorWorld });
+      rig.welcome({ levelId: 77 });
+      expect(doorWorld.isOccluderActive(DOOR_ID_BASE)).toBe(true);
+      const open: ObjectRecord = {
+        id: DOOR_ID_BASE,
+        kind: ObjectKind.Door,
+        state: ObjectState.Open,
+      };
+      rig.raw(WELCOME_TICK + 1, { objects: [open] });
+      expect(doorWorld.isOccluderActive(DOOR_ID_BASE)).toBe(false);
+      rig.raw(WELCOME_TICK + 2, { objects: [{ ...open, state: ObjectState.Closed }] });
+      expect(doorWorld.isOccluderActive(DOOR_ID_BASE)).toBe(true);
+      // Eine Tür, die dieses Level nicht kennt, ändert nichts und wirft nicht.
+      rig.raw(WELCOME_TICK + 3, { objects: [{ ...open, id: DOOR_ID_BASE + 99 }] });
+      expect(rig.client.status).toBe('playing');
+    } finally {
+      doorWorld.dispose();
+    }
+  });
+});
+
+describe('Delta-Stand (docs/design/M3.md 2.3)', () => {
+  const STRANGER = HANDLE_MIN + 40;
+  const stranger = (overrides: Partial<TestEntity> = {}): TestEntity => ({
+    id: STRANGER,
+    x: 0,
+    y: 0,
+    z: 0,
+    yaw: 0,
+    pitch: 0,
+    flags: EntityFlag.Grounded,
+    status: PlayerStatus.Alive,
+    look: look(1, 0),
+    ...overrides,
+  });
+
+  it('zählt die Restzeit des Status selbst herunter, bis der Server sie neu sendet', () => {
+    const rig = createRig();
+    rig.welcome();
+    rig.snapshot(WELCOME_TICK + 1, { status: PlayerStatus.Dead, statusTicks: 1800, health: 0 });
+    expect(rig.client.self!.statusTicks).toBe(1800);
+    // Der Server sendet das Feld Status nur bei einem Wechsel. Dazwischen rechnet der Client.
+    const withoutStatus = SELF_FIELD_MASK & ~SelfField.Status;
+    rig.raw(WELCOME_TICK + 2, { selfMask: withoutStatus }, { statusTicks: 7 });
+    expect(rig.client.self).toMatchObject({ status: PlayerStatus.Dead, statusTicks: 1799 });
+    // Auch über ausgelassene Snapshots hinweg zählen die Ticks des Servers, nicht die Pakete.
+    rig.raw(WELCOME_TICK + 41, { selfMask: SelfField.Health }, { health: 0 });
+    expect(rig.client.self!.statusTicks).toBe(1760);
+    // Ein neuer Wert vom Server gilt sofort, und von ihm aus wird weitergezählt.
+    rig.raw(
+      WELCOME_TICK + 42,
+      { selfMask: SelfField.Status },
+      { status: PlayerStatus.Jailed, statusTicks: 5 },
+    );
+    expect(rig.client.self).toMatchObject({ status: PlayerStatus.Jailed, statusTicks: 5 });
+    rig.raw(WELCOME_TICK + 50, { selfMask: 0 });
+    // Nie unter 0.
+    expect(rig.client.self!.statusTicks).toBe(0);
+  });
+
+  it('lehnt einen ersten Snapshot ab, der nicht den ganzen eigenen Zustand trägt', () => {
+    const rig = createRig();
+    rig.welcome();
+    rig.raw(WELCOME_TICK + 1, { selfMask: SelfField.State | SelfField.Health });
+    expect(rig.client.status).toBe('closed');
+    expect(rig.client.cause?.kind).toBe('protocol_error');
+  });
+
+  it('lässt den Stand unberührt, wenn ein Snapshot nicht zu ihm passt', () => {
+    const state = new SnapshotState();
+    const base = {
+      type: 'snapshot' as const,
+      lead: LEAD_UNKNOWN,
+      selfMask: SELF_FIELD_MASK,
+      self: selfState(standingState()),
+      removed: [],
+      entities: [],
+      objects: [],
+      team: [],
+    };
+    const first = state.apply({ ...base, tick: 5, entities: [fullRecord(stranger({ x: 2 }))] });
+    expect(first.updated).toEqual([
+      { handle: STRANGER, state: wireState(stranger({ x: 2 })), full: true },
+    ]);
+    const delta: EntityRecord = {
+      ...fullRecord(stranger()),
+      mask: EntityField.Pos8,
+      dx: 64,
+      dy: 0,
+      dz: 0,
+    };
+    // Ein Delta für eine Figur, die derselbe Snapshot entfernt, und eins für eine unbekannte.
+    for (const bad of [
+      { ...base, tick: 6, selfMask: 0, removed: [STRANGER], entities: [delta] },
+      {
+        ...base,
+        tick: 6,
+        selfMask: 0,
+        entities: [fullRecord(stranger({ id: STRANGER + 1 })), { ...delta, handle: STRANGER + 2 }],
+      },
+    ]) {
+      expect(() => state.apply(bad)).toThrow(/unbekannte Entität/);
+      expect(state.tick).toBe(5);
+      expect([...state.entities.keys()]).toEqual([STRANGER]);
+      expect(state.entities.get(STRANGER)).toEqual(wireState(stranger({ x: 2 })));
+    }
+    // Ein passendes Delta danach: Der Stand war nicht beschädigt.
+    const next = state.apply({ ...base, tick: 6, selfMask: 0, entities: [delta] });
+    expect(next.updated).toEqual([
+      { handle: STRANGER, state: wireState(stranger({ x: 3 })), full: false },
+    ]);
+    state.clear();
+    expect(state.self).toBeNull();
+    expect(state.entities.size).toBe(0);
+  });
+
+  it('entfernt mit einem Team-Platz auch dessen Marker', () => {
+    const rig = createRig();
+    rig.welcome();
+    const marker: TeamMarker = { slot: 3, x: 10, y: 0, z: -20, status: PlayerStatus.Alive };
+    rig.raw(WELCOME_TICK + 1, { team: [marker, { ...marker, slot: 4 }] });
+    expect([...rig.client.getTeamMarkers().keys()]).toEqual([3, 4]);
+    // Das Mitglied auf Platz 3 hat die Welt verlassen: Der Server entfernt den Platz.
+    rig.raw(WELCOME_TICK + 2, { removed: [3], selfMask: 0 });
+    expect([...rig.client.getTeamMarkers().keys()]).toEqual([4]);
+    // Entfernt und im selben Snapshot als Marker neu: aus der Figur wird ein Marker.
+    rig.raw(WELCOME_TICK + 3, { records: [fullRecord(stranger({ id: 4 }))], selfMask: 0 });
+    expect(rig.client.getTeamMarkers().has(4)).toBe(false);
+    rig.raw(WELCOME_TICK + 4, { removed: [4], team: [{ ...marker, slot: 4 }], selfMask: 0 });
+    expect(rig.client.getTeamMarkers().get(4)).toEqual({ ...marker, slot: 4 });
+    expect(rig.client.getRemoteEntities((WELCOME_TICK + 4) * TICK_MS)).toEqual([]);
+  });
+
+  it('stellt die Türen beim Anmelden auf den Stand der Level-Daten zurück', async () => {
+    const level: LevelDef = {
+      ...GRAYBOX_LEVEL,
+      id: 78,
+      doors: [
+        { id: DOOR_ID_BASE, center: [0, 1.1, 8], halfExtents: [3, 1.1, 0.1], closed: true },
+        { id: DOOR_ID_BASE + 1, center: [9, 1.1, 8], halfExtents: [3, 1.1, 0.1], closed: false },
+      ],
+    };
+    const doorWorld = await SimWorld.create(level);
+    try {
+      // Eine frühere Verbindung hat beide Türen umgeschaltet.
+      doorWorld.setOccluder(DOOR_ID_BASE, false);
+      doorWorld.setOccluder(DOOR_ID_BASE + 1, true);
+      const rig = createRig({ world: doorWorld });
+      rig.welcome({ levelId: 78 });
+      expect(doorWorld.isOccluderActive(DOOR_ID_BASE)).toBe(true);
+      expect(doorWorld.isOccluderActive(DOOR_ID_BASE + 1)).toBe(false);
+    } finally {
+      doorWorld.dispose();
+    }
+  });
+});
+
+describe('Versteck', () => {
+  // Der Anker eines Verstecks liegt im Quader des Schranks, hier sogar mitten in der Luft: Der
+  // Server simuliert die Figur dort nicht.
+  const anchor: CharacterState = { x: 12, y: 5, z: -7, vx: 0, vy: 0, vz: 0, flags: 0 };
+  const hidden = { hideSpot: HIDE_SPOT_ID_BASE + 2, hidePhase: HidePhase.Hidden };
+
+  it('rechnet im Versteck keine Bewegung vor und bleibt im Einklang mit dem Server', () => {
+    const rig = createRig();
+    rig.welcome();
+    rig.snapshot(WELCOME_TICK + 1, { ...hidden, state: anchor });
+    expect(rig.client.self).toMatchObject(hidden);
+    rig.ticks(10, FORWARD);
+    expect(rig.client.predictedState).toEqual(anchor);
+    // Der Server bekommt trotzdem die echten Eingaben: Was sie bewirken, entscheidet er.
+    expect(rig.socket.inputs().at(-1)).toMatchObject({ moveZ: 127, buttons: Button.Sprint });
+    rig.snapshot(FIRST_INPUT_TICK + 5, { ...hidden, state: anchor });
+    expect(rig.client.predictedState).toEqual(anchor);
+    expect(rig.client.stats.corrections).toBe(0);
+  });
+
+  it('rechnet auch für eine Figur nicht weiter, die tot oder in der Zelle aus der Welt genommen ist', () => {
+    for (const status of [PlayerStatus.Dead, PlayerStatus.Jailed]) {
+      const rig = createRig();
+      rig.welcome();
+      // So führt der Server eine Figur, die nicht mehr Teil der Welt ist: reglos, ohne
+      // Bodenkontakt. Ein Feld dafür gibt es nicht, der Zustand zeigt es.
+      rig.snapshot(WELCOME_TICK + 1, { status, statusTicks: 900, state: anchor });
+      rig.ticks(10, FORWARD);
+      expect(rig.client.predictedState, String(status)).toEqual(anchor);
+      rig.snapshot(FIRST_INPUT_TICK + 5, { status, statusTicks: 890, state: anchor });
+      expect(rig.client.predictedState, String(status)).toEqual(anchor);
+      expect(rig.client.stats.corrections, String(status)).toBe(0);
+
+      // Respawn: Der Server stellt sie an einen Spawn. Ab dort wird wieder vorhergesagt.
+      rig.ticks(1, FORWARD);
+      rig.snapshot(FIRST_INPUT_TICK + 6, { status: PlayerStatus.Alive, state: rig.start });
+      expect(rig.client.predictedState.z, String(status)).toBeGreaterThan(rig.start.z);
+      expect(rig.client.stats.corrections, String(status)).toBe(0);
+    }
+    // Gegenprobe: Eine tote Figur, die noch fällt oder am Boden liegt, rechnet der Server
+    // weiter, und die Vorhersage auch (ohne Tasten).
+    const rig = createRig();
+    rig.welcome();
+    const falling: CharacterState = { ...anchor, vy: -3 };
+    rig.snapshot(WELCOME_TICK + 1, { status: PlayerStatus.Dead, state: falling });
+    rig.ticks(5, FORWARD);
+    expect(rig.client.predictedState.y).toBeLessThan(anchor.y - 0.3);
+  });
+
+  it('rechnet die offenen Ticks neu, sobald die Figur das Versteck betritt oder verlässt', () => {
+    const rig = createRig();
+    rig.welcome();
+    rig.ticks(6, FORWARD);
+    expect(rig.client.predictedState.z).toBeGreaterThan(rig.start.z + 0.3);
+    // Betreten: Der Server setzt die Figur an den Anker. Die offenen Ticks bewegen sie nicht.
+    rig.snapshot(FIRST_INPUT_TICK, { ...hidden, state: anchor });
+    expect(rig.client.predictedState).toEqual(anchor);
+
+    // Verlassen: Der Server stellt sie an den Ausgang. Von dort zählen die offenen Ticks wieder.
+    rig.ticks(1, FORWARD);
+    rig.snapshot(FIRST_INPUT_TICK + 1, {
+      hideSpot: hidden.hideSpot,
+      hidePhase: HidePhase.Leaving,
+      state: rig.start,
+    });
+    const forward: SimInput = { moveX: 0, moveZ: 127, yaw: 0, buttons: Button.Sprint };
+    let replayed = rig.start;
+    for (let i = 0; i < 5; i++) replayed = world.step(replayed, forward);
+    expect(rig.client.predictedState).toEqual(replayed);
+    // Versetzt hat der Server, nicht die Vorhersage geirrt.
+    expect(rig.client.stats.corrections).toBe(0);
   });
 });
 
@@ -797,7 +1282,7 @@ describe('Ereignisse', () => {
   const events: ServerEvent[] = [
     {
       type: EventType.Shot,
-      shooter: 9,
+      shooter: 265,
       weapon: 1,
       ox: 1,
       oy: 1.5,
@@ -809,9 +1294,9 @@ describe('Ereignisse', () => {
     },
     { type: EventType.HitConfirm, zone: HitZone.Torso, lethal: false },
     { type: EventType.Damage, amount: 34, fromYaw: 16384 },
-    { type: EventType.Died, victim: 9 },
-    { type: EventType.Arrested, suspect: 9, kind: ArrestKind.Surrender },
-    { type: EventType.Stunned, victim: 9 },
+    { type: EventType.Died, victim: 265 },
+    { type: EventType.Arrested, suspect: 265, kind: ArrestKind.Surrender },
+    { type: EventType.Stunned, victim: 265 },
   ];
 
   it('meldet jedes Ereignis mit seinem Tick, in der Reihenfolge des Servers', () => {
@@ -837,6 +1322,32 @@ describe('Ereignisse', () => {
     rig.client.close();
     rig.socket.deliver({ type: 'events', tick: 151, events });
     expect(seen).toHaveLength(0);
+  });
+
+  it('reicht Geräusch, Inhalt und Feed durch und merkt sich den Inhalt geöffneter Container', () => {
+    const seen: ServerEvent[] = [];
+    const rig = createRig({ onEvent: (event) => seen.push(event) });
+    rig.welcome();
+    const container = CONTAINER_ID_BASE + 7;
+    const fresh: ServerEvent[] = [
+      {
+        type: EventType.Sound,
+        kind: SoundKind.Step,
+        sector: 13,
+        range: SoundRange.Near,
+        volume: 2,
+      },
+      { type: EventType.Contents, object: container, items: [3, 3, 9] },
+      { type: EventType.Feed, kind: FeedKind.Arrested, actor: 'Jörg', subject: 'Zoë' },
+    ];
+    expect(rig.client.getContents(container)).toBeUndefined();
+    rig.socket.deliver({ type: 'events', tick: 150, events: fresh });
+    expect(seen).toEqual(fresh);
+    expect(rig.client.getContents(container)).toEqual([3, 3, 9]);
+    // Einen Container, den dieser Spieler nie geöffnet hat, kennt der Client nicht.
+    expect(rig.client.getContents(container + 1)).toBeUndefined();
+    // Ein Geräusch nennt nie eine Koordinate und nie die Quelle.
+    expect(Object.keys(seen[0]!).sort()).toEqual(['kind', 'range', 'sector', 'type', 'volume']);
   });
 
   it('meldet nach dem Schließen aus einem Callback heraus nichts mehr', () => {

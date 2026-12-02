@@ -10,6 +10,9 @@ export class ProtocolError extends Error {
   }
 }
 
+const I24_MIN = -0x800000;
+const I24_MAX = 0x7fffff;
+
 const textEncoder = new TextEncoder();
 // ignoreBOM: Ein führendes BOM bleibt als Zeichen erhalten, statt still zu verschwinden. So
 // gehört zu jeder gültigen Bytefolge genau ein String und umgekehrt.
@@ -64,6 +67,22 @@ export class ByteWriter {
     return this;
   }
 
+  /**
+   * Ganze Zahl mit Vorzeichen in 3 Bytes. Anders als die übrigen Schreiber prüft dieser den
+   * Bereich: Ein DataView kennt kein i24, und ein stiller Überlauf ergäbe eine falsche Position.
+   */
+  i24(value: number): this {
+    if (!Number.isInteger(value) || value < I24_MIN || value > I24_MAX) {
+      throw new ProtocolError(`Wert passt nicht in 3 Bytes: ${value}`);
+    }
+    this.ensure(3);
+    this.view.setUint8(this.offset, value & 0xff);
+    this.view.setUint8(this.offset + 1, (value >> 8) & 0xff);
+    this.view.setUint8(this.offset + 2, (value >> 16) & 0xff);
+    this.offset += 3;
+    return this;
+  }
+
   u32(value: number): this {
     this.ensure(4);
     this.view.setUint32(this.offset, value, true);
@@ -89,6 +108,11 @@ export class ByteWriter {
     this.buffer.set(bytes, this.offset);
     this.offset += bytes.length;
     return this;
+  }
+
+  /** Bisher geschriebene Bytes. */
+  get length(): number {
+    return this.offset;
   }
 
   /** Liefert eine Kopie in exakt passender Größe. */
@@ -140,6 +164,17 @@ export class ByteReader {
     this.need(2);
     const value = this.view.getInt16(this.offset, true);
     this.offset += 2;
+    return value;
+  }
+
+  /** Ganze Zahl mit Vorzeichen aus 3 Bytes. */
+  i24(): number {
+    this.need(3);
+    const value =
+      this.view.getUint8(this.offset) |
+      (this.view.getUint8(this.offset + 1) << 8) |
+      (this.view.getInt8(this.offset + 2) << 16);
+    this.offset += 3;
     return value;
   }
 

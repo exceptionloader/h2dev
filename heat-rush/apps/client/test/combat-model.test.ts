@@ -5,7 +5,9 @@ import {
   Button,
   EventType,
   Faction,
+  FeedKind,
   HitZone,
+  LootTier,
   PlayerStatus,
   SelfFlag,
   ShotImpact,
@@ -57,6 +59,11 @@ function self(overrides: Partial<SelfState> = {}): SelfState {
     reserve: SMG.reserve,
     burst: 0,
     flags: 0,
+    activity: 0,
+    activityLeft: 0,
+    activityTarget: 0,
+    hideSpot: 0,
+    hidePhase: 0,
     ...overrides,
   };
 }
@@ -277,7 +284,17 @@ describe('Halten (Ergeben, Handschellen)', () => {
       pitch: 0,
       flags: 0,
       status,
-      look: packLook(0, faction),
+      // Protokoll 3: Die Seite ist kein Feld mehr. Man sieht sie an der Uniform (Outfit ab 32).
+      look: packLook({
+        weapon: 0,
+        outfit: faction === Faction.Police ? 32 : 0,
+        loot: LootTier.None,
+        hot: false,
+        heat: 0,
+      }),
+      activity: 0 as const,
+      left: 0,
+      tier: 0,
     });
     const officer = self({ slot: 0 });
     expect(cuffTarget(Button.Interact, 'police', officer, entity(PlayerStatus.Stunned))).toBe(9);
@@ -340,6 +357,42 @@ describe('Rückmeldungen des Servers', () => {
       feedMessage({ type: EventType.Arrested, suspect: 4, kind: ArrestKind.Surrender }, 1, names)
         ?.key,
     ).toBe('combat.feedArrestedSurrender');
+    // Meldungen an Beteiligte und ihr Team tragen Spielnamen, aber keinen Ort.
+    expect(
+      feedMessage(
+        { type: EventType.Feed, kind: FeedKind.Knockout, actor: 'Anna', subject: 'Ben' },
+        1,
+        names,
+      ),
+    ).toEqual({ key: 'feed.knockout', params: { actor: 'Anna', subject: 'Ben' } });
+    expect(
+      feedMessage(
+        { type: EventType.Feed, kind: FeedKind.Knockout, actor: '', subject: 'Ben' },
+        1,
+        names,
+      ),
+    ).toEqual({ key: 'feed.knockoutNoActor', params: { subject: 'Ben' } });
+    expect(
+      feedMessage(
+        { type: EventType.Feed, kind: FeedKind.Arrested, actor: 'Cem', subject: 'Ben' },
+        1,
+        names,
+      )?.key,
+    ).toBe('feed.arrested');
+    expect(
+      feedMessage(
+        { type: EventType.Feed, kind: FeedKind.Arrested, actor: '', subject: 'Ben' },
+        1,
+        names,
+      )?.key,
+    ).toBe('feed.arrestedNoActor');
+    // Geräusche und der Inhalt eines Containers haben eigene Anzeigen.
+    expect(
+      feedMessage({ type: EventType.Sound, kind: 1, sector: 3, range: 1, volume: 2 }, 1, names),
+    ).toBeNull();
+    expect(
+      feedMessage({ type: EventType.Contents, object: 0xe000, items: [1] }, 1, names),
+    ).toBeNull();
     // Schüsse, Treffer und Schaden stehen nicht in den Meldungen.
     expect(feedMessage({ type: EventType.Damage, amount: 5, fromYaw: 0 }, 1, names)).toBeNull();
     expect(

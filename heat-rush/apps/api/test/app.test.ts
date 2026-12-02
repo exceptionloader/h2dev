@@ -159,6 +159,29 @@ describe('POST /api/token', () => {
     expect(result.ok && result.claims.iid).toBe(INSTANCE_ID);
   });
 
+  it('party aus der Anfrage wird ignoriert: Kein Ticket dieser Route trägt eine Party', async () => {
+    // Wer sein Team selbst wählt, bekäme die Positionen fremder Spieler (Fog-of-War).
+    const test = startApp({ instanceCheck: true, discordBotToken: 'bot-token-GEHEIM' });
+    const plain = await postToken(test, { code: CODE, instance_id: INSTANCE_ID, side: 'police' });
+    expect(plain.statusCode).toBe(200);
+    const result = verifyTicket(plain.json<{ ticket: string }>().ticket, SECRET);
+    expect(result.ok && 'party' in result.claims).toBe(false);
+    // Eine Anfrage mit Party bekommt gar kein Ticket, und Discord wird dafür nicht gefragt.
+    const asked = test.discord.codes.length;
+    for (const party of [1, 7, 65535, 0, '7', null, [7], { id: 7 }]) {
+      for (const field of ['party', 'Party', 'team', 'party_id']) {
+        const response = await postToken(test, {
+          code: CODE,
+          instance_id: INSTANCE_ID,
+          [field]: party,
+        });
+        expect(response.statusCode, `${field}=${JSON.stringify(party)}`).toBe(400);
+        expect(response.json()).toEqual({ error: 'bad_request' });
+      }
+    }
+    expect(test.discord.codes).toHaveLength(asked);
+  });
+
   it('nimmt die Identität nur von Discord: Ein mitgeschicktes uid-Feld wird abgelehnt', async () => {
     const test = startApp();
     for (const extra of [{ uid: '1' }, { id: '1' }, { name: 'Boss' }, { access_token: 'x' }]) {
@@ -322,6 +345,31 @@ describe('POST /api/dev-login', () => {
     for (const side of ['admin', '', 'Police', 'CREW', 'crew ', 1, true, null, ['police'], {}]) {
       const response = await devLogin(test, { name: 'Anna', side });
       expect(response.statusCode, JSON.stringify(side)).toBe(400);
+      expect(response.json()).toEqual({ error: 'bad_request' });
+    }
+  });
+
+  it('party nur über dev-login: 0 oder ohne Angabe allein, sonst die genannte Party', async () => {
+    const test = startApp({ authMode: 'dev' });
+    const partyOf = async (payload: object): Promise<unknown> => {
+      const response = await devLogin(test, payload);
+      expect(response.statusCode).toBe(200);
+      // Die Antwort bleibt wie in M2: Die Party steht nur im signierten Ticket.
+      expect(Object.keys(response.json()).sort()).toEqual(['name', 'ticket']);
+      const result = verifyTicket(response.json<{ ticket: string }>().ticket, SECRET);
+      return result.ok ? (result.claims.party ?? 0) : null;
+    };
+    expect(await partyOf({})).toBe(0);
+    expect(await partyOf({ name: 'Anna', party: 0 })).toBe(0);
+    expect(await partyOf({ name: 'Anna', party: 1 })).toBe(1);
+    expect(await partyOf({ name: 'Ben', side: 'police', party: 65535 })).toBe(65535);
+  });
+
+  it('lehnt jede ungültige Party mit 400 ab', async () => {
+    const test = startApp({ authMode: 'dev' });
+    for (const party of [-1, 65536, 1.5, '7', true, null, [1], {}]) {
+      const response = await devLogin(test, { name: 'Anna', party });
+      expect(response.statusCode, JSON.stringify(party)).toBe(400);
       expect(response.json()).toEqual({ error: 'bad_request' });
     }
   });

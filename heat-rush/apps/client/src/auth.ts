@@ -87,7 +87,15 @@ export async function login(side: Side): Promise<LoginResult> {
       const fromUrl = new URLSearchParams(location.search).get('name')?.trim();
       devName = (fromUrl ? fromUrl : await askName()).slice(0, MAX_NAME_CHARS);
     }
-    const body = await postJson('/api/dev-login', { name: devName, side });
+    // "?party=7" stellt Entwickler-Figuren in ein Team (gleiche Seite, gleiche Nummer). Nur so
+    // lassen sich Team-Marker und Namen vor M6 im Browser ansehen: In Produktion vergibt allein
+    // der API-Server die Party, und /api/token nimmt keine an.
+    const party = Number(new URLSearchParams(location.search).get('party') ?? '');
+    const body = await postJson('/api/dev-login', {
+      name: devName,
+      side,
+      ...(Number.isInteger(party) && party > 0 && party <= 0xffff ? { party } : {}),
+    });
     return { ticket: readString(body, 'ticket'), discord: null };
   }
   throw new UserError('error.discordOnly');

@@ -231,18 +231,34 @@ export class InputController {
       this.lift(event.code);
       return;
     }
-    if (this.isBlocked() || !this.lookup.has(event.code) || isPointerCode(event.code)) return;
-    // Eingabefelder und Browser-Kürzel (z. B. Strg+W) nicht abfangen.
+    if (this.isBlocked() || isPointerCode(event.code)) return;
+    if (!this.lookup.has(event.code)) return;
+    // Eingabefelder und Browser-Kürzel (z. B. Strg+R) nicht abfangen.
     if (event.target instanceof HTMLInputElement || event.target instanceof HTMLSelectElement) {
       return;
     }
-    if (event.ctrlKey || event.metaKey || event.altKey) return;
+    if (this.isShortcut(event)) return;
     // Leertaste und Pfeiltasten würden sonst die Seite scrollen.
     event.preventDefault();
     this.tracker.note(InputDevice.MouseKeyboard);
     // Die Tastenwiederholung des Betriebssystems ist kein neuer Tastendruck.
     if (event.repeat) return;
     this.press(event.code);
+  }
+
+  /**
+   * Gehört dieser Tastendruck dem Browser (Strg+R, Alt+Pfeil)? Eine Zusatztaste zählt nicht,
+   * wenn sie selbst im Spiel etwas tut: Wer mit Strg schleicht, läuft dabei mit W los, und Strg
+   * allein meldet der Browser auch schon mit gesetztem ctrlKey.
+   */
+  private isShortcut(event: KeyboardEvent): boolean {
+    const used = (left: string, right: string): boolean =>
+      [left, right].some(
+        (code) => event.code === code || this.down.has(code) || this.lookup.has(code),
+      );
+    if (event.ctrlKey && !used('ControlLeft', 'ControlRight')) return true;
+    if (event.altKey && !used('AltLeft', 'AltRight')) return true;
+    return event.metaKey && !used('MetaLeft', 'MetaRight');
   }
 
   private updatePad(dt: number): void {

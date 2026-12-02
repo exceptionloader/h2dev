@@ -118,3 +118,46 @@ describe('ESLint: nur bitgleiche Mathematik in packages/sim', () => {
     }
   });
 });
+
+describe('ESLint: kein Server-Code im Client (Fog-of-War)', () => {
+  const CLIENT_FILES = ['apps/client/src/example.ts', 'packages/client-core/src/example.ts'];
+
+  it('verbietet dem Client Sichtbarkeits-Tabellen und Server-Daten der Level, auch über relative Pfade', async () => {
+    for (const file of CLIENT_FILES) {
+      for (const source of [
+        '@heatrush/game-server',
+        '../../game-server/src/visibility/types',
+        '../../../apps/game-server/src/visibility/pvs',
+        '../../../apps/game-server/src/content/loot',
+        '../../../apps/game-server/src/content/fogtest.server',
+        '../../../apps/game-server/data/2.pvs',
+        './level.pvs',
+        './level.pvs?url',
+        '@heatrush/pvs-bake',
+        '@heatrush/fogcheck',
+        '../../../tools/pvs-bake/src/index',
+        '../../../tools/fogcheck/src/reference',
+      ]) {
+        const messages = await lint(file, `import data from '${source}';\nexport { data };\n`);
+        expect(
+          messages.map((message) => message.rule),
+          `${file}: ${source}`,
+        ).toContain('no-restricted-imports');
+      }
+    }
+  });
+
+  it('lässt dem Client die öffentlichen Pakete und dem Server seine eigenen Ordner', async () => {
+    for (const file of CLIENT_FILES) {
+      for (const source of ['@heatrush/content', '@heatrush/sim', '@heatrush/protocol']) {
+        const messages = await lint(file, `import * as data from '${source}';\nexport { data };\n`);
+        expect(messages, `${file}: ${source}`).toEqual([]);
+      }
+    }
+    const server = await lint(
+      'apps/game-server/src/systems/example.ts',
+      "import { VisBit } from '../visibility/types';\nimport { LOOT_TABLES } from '../content/loot';\nexport { LOOT_TABLES, VisBit };\n",
+    );
+    expect(server).toEqual([]);
+  });
+});

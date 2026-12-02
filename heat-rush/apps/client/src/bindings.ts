@@ -12,6 +12,7 @@ export const ACTIONS = [
   'moveRight',
   'jump',
   'sprint',
+  'sneak',
   'fire',
   'aim',
   'reload',
@@ -42,6 +43,11 @@ export const DEFAULT_BINDINGS: Bindings = Object.freeze({
   moveRight: ['KeyD', 'ArrowRight'],
   jump: ['Space'],
   sprint: ['ShiftLeft', 'ShiftRight'],
+  // Schleichen (Entwurf M3, Abschnitt 6): Solange die Taste unten ist, begrenzt der Client die
+  // Bewegungsachsen (input-state.ts). Der Server kennt dafür weder Taste noch Feld, er hört nur
+  // am Tempo, ob jemand schleicht. Strg ist der Standard aus dem Entwurf, C die Ausweichtaste:
+  // Strg+W schließt im Browser den Tab, das lässt sich nicht abfangen.
+  sneak: ['ControlLeft', 'KeyC'],
   fire: ['Mouse0'],
   aim: ['Mouse2'],
   reload: ['KeyR'],
@@ -189,6 +195,7 @@ export const ACTION_LABELS: Readonly<Record<Action, Message>> = Object.freeze({
   moveRight: msg('action.moveRight'),
   jump: msg('action.jump'),
   sprint: msg('action.sprint'),
+  sneak: msg('settings.sneak'),
   fire: msg('action.fire'),
   aim: msg('action.aim'),
   reload: msg('action.reload'),

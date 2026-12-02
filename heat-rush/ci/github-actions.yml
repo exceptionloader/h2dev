@@ -3,9 +3,18 @@
 # Diese Datei ist eine Vorlage und läuft hier noch nicht. Zum Einschalten kopierst du sie nach
 # .github/workflows/heat-rush.yml im Wurzelverzeichnis des Repositorys.
 #
-# Job "pruefen":  Formatierung, Typprüfung, Linter, alle Tests, Build aller Pakete, Bundle-Prüfung
-#                 (alles in "pnpm verify").
+# Job "pruefen":  Sichtbarkeits-Tabelle backen und gegen die Physik prüfen, dann Formatierung,
+#                 Typprüfung, Linter, alle Tests, Build aller Pakete, Bundle-Prüfung (alles in
+#                 "pnpm verify"). Die Tests enthalten die Abnahme von M3 in der Kurzfassung:
+#                 Mitschnitt mit 80 Bots über 3.600 Ticks im Zeitraffer, ESP-Client, Invarianten
+#                 und den Lasttest der Sichtbarkeit.
 # Job "browser":  Determinismus-Test in Chromium, Firefox und WebKit sowie der Rauchtest im Browser.
+# Job "nebel":    Abnahme M3 in voller Länge: 10 Minuten Echtzeit über echte WebSockets mit dem
+#                 Worker der Sichtbarkeit, danach die Auswertung des Mitschnitts (pnpm fog:capture).
+#
+# Zeitmessungen hängen an der Maschine. Die gehosteten Runner von GitHub haben wenige, geteilte
+# Kerne: Schlägt dort nur eine Zeitgrenze fehl (fog-load, Job "nebel"), den Lauf auf einem
+# eigenen Runner mit mindestens 4 Kernen wiederholen, statt eine Grenze zu lockern.
 name: HEAT RUSH
 
 on:
@@ -42,7 +51,39 @@ jobs:
           cache: pnpm
           cache-dependency-path: heat-rush/pnpm-lock.yaml
       - run: pnpm install --frozen-lockfile
+      # Die Tabelle ist ein Build-Ergebnis und liegt nicht im Repository. Fehlt sie, backen die
+      # Tests sie selbst in einen Zwischenspeicher. Hier entsteht sie mit --verify: 100.000
+      # zufällige Punktpaare mit freier Sicht müssen in erlaubten Zellen liegen.
+      - name: Sichtbarkeits-Tabellen backen und prüfen
+        run: pnpm pvs:bake --verify
       - run: pnpm verify
+      # Der Server startet den Worker aus einer eigenen Datei neben main.js. Fehlt sie im
+      # Paket, startet ein Produktionsserver nicht.
+      - name: Worker der Sichtbarkeit liegt im Build
+        run: test -f apps/game-server/dist/main.js && test -f apps/game-server/dist/visibility-worker.js
+
+  nebel:
+    needs: pruefen
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+        with:
+          package_json_file: heat-rush/package.json
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+          cache-dependency-path: heat-rush/pnpm-lock.yaml
+      - run: pnpm install --frozen-lockfile
+      - name: Sichtbarkeits-Tabelle für das Blockviertel
+        run: pnpm pvs:bake --level 2
+      # 80 Bots wie in Kapitel 12 des Prompts. Endet mit Code 1, wenn ein Byte von einer
+      # unsichtbaren Figur handelt oder ein Paar in die Rückfallregel fiel (dann ist der Lauf
+      # ungültig: Die Maschine war zu langsam, siehe docs/M3.md).
+      - name: Mitschnitt über 10 Minuten in Echtzeit und Auswertung
+        run: pnpm fog:capture --minutes 10 --bots 80
 
   browser:
     needs: pruefen

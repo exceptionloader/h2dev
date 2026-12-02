@@ -3,7 +3,32 @@ import type { DeviceTracker } from './device';
 import { bindText, byId, el } from './dom';
 import { msg, type Message } from './i18n';
 import { icon, type IconName } from './icons';
-import { TOUCH_BUTTONS, TouchState, isTouchButton, type TouchButton } from './touch-state';
+import {
+  STICK_SNEAK_ZONE,
+  TOUCH_BUTTONS,
+  TouchState,
+  isTouchButton,
+  type TouchButton,
+} from './touch-state';
+
+/** Was der Knopf "interagieren" gerade zeigt. */
+export interface TouchInteract {
+  /** Symbol des Ziels, sonst das allgemeine Symbol. */
+  readonly icon: IconName;
+  /** Beschriftung. Im Versteck heißt der Knopf "verlassen". */
+  readonly label: Message;
+  /** Ob es gerade etwas zu tun gibt (Ziel im Blick oder im Versteck). */
+  readonly available: boolean;
+  /** Fortschritt der laufenden Interaktion 0 bis 1 (zählt der Server), null ohne. */
+  readonly progress: number | null;
+}
+
+const IDLE_INTERACT: TouchInteract = Object.freeze({
+  icon: 'interact',
+  label: msg('touch.interact'),
+  available: false,
+  progress: null,
+});
 
 const BUTTON_LABELS: Readonly<Record<TouchButton, Message>> = Object.freeze({
   fire: msg('touch.fire'),
@@ -43,6 +68,10 @@ export class TouchControls {
   private readonly root = byId('touch');
   private readonly stick = el('div', 'touch-stick');
   private readonly knob = el('div', 'touch-knob');
+  private readonly sneakRing = el('div', 'touch-sneak-ring');
+  private readonly labels = new Map<TouchButton, HTMLElement>();
+  private interact: TouchInteract = IDLE_INTERACT;
+  private shownSneak = false;
   private readonly buttons = new Map<TouchButton, HTMLElement>();
   private readonly pressed = new Map<TouchButton, boolean>();
   private stickShown = false;
@@ -52,7 +81,9 @@ export class TouchControls {
   constructor(private readonly tracker: DeviceTracker) {
     this.state = new TouchState(window.innerWidth, 1);
     this.measure();
-    this.stick.append(this.knob);
+    // Innerer Ring: Bis hierhin ausgelenkt schleicht die Figur (kein Schritt-Geräusch).
+    this.sneakRing.style.setProperty('--zone', String(STICK_SNEAK_ZONE));
+    this.stick.append(this.sneakRing, this.knob);
     this.root.append(this.stick);
     for (const name of TOUCH_BUTTONS) {
       // Kein <button>: Der Browser soll hier weder Fokus setzen noch Klicks erzeugen. Die
@@ -65,6 +96,7 @@ export class TouchControls {
       bindText(label, BUTTON_LABELS[name]);
       button.append(icon(BUTTON_ICONS[name]), label);
       this.buttons.set(name, button);
+      this.labels.set(name, label);
       this.root.append(button);
     }
 
@@ -124,9 +156,43 @@ export class TouchControls {
     if (!visible) this.state.reset();
   }
 
+  /**
+   * Zeigt am Knopf "interagieren", was er gerade tut: das Symbol des Ziels, den Fortschritt als
+   * Ring und im Versteck "verlassen". Der Knopf selbst bleibt eine gehaltene Taste. Was daraus
+   * wird, entscheidet der Server.
+   */
+  setInteract(view: TouchInteract | null): void {
+    const next = view ?? IDLE_INTERACT;
+    const previous = this.interact;
+    this.interact = next;
+    const button = this.buttons.get('interact');
+    const label = this.labels.get('interact');
+    if (!button || !label) return;
+    if (next.icon !== previous.icon) {
+      button.querySelector('svg')?.replaceWith(icon(next.icon));
+    }
+    if (next.label !== previous.label) {
+      bindText(button, next.label, 'aria-label');
+      bindText(label, next.label);
+    }
+    if (next.available !== previous.available) {
+      button.dataset.available = next.available ? 'true' : 'false';
+    }
+    if (next.progress !== previous.progress) {
+      if (next.progress === null) button.style.removeProperty('--progress');
+      else button.style.setProperty('--progress', next.progress.toFixed(3));
+      button.classList.toggle('busy', next.progress !== null);
+    }
+  }
+
   /** Einmal pro Frame: Stick und gedrückte Knöpfe zeichnen. */
   render(): void {
     if (!this.enabled) return;
+    const sneaking = this.state.sneaking;
+    if (sneaking !== this.shownSneak) {
+      this.shownSneak = sneaking;
+      this.stick.classList.toggle('sneaking', sneaking);
+    }
     const stick = this.state.stick;
     if (stick) {
       // Der Stick sitzt dort, wo der Finger aufgesetzt hat.

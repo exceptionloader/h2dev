@@ -1,8 +1,9 @@
 import RAPIER from '@dimforge/rapier3d-deterministic-compat';
-import { SIDES, type LevelDef, type Side, type SpawnPoint } from '@heatrush/content';
+import { MAX_OCCLUDERS, SIDES, type LevelDef, type Side, type SpawnPoint } from '@heatrush/content';
 import { Button, MOVE_AXIS_MAX, StateFlag, TICK_DT, type CharacterState } from '@heatrush/protocol';
 import { BODY, CONTROLLER, MOVE } from './params';
 import { cosQ16, sinQ16 } from './trig';
+import type { Vec3 } from './vec';
 
 /** Der Teil eines Eingabe-Frames, der die Bewegung beeinflusst. */
 export interface SimInput {
@@ -67,6 +68,49 @@ const GROUND_SNAP_EPSILON = 1e-5;
 /** Kürzere Richtungsvektoren gelten als "ohne Richtung" und machen eine Abfrage ungültig. */
 const MIN_DIRECTION = 1e-9;
 
+/**
+ * Wogegen eine Abfrage prüft:
+ * - solid: alles, was Bewegung und Schüsse aufhält (Level-Geometrie und geschlossene Türen)
+ * - sight: solid und dazu reine Sicht-Verdecker (Rauch, noch ohne Inhalt)
+ *
+ * Figuren, Fahrzeuge und NPCs verdecken nie: Sie stehen gar nicht in dieser Welt.
+ */
+export type RayLayer = 'solid' | 'sight';
+
+// Kollisionsgruppen von Rapier: obere 16 Bit Mitgliedschaft, untere 16 Bit Filter. Ein Verdecker
+// wird geschaltet, indem er seine Mitgliedschaft verliert. Abfragen lesen sie bei jedem Aufruf
+// neu, die Beschleunigungsstruktur muss dafür nicht neu gebaut werden.
+const GROUP_SOLID = 0x0001;
+const GROUP_SIGHT = 0x0002;
+const MEMBER_SOLID = ((GROUP_SOLID << 16) | 0xffff) >>> 0;
+const MEMBER_NONE = 0x0000ffff;
+const QUERY_SOLID = ((0xffff << 16) | GROUP_SOLID) >>> 0;
+const QUERY_SIGHT = ((0xffff << 16) | GROUP_SOLID | GROUP_SIGHT) >>> 0;
+
+function queryGroups(layer: RayLayer): number {
+  return layer === 'sight' ? QUERY_SIGHT : QUERY_SOLID;
+}
+
+interface Occluder {
+  collider: RAPIER.Collider;
+  active: boolean;
+}
+
+/**
+ * Überschneidet der Kollisionsquader einer Figur (Fußpunkt feet) einen achsenparallelen Quader?
+ * Mit dem Sicherheitsabstand der Bewegung gerechnet: Eine Tür, die hiernach frei ist, klemmt
+ * beim Schließen niemanden ein.
+ */
+export function bodyOverlapsBox(feet: Vec3, center: Vec3, halfExtents: Vec3): boolean {
+  const half = BODY.halfWidth + SKIN;
+  return (
+    Math.abs(feet.x - center.x) < half + halfExtents.x &&
+    Math.abs(feet.z - center.z) < half + halfExtents.z &&
+    feet.y - SKIN < center.y + halfExtents.y &&
+    feet.y + 2 * BODY.halfHeight + SKIN > center.y - halfExtents.y
+  );
+}
+
 interface CastHit {
   toi: number;
   nx: number;
@@ -97,13 +141,13 @@ function wrapIndex(index: number, length: number): number {
 }
 
 /**
- * Bewegungssimulation für Spielfiguren gegen die statische Level-Geometrie.
+ * Bewegungssimulation für Spielfiguren gegen die statische Level-Geometrie und die Türen.
  *
  * Die Simulation ist eine reine Funktion: step(zustand, eingabe) -> neuer zustand.
  * In der Rapier-Welt liegt nur die statische Geometrie. Die Figur selbst ist kein Körper in
  * der Welt, sondern wird pro Berechnung als Form durch die Welt "geschoben" (Shape Cast).
- * Dadurch hängt das Ergebnis ausschließlich von Zustand, Eingabe und Level ab. Das ist die
- * Voraussetzung dafür, dass Client-Prediction und Server bitgleich rechnen.
+ * Dadurch hängt das Ergebnis ausschließlich von Zustand, Eingabe, Level und dem Zustand der
+ * Türen ab. Das ist die Voraussetzung dafür, dass Client-Prediction und Server bitgleich rechnen.
  *
  * Die Kollisionslogik (Abgleiten, Stufen, Bodenkontakt) ist bewusst selbst geschrieben.
  * Rapiers fertiger KinematicCharacterController lässt Figuren in Ecken aus zwei Wänden und
@@ -118,6 +162,9 @@ export class SimWorld {
   private readonly ray = new RAPIER.Ray({ x: 0, y: 0, z: 0 }, { x: 0, y: 0, z: 1 });
   private readonly ball = new RAPIER.Ball(0);
   private readonly spawnsBySide = new Map<Side, SpawnPoint[]>();
+  private readonly occluders = new Map<number, Occluder>();
+  private readonly occluderIdList: number[] = [];
+  private occluderChanges = 0;
   private disposed = false;
 
   // Arbeitsposition (Mittelpunkt des Körpers) während eines step()-Aufrufs
@@ -167,7 +214,36 @@ export class SimWorld {
           w: box.rotation[3],
         });
       }
+      desc.setCollisionGroups(MEMBER_SOLID);
       this.world.createCollider(desc);
+    }
+
+    // Türen: schaltbare Verdecker mit dem Startzustand aus den Level-Daten.
+    const doors = level.doors ?? [];
+    if (doors.length > MAX_OCCLUDERS) {
+      throw new Error(`Level hat mehr als ${MAX_OCCLUDERS} schaltbare Verdecker`);
+    }
+    for (const door of doors) {
+      if (this.occluders.has(door.id)) throw new Error(`Verdecker ${door.id} ist doppelt`);
+      const desc = RAPIER.ColliderDesc.cuboid(
+        door.halfExtents[0],
+        door.halfExtents[1],
+        door.halfExtents[2],
+      ).setTranslation(door.center[0], door.center[1], door.center[2]);
+      if (door.rotation) {
+        desc.setRotation({
+          x: door.rotation[0],
+          y: door.rotation[1],
+          z: door.rotation[2],
+          w: door.rotation[3],
+        });
+      }
+      desc.setCollisionGroups(door.closed ? MEMBER_SOLID : MEMBER_NONE);
+      this.occluders.set(door.id, {
+        collider: this.world.createCollider(desc),
+        active: door.closed,
+      });
+      this.occluderIdList.push(door.id);
     }
 
     this.shape = new RAPIER.Cuboid(BODY.halfWidth, BODY.halfHeight, BODY.halfWidth);
@@ -239,19 +315,55 @@ export class SimWorld {
     };
   }
 
-  /** Prüft, ob eine Figur an dieser Fußposition in Geometrie steckt. */
+  /**
+   * Schaltet einen Verdecker (eine Tür aus level.doors, nach ihrer ID). Aktiv blockiert er
+   * Bewegung, Schüsse und Sicht, sonst gar nichts. Der Server schaltet nach seinen Regeln, der
+   * Client stellt für seine Vorhersage den Zustand aus dem letzten ObjectRecord ein.
+   * Eine unbekannte ID ist ein Fehler im aufrufenden Code.
+   */
+  setOccluder(id: number, active: boolean): void {
+    if (this.disposed) throw new Error('SimWorld wurde bereits freigegeben');
+    const occluder = this.occluders.get(id);
+    if (!occluder) throw new Error(`Unbekannter Verdecker ${id}`);
+    if (occluder.active === active) return;
+    occluder.active = active;
+    occluder.collider.setCollisionGroups(active ? MEMBER_SOLID : MEMBER_NONE);
+    this.occluderChanges++;
+  }
+
+  /** Ob dieser Verdecker gerade blockiert. false auch für eine unbekannte ID. */
+  isOccluderActive(id: number): boolean {
+    return this.occluders.get(id)?.active ?? false;
+  }
+
+  /** IDs aller schaltbaren Verdecker in der Reihenfolge der Level-Daten. Immer dasselbe Feld. */
+  occluderIds(): readonly number[] {
+    return this.occluderIdList;
+  }
+
+  /**
+   * Zählt jede Zustandsänderung eines Verdeckers. Wer Ergebnisse von Sicht-Abfragen aufhebt,
+   * verwirft sie, sobald sich dieser Wert ändert.
+   */
+  get occluderRevision(): number {
+    return this.occluderChanges;
+  }
+
+  /** Prüft, ob eine Figur an dieser Fußposition in Geometrie steckt (auch in einer geschlossenen Tür). */
   isInsideGeometry(x: number, y: number, z: number): boolean {
     return (
       this.world.intersectionWithShape(
         { x, y: y + BODY.halfHeight, z },
         IDENTITY,
         this.shrunkShape,
+        undefined,
+        QUERY_SOLID,
       ) !== null
     );
   }
 
   /**
-   * Strahl gegen die statische Geometrie (Schüsse, Sichtlinien).
+   * Strahl gegen die statische Geometrie und die aktiven Verdecker (Schüsse, Sichtlinien).
    *
    * Die Abfrage liest nur. Sie verändert weder die Welt noch den Arbeitszustand von step().
    *
@@ -264,6 +376,7 @@ export class SimWorld {
    *
    * @param dx Richtung, wird normiert (erwartet ist ein Einheitsvektor)
    * @param maxDistance Länge des Strahls in Metern, Infinity ist erlaubt
+   * @param layer wogegen geprüft wird, Standard 'solid'
    */
   raycast(
     ox: number,
@@ -273,6 +386,7 @@ export class SimWorld {
     dy: number,
     dz: number,
     maxDistance: number,
+    layer: RayLayer = 'solid',
   ): RayHit | null {
     if (this.disposed) throw new Error('SimWorld wurde bereits freigegeben');
     if (maxDistance <= 0) return null;
@@ -292,7 +406,13 @@ export class SimWorld {
     ray.dir.y = uy;
     ray.dir.z = uz;
     // solid = true: Geometrie ist massiv, nicht hohl (siehe oben, Ursprung in Geometrie).
-    const hit = this.world.castRayAndGetNormal(ray, maxDistance, true);
+    const hit = this.world.castRayAndGetNormal(
+      ray,
+      maxDistance,
+      true,
+      undefined,
+      queryGroups(layer),
+    );
     if (!hit) return null;
     const normal = hit.normal;
     // Liegt der Ursprung in Geometrie, liefert Rapier keine Normale (Nullvektor).
@@ -326,6 +446,7 @@ export class SimWorld {
     dz: number,
     radius: number,
     maxDistance: number,
+    layer: RayLayer = 'solid',
   ): SphereHit | null {
     if (this.disposed) throw new Error('SimWorld wurde bereits freigegeben');
     if (maxDistance <= 0) return null;
@@ -334,8 +455,9 @@ export class SimWorld {
     if (!this.isValidQuery(ox, oy, oz, length, maxDistance, validRadius)) return { distance: 0 };
 
     const origin = { x: ox, y: oy, z: oz };
+    const groups = queryGroups(layer);
     this.ball.radius = radius;
-    if (this.world.intersectionWithShape(origin, IDENTITY, this.ball) !== null) {
+    if (this.world.intersectionWithShape(origin, IDENTITY, this.ball, undefined, groups) !== null) {
       return { distance: 0 };
     }
     // Ab hier dieselben Regeln wie bei den Abfragen der Bewegung (siehe cast()).
@@ -347,6 +469,8 @@ export class SimWorld {
       0,
       maxDistance,
       false,
+      undefined,
+      groups,
     );
     return hit ? { distance: Math.max(0, hit.time_of_impact) } : null;
   }
@@ -551,10 +675,17 @@ export class SimWorld {
     for (let pass = 0; pass < 8; pass++) {
       const position = { x: this.px, y: this.py, z: this.pz };
       this.nearby.length = 0;
-      this.world.intersectionsWithShape(position, IDENTITY, this.inflatedShape, (collider) => {
-        this.nearby.push(collider);
-        return true;
-      });
+      this.world.intersectionsWithShape(
+        position,
+        IDENTITY,
+        this.inflatedShape,
+        (collider) => {
+          this.nearby.push(collider);
+          return true;
+        },
+        undefined,
+        QUERY_SOLID,
+      );
       let pushed = false;
       for (const collider of this.nearby) {
         const contact = collider.contactShape(this.shape, position, IDENTITY, SKIN);
@@ -587,6 +718,8 @@ export class SimWorld {
       0,
       maxDistance,
       false,
+      undefined,
+      QUERY_SOLID,
     );
     if (!hit) return null;
     const normal = hit.normal1;

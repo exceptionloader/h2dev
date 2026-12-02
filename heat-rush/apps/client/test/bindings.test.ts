@@ -40,6 +40,25 @@ describe('Standardbelegung', () => {
     expect(lookup.get('WheelUp')).toBe('slotPrev');
   });
 
+  it('legt Schleichen auf Strg links und C: eine gehaltene Aktion mit eigener Zeile in den Einstellungen', () => {
+    const lookup = buildLookup(DEFAULT_BINDINGS);
+    expect(lookup.get('ControlLeft')).toBe('sneak');
+    expect(lookup.get('KeyC')).toBe('sneak');
+    expect(isEdgeAction('sneak')).toBe(false);
+    expect(tm(ACTION_LABELS.sneak)).toBe('Sneak (hold)');
+    // Umbelegbar wie jede andere Aktion.
+    expect(buildLookup(rebind(DEFAULT_BINDINGS, 'sneak', 0, 'KeyX')).get('KeyX')).toBe('sneak');
+  });
+
+  it('gibt Schleichen aus einer älteren gespeicherten Belegung nur freie Standardtasten', () => {
+    // Gespeichert vor M3 (ohne Schleichen), und C liegt beim Spieler schon auf Nachladen.
+    const stored: Record<string, readonly string[]> = { ...DEFAULT_BINDINGS, reload: ['KeyC'] };
+    delete stored.sneak;
+    const bindings = parseBindings(stored);
+    expect(bindings.reload).toEqual(['KeyC']);
+    expect(bindings.sneak).toEqual(['ControlLeft']);
+  });
+
   it('vergibt keine Taste doppelt und nur belegbare Codes', () => {
     const codes = ACTIONS.flatMap((action) => DEFAULT_BINDINGS[action]);
     expect(new Set(codes).size).toBe(codes.length);

@@ -1,18 +1,37 @@
-import { TICK_DT } from '@heatrush/protocol';
-import { CONTROLLER, MAX_INPUT_REPEATS, MOVE, substituteInput, type SimInput } from '@heatrush/sim';
+import { TICK_DT, type CharacterState } from '@heatrush/protocol';
+import {
+  CONTROLLER,
+  MAX_INPUT_REPEATS,
+  MOVE,
+  substituteInput,
+  type SimInput,
+  type Vec3,
+} from '@heatrush/sim';
 import { neutralInput, type Player } from '../world/player';
 import type { World } from '../world/world';
-import type { System } from './system';
+import type { MovementApi } from './api';
+
+/** Kantenlänge einer Zelle des Rasters für Umkreis-Abfragen in Metern (Prompt Kapitel 10). */
+export const GRID_CELL_SIZE = 32;
 
 /**
  * Eingabe pro Tick und Bewegung (M1). Pro Tick und Figur genau ein Schritt, mit der Eingabe für
  * genau diesen Tick. Fehlt sie, wiederholt der Server kurz die letzte und rechnet danach ohne
  * Tasten weiter. Ohne Verbindung steht die Figur sofort still. Ist sie eingefroren (Status nicht
  * Alive), rechnet die Bewegung mit neutraler Eingabe, die Schwerkraft läuft weiter.
+ *
+ * Seit M3 versetzt nur dieses System Figuren und nimmt sie aus der Welt (detach, attach,
+ * resetTo). Eine Figur mit detached wird nicht simuliert. Dazu führt es ein 32-m-Raster für
+ * Umkreis-Abfragen (near).
  */
-export class MovementSystem implements System {
+export class MovementSystem implements MovementApi {
   readonly name = 'movement';
   private world!: World;
+  /** Zelle des Rasters -> Figuren darin. Wird in jedem Tick neu gefüllt. */
+  private readonly grid = new Map<number, Player[]>();
+  /** Leere Felder zum Wiederverwenden, damit das Raster im Tick nichts anlegt. */
+  private readonly spare: Player[][] = [];
+  private readonly nearResult: Player[] = [];
 
   init(world: World): void {
     this.world = world;
@@ -21,8 +40,108 @@ export class MovementSystem implements System {
   tick(tick: number): void {
     for (const player of this.world.players.values()) {
       this.selectInput(player, tick);
-      this.simulate(player);
+      // Wer nicht Teil der Welt ist, steht an seinem Platz: keine Bewegung, keine Schwerkraft.
+      if (!player.detached) this.simulate(player);
     }
+    this.rebuildGrid();
+  }
+
+  /** Die Figur verlässt die Welt endgültig: Sie steht ab sofort in keiner Umkreis-Abfrage mehr. */
+  onLeave(player: Player): void {
+    this.remove(player);
+  }
+
+  detach(player: Player, at: Vec3): void {
+    player.detached = true;
+    player.state = stillAt(at);
+    player.lastInput = { ...player.lastInput, moveX: 0, moveZ: 0, buttons: 0 };
+    // Sofort aus dem Raster: Wer später im selben Tick den Umkreis abfragt (Tür schließen,
+    // Geräusch), findet nur Figuren, die Teil der Welt sind.
+    this.remove(player);
+  }
+
+  attach(player: Player, at: Vec3, yaw: number): void {
+    player.detached = false;
+    player.state = stillAt(at);
+    player.yaw = yaw & 0xffff;
+    player.pitch = 0;
+    player.lastInput = { ...player.lastInput, moveX: 0, moveZ: 0, buttons: 0 };
+    this.relocate(player);
+  }
+
+  resetTo(player: Player, state: CharacterState, reason: string): void {
+    player.state = { ...state, vx: 0, vy: 0, vz: 0 };
+    player.lastInput = { ...player.lastInput, moveX: 0, moveZ: 0, buttons: 0 };
+    if (!player.detached) this.relocate(player);
+    this.world.telemetry.emit({
+      type: 'teleport',
+      tick: this.world.tick,
+      uid: player.uid,
+      playerId: player.id,
+      reason,
+    });
+  }
+
+  near(x: number, z: number, radius: number): readonly Player[] {
+    const result = this.nearResult;
+    result.length = 0;
+    // Der Vergleich schließt NaN und negative Werte aus.
+    if (!(radius >= 0) || !Number.isFinite(x) || !Number.isFinite(z)) return result;
+    const minX = Math.floor((x - radius) / GRID_CELL_SIZE);
+    const maxX = Math.floor((x + radius) / GRID_CELL_SIZE);
+    const minZ = Math.floor((z - radius) / GRID_CELL_SIZE);
+    const maxZ = Math.floor((z + radius) / GRID_CELL_SIZE);
+    const radiusSq = radius * radius;
+    for (let cz = minZ; cz <= maxZ; cz++) {
+      for (let cx = minX; cx <= maxX; cx++) {
+        const cell = this.grid.get(cellKey(cx, cz));
+        if (!cell) continue;
+        for (const player of cell) {
+          const dx = player.state.x - x;
+          const dz = player.state.z - z;
+          if (dx * dx + dz * dz <= radiusSq) result.push(player);
+        }
+      }
+    }
+    return result;
+  }
+
+  /** Füllt das Raster neu: nur Figuren, die Teil der Welt sind. */
+  private rebuildGrid(): void {
+    for (const cell of this.grid.values()) {
+      cell.length = 0;
+      this.spare.push(cell);
+    }
+    this.grid.clear();
+    for (const player of this.world.players.values()) {
+      if (!player.detached) this.insert(player);
+    }
+  }
+
+  /** Nach einem Versetzen mitten im Tick: aus der alten Zelle nehmen, in die neue eintragen. */
+  private relocate(player: Player): void {
+    this.remove(player);
+    this.insert(player);
+  }
+
+  private remove(player: Player): void {
+    for (const cell of this.grid.values()) {
+      const index = cell.indexOf(player);
+      if (index >= 0) cell.splice(index, 1);
+    }
+  }
+
+  private insert(player: Player): void {
+    const key = cellKey(
+      Math.floor(player.state.x / GRID_CELL_SIZE),
+      Math.floor(player.state.z / GRID_CELL_SIZE),
+    );
+    let cell = this.grid.get(key);
+    if (!cell) {
+      cell = this.spare.pop() ?? [];
+      this.grid.set(key, cell);
+    }
+    cell.push(player);
   }
 
   /** Setzt player.input für diesen Tick: echt, wiederholt oder neutral. */
@@ -129,4 +248,15 @@ export class MovementSystem implements System {
     }
     player.state = after;
   }
+}
+
+/** Schlüssel einer Rasterzelle. Zellen liegen weit innerhalb von ±32768. */
+function cellKey(cx: number, cz: number): number {
+  return (cx + 0x8000) * 0x10000 + (cz + 0x8000);
+}
+
+/** Bewegungszustand einer stehenden Figur an einem Ort. */
+function stillAt(at: Vec3): CharacterState {
+  const f = Math.fround;
+  return { x: f(at.x), y: f(at.y), z: f(at.z), vx: 0, vy: 0, vz: 0, flags: 0 };
 }

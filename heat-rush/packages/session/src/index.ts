@@ -31,6 +31,16 @@ export function isTicketSide(value: unknown): value is TicketSide {
   return value === 'crew' || value === 'police';
 }
 
+/** Größte Party-Nummer (uint16). 0 heißt: allein, ohne Team. */
+export const MAX_TICKET_PARTY = 0xffff;
+
+/** Gültige Party-Nummer: ganze Zahl von 0 bis MAX_TICKET_PARTY. */
+export function isTicketParty(value: unknown): value is number {
+  return (
+    typeof value === 'number' && Number.isInteger(value) && value >= 0 && value <= MAX_TICKET_PARTY
+  );
+}
+
 export interface TicketClaims {
   /** Discord-User-ID (oder "dev:<name>" im lokalen Entwicklungsmodus). */
   uid: string;
@@ -51,6 +61,13 @@ export interface TicketClaims {
    * Fehlt im Entwicklermodus und wenn die Instanzprüfung abgeschaltet ist.
    */
   iid?: string;
+  /**
+   * Party des Spielers (1 bis MAX_TICKET_PARTY). Fehlt der Anspruch, spielt er allein. Ein Team
+   * sind Spieler derselben Seite mit derselben Party: Sie sehen einander immer (Fog-of-War).
+   * Deshalb steht die Party nur hier: Wer sein Team selbst wählen könnte, bekäme die Positionen
+   * fremder Spieler. Bis M6 vergibt sie nur die Entwickler-Anmeldung, danach das Matchmaking.
+   */
+  party?: number;
 }
 
 export type TicketError = 'malformed' | 'bad_signature' | 'expired' | 'bad_claims';
@@ -98,6 +115,8 @@ export interface IssueOptions {
   instanceId?: string;
   /** Seite für diese Sitzung. Standard: 'crew'. */
   side?: TicketSide;
+  /** Party (0 oder ohne Angabe: allein). */
+  party?: number;
 }
 
 export function issueTicket(options: IssueOptions): string {
@@ -116,6 +135,12 @@ export function issueTicket(options: IssueOptions): string {
   if (options.instanceId !== undefined) {
     if (!INSTANCE_ID_PATTERN.test(options.instanceId)) throw new Error('Ungültige Instanz-ID');
     claims.iid = options.instanceId;
+  }
+  if (options.party !== undefined) {
+    // Wie bei der Seite: Ein Wert aus einer Anfrage kann alles sein.
+    if (!isTicketParty(options.party)) throw new Error('Ungültige Party');
+    // 0 heißt allein und steht nicht im Ticket.
+    if (options.party !== 0) claims.party = options.party;
   }
   const payload = Buffer.from(JSON.stringify(claims), 'utf8').toString('base64url');
   const signature = sign(payload, options.secret).toString('base64url');
@@ -147,7 +172,7 @@ export function verifyTicket(
     return { ok: false, error: 'malformed' };
   }
   if (typeof parsed !== 'object' || parsed === null) return { ok: false, error: 'bad_claims' };
-  const { uid, name, exp, jti, iid, side } = parsed as Record<string, unknown>;
+  const { uid, name, exp, jti, iid, side, party } = parsed as Record<string, unknown>;
   if (
     typeof uid !== 'string' ||
     uid.length === 0 ||
@@ -160,14 +185,24 @@ export function verifyTicket(
     typeof jti !== 'string' ||
     !/^[0-9a-f]{32}$/.test(jti) ||
     !isTicketSide(side) ||
-    (iid !== undefined && (typeof iid !== 'string' || !INSTANCE_ID_PATTERN.test(iid)))
+    (iid !== undefined && (typeof iid !== 'string' || !INSTANCE_ID_PATTERN.test(iid))) ||
+    (party !== undefined && !isTicketParty(party))
   ) {
     return { ok: false, error: 'bad_claims' };
   }
   if (now >= exp) return { ok: false, error: 'expired' };
   return {
     ok: true,
-    claims: { uid, name, exp, jti, side, ...(iid === undefined ? {} : { iid }) },
+    claims: {
+      uid,
+      name,
+      exp,
+      jti,
+      side,
+      ...(iid === undefined ? {} : { iid }),
+      // Party 0 und ein fehlender Anspruch bedeuten dasselbe: allein.
+      ...(party === undefined || party === 0 ? {} : { party }),
+    },
   };
 }
 

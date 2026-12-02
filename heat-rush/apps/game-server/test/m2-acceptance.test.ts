@@ -19,6 +19,7 @@ import {
   HitZone,
   PlayerStatus,
   SelfFlag,
+  isHandle,
   type ServerEvent,
 } from '@heatrush/protocol';
 import { anglesTo, type Angles } from '@heatrush/redteam';
@@ -43,6 +44,7 @@ import {
   startGameServer,
   type GameServer,
   type GameServerOptions,
+  type InterestSystem,
   type RandomSource,
 } from '../src/index';
 import { SECRET } from './helpers';
@@ -128,6 +130,8 @@ interface Running {
 
 interface Driven {
   readonly uid: string;
+  /** Der Server, mit dem dieser Client verbunden ist. */
+  readonly running: Running;
   client: GameClient;
   /** Eingabe für jeden Tick, solange sample nicht gesetzt ist. */
   input: InputSample;
@@ -190,6 +194,7 @@ function drive(
   });
   const entry: Driven = {
     uid,
+    running,
     client,
     input: { ...NEUTRAL },
     sample: null,
@@ -227,6 +232,18 @@ function figure(running: Running, driven: Driven) {
   return running.server.shard.getPlayerByUid(driven.uid)!;
 }
 
+/**
+ * Handle, unter dem viewer das Ziel gerade bekommt (0 = gar nicht). Ein Client kennt andere
+ * Figuren nur so. Welche Figur hinter einem Handle steckt, weiß allein der Server: Der Test
+ * fragt ihn, ein echter Client wählt sein Ziel aus dem, was er sieht.
+ */
+function handleFor(viewer: Driven, target: Driven): number {
+  const shard = viewer.running.server.shard;
+  return shard.world
+    .system<InterestSystem>('interest')
+    .handleOf(figure(viewer.running, viewer), figure(target.running, target));
+}
+
 /** Stellt eine Figur auf den Boden (Testabkürzung statt hinlaufen). */
 function place(running: Running, driven: Driven, x: number, z: number): void {
   figure(running, driven).state = { x, y: 0.05, z, vx: 0, vy: 0, vz: 0, flags: 0 };
@@ -245,7 +262,7 @@ function aimAt(feet: Vec3, point: Vec3): Angles {
 function seenChest(viewer: Driven, target: Driven, nowMs = performance.now()): Vec3 | null {
   const seen = viewer.client
     .getRemoteEntities(nowMs)
-    .find((entity) => entity.id === target.client.playerId);
+    .find((entity) => entity.id === handleFor(viewer, target));
   return seen ? { x: seen.x, y: seen.y + CHEST, z: seen.z } : null;
 }
 
@@ -463,8 +480,11 @@ describe('Abnahme M2 (3): Verhaftung über echte WebSockets', () => {
     await waitUntil(() => anna.client.self?.status === PlayerStatus.Stunned, 'Anna ist betäubt');
   }
 
-  /** Ben geht zu Anna und hält Interact auf sie, bis sie gefesselt ist. */
-  async function cuff(running: Running, anna: Driven, ben: Driven): Promise<void> {
+  /**
+   * Ben geht zu Anna und hält Interact auf sie, bis sie gefesselt ist. Liefert das Handle, unter
+   * dem Ben sie dabei kennt.
+   */
+  async function cuff(running: Running, anna: Driven, ben: Driven): Promise<number> {
     ben.input = { ...NEUTRAL, yaw: NORTH, moveZ: 127 };
     const gap = () => {
       const a = figure(running, anna).state;
@@ -472,9 +492,16 @@ describe('Abnahme M2 (3): Verhaftung über echte WebSockets', () => {
       return Math.hypot(a.x - b.x, a.z - b.z);
     };
     await waitUntil(() => gap() < 1.6, 'Ben steht bei Anna');
-    ben.input = { ...NEUTRAL, yaw: NORTH, buttons: Button.Interact, target: anna.client.playerId! };
+    // Das Ziel ist Bens Handle für Anna. Ihre Shard-ID kennt sein Client nicht.
+    const handle = handleFor(ben, anna);
+    expect(isHandle(handle)).toBe(true);
+    expect(ben.client.getRemoteEntities(performance.now()).map((entity) => entity.id)).toContain(
+      handle,
+    );
+    ben.input = { ...NEUTRAL, yaw: NORTH, buttons: Button.Interact, target: handle };
     await waitUntil(() => anna.client.self?.status === PlayerStatus.Cuffed, 'Anna ist gefesselt');
     ben.input = { ...NEUTRAL, yaw: NORTH };
+    return handle;
   }
 
   /** Zelle prüfen, die Zellenzeit verkürzen und den Wiedereinstieg prüfen. */
@@ -509,13 +536,13 @@ describe('Abnahme M2 (3): Verhaftung über echte WebSockets', () => {
     expect(anna.events).toContainEqual(
       expect.objectContaining({ type: EventType.Damage, amount: 0 }),
     );
-    await cuff(running, anna, ben);
+    const suspect = await cuff(running, anna, ben);
     await waitUntil(
       () => ben.events.some((event) => event.type === EventType.Arrested),
       'Ben sieht die Verhaftung',
     );
     expect(ben.events.filter((event) => event.type === EventType.Arrested)).toEqual([
-      { type: EventType.Arrested, suspect: anna.client.playerId, kind: ArrestKind.Taser },
+      { type: EventType.Arrested, suspect, kind: ArrestKind.Taser },
     ]);
     await jailAndRespawn(running, anna, ArrestKind.Taser);
   }, 30_000);
@@ -528,13 +555,13 @@ describe('Abnahme M2 (3): Verhaftung über echte WebSockets', () => {
       'Anna hat sich ergeben',
     );
     anna.input = { ...NEUTRAL };
-    await cuff(running, anna, ben);
+    const suspect = await cuff(running, anna, ben);
     await waitUntil(
       () => ben.events.some((event) => event.type === EventType.Arrested),
       'Ben sieht die Verhaftung',
     );
     expect(ben.events.filter((event) => event.type === EventType.Arrested)).toEqual([
-      { type: EventType.Arrested, suspect: anna.client.playerId, kind: ArrestKind.Surrender },
+      { type: EventType.Arrested, suspect, kind: ArrestKind.Surrender },
     ]);
     await jailAndRespawn(running, anna, ArrestKind.Surrender);
   }, 30_000);
@@ -562,6 +589,7 @@ describe('Abnahme M2: Reconnect über echte WebSockets (Prompt Kapitel 9)', () =
     await press(ben, Button.Fire, { ...aim, slot: 1 });
     await waitUntil(() => anna.client.self?.status === PlayerStatus.Stunned, 'Anna ist betäubt');
     const playerId = anna.client.playerId;
+    const handle = handleFor(ben, anna);
     anna.stop();
     await waitUntil(() => !figure(running, anna).connected, 'Annas Verbindung ist weg');
     const held = { ...figure(running, anna).state };
@@ -569,7 +597,7 @@ describe('Abnahme M2: Reconnect über echte WebSockets (Prompt Kapitel 9)', () =
     await sleep(500);
     const seen = ben.client
       .getRemoteEntities(performance.now())
-      .find((entity) => entity.id === playerId);
+      .find((entity) => entity.id === handle);
     expect(seen?.status).toBe(PlayerStatus.Stunned);
 
     const again = drive(running, 'anna');

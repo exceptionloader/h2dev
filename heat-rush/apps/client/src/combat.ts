@@ -6,25 +6,30 @@ import {
 } from '@heatrush/client-core';
 import {
   ActionKind,
+  Activity,
   Button,
   EventType,
+  FeedKind,
+  HidePhase,
+  ID_SELF,
   PlayerStatus,
   ShotImpact,
   type ActionCode,
+  type ContentsEvent,
   type ServerEvent,
+  type ShotEvent,
+  type SoundEvent,
 } from '@heatrush/protocol';
 import { applyAngles, recoilOffset, type SimWorld, type Vec3, type WeaponDef } from '@heatrush/sim';
 import { traceAim } from './aim-check';
-import type { CombatHud } from './combat-hud';
+import type { CombatHud, CombatHudFrame } from './combat-hud';
 import {
-  CUFF_HOLD_TICKS,
   HoldTracker,
   SURRENDER_HOLD_TICKS,
   Shake,
   ShotPredictor,
   actionErrorKey,
   ammoWarning,
-  cuffTarget,
   downedScreen,
   feedMessage,
   hitMarkerKind,
@@ -35,11 +40,17 @@ import {
 } from './combat-model';
 import type { CombatEffects } from './effects';
 import { sideOf } from './hud-model';
-import { msg } from './i18n';
+import { msg, tm } from './i18n';
+import { outfitName, type ActivityView } from './interact-model';
 
 /** Stärke des Wackelns beim eigenen Schuss: der erste Kick der Waffe, auf 0..1 gebracht. */
 const SHOT_SHAKE_PER_UNIT = 1 / 1000;
 const DAMAGE_SHAKE = 0.6;
+/**
+ * So lange merkt sich der Client das Aussehen einer Figur, die er nicht mehr bekommt. Länger
+ * gilt ein Handle ohnehin nicht weiter (Entwurf M3, 2.1: 5 Sekunden).
+ */
+const LOOK_MEMORY_MS = 3000;
 
 interface PendingShot {
   weapon: WeaponDef;
@@ -61,6 +72,25 @@ export interface CombatFrameInput {
   remotes: readonly RemoteEntity[];
   /** Darf der Bildschirm wackeln (Einstellung)? */
   shakeAllowed: boolean;
+  /** Eigene Interaktion mit Fortschritt, wie der Server sie meldet. null ohne. */
+  activity: ActivityView | null;
+  /** Ob der Spieler Teammitglieder hat (für den Text auf dem Bildschirm für K. o. und Zelle). */
+  hasTeam: boolean;
+}
+
+/**
+ * Ereignisse, die nicht zum Kampf gehören, gehen an den Rest des Clients weiter: Geräusche an
+ * Ring und Ton, der Inhalt eines Containers an die Liste, fremde Schüsse an den Ton.
+ */
+export interface WorldEventSink {
+  sound(event: SoundEvent, nowMs: number): void;
+  contents(event: ContentsEvent, nowMs: number): void;
+  /** Schuss einer anderen Figur, die dieser Client sieht (Mündung aus dem Ereignis). */
+  otherShot(event: ShotEvent, nowMs: number): void;
+  /** Eigener Schuss (vorhergesagt) im Tick `tick` mit dieser Waffe. */
+  ownShot(tick: number, weapon: WeaponDef): void;
+  /** Treffer an der eigenen Figur. */
+  damaged(): void;
 }
 
 export interface CombatView {
@@ -97,12 +127,13 @@ export class CombatController {
   readonly events = new EventQueue();
   private readonly predictor = new ShotPredictor();
   private readonly surrender = new HoldTracker(SURRENDER_HOLD_TICKS);
-  private readonly cuff = new HoldTracker(CUFF_HOLD_TICKS);
   private readonly shake = new Shake();
   private surrenderState: SurrenderHint = 'none';
   private pendingShots: PendingShot[] = [];
   private pendingClicks = 0;
   private remotes: readonly RemoteEntity[] = [];
+  /** Aussehen der zuletzt gesehenen Figuren: Eine Meldung nennt auch, wer gerade verschwand. */
+  private readonly looks = new Map<number, { look: number; seenMs: number }>();
   private lastStatus: PlayerStatus | null = null;
   private lastBlocked = false;
   private lastBurst = 0;
@@ -121,18 +152,19 @@ export class CombatController {
     private readonly world: SimWorld,
     private readonly hud: CombatHud,
     private readonly effects: CombatEffects,
+    private readonly sink: WorldEventSink,
   ) {}
 
   /** Neue Verbindung: Vorhersage, Anzeige und Effekte beginnen leer. */
   reset(): void {
     this.predictor.reset();
     this.surrender.reset();
-    this.cuff.reset();
     this.shake.reset();
     this.events.clear();
     this.pendingShots = [];
     this.pendingClicks = 0;
     this.lastStatus = null;
+    this.looks.clear();
     this.hud.reset();
     this.effects.clear();
   }
@@ -147,11 +179,16 @@ export class CombatController {
 
   /**
    * Einmal pro Eingabe-Tick mit genau der Eingabe, die an den Server geht. Merkt sich, was im
-   * nächsten Frame zu zeigen ist (Spur, Klick) und zählt das Halten von Ergeben und Handschellen.
+   * nächsten Frame zu zeigen ist (Spur, Klick) und zählt das Halten von Ergeben. Handschellen
+   * und alle anderen Interaktionen zählt der Server, ihr Fortschritt steht im Snapshot.
    */
   onTick(tick: number, sample: InputSample, client: GameClient): void {
     const view = this.serverView(client);
-    const prediction = this.predictor.sample(tick, sample.buttons, sample.slot, view);
+    // Im Versteck und beim Verlassen fällt kein Schuss (der Server lässt dort nichts wirken):
+    // Dann gibt es auch keine vorhergesagte Spur.
+    const hidden = (view.self?.hidePhase ?? HidePhase.None) !== HidePhase.None;
+    const buttons = hidden ? sample.buttons & ~Button.Fire : sample.buttons;
+    const prediction = this.predictor.sample(tick, buttons, sample.slot, view);
     if (prediction.fired && prediction.weapon) {
       this.pendingShots.push({
         weapon: prediction.weapon,
@@ -161,6 +198,7 @@ export class CombatController {
         aiming: (sample.buttons & Button.Aim) !== 0,
       });
       this.stats.ownShots++;
+      this.sink.ownShot(tick, prediction.weapon);
     }
     if (prediction.dryFire) {
       this.pendingClicks++;
@@ -168,10 +206,6 @@ export class CombatController {
     }
     this.surrenderState = surrenderHint(sample.buttons, view.side, view.self);
     this.surrender.update(this.surrenderState === 'holding');
-    const target =
-      sample.target === 0 ? undefined : this.remotes.find((entity) => entity.id === sample.target);
-    const cuffing = cuffTarget(sample.buttons, view.side, view.self, target);
-    this.cuff.update(cuffing !== 0, cuffing);
   }
 
   /** Blickrichtung der Kamera: Eingabe plus Rückstoß, genau wie der Server den Schuss rechnet. */
@@ -199,6 +233,18 @@ export class CombatController {
   frame(input: CombatFrameInput): CombatFrameResult {
     const { nowMs, client } = input;
     this.remotes = input.remotes;
+    for (const entity of input.remotes) {
+      const known = this.looks.get(entity.id);
+      if (known) {
+        known.look = entity.look;
+        known.seenMs = nowMs;
+      } else {
+        this.looks.set(entity.id, { look: entity.look, seenMs: nowMs });
+      }
+    }
+    for (const [id, known] of this.looks) {
+      if (nowMs - known.seenMs > LOOK_MEMORY_MS) this.looks.delete(id);
+    }
     const view = this.serverView(client);
     const self = view.self;
     const status = self?.status ?? null;
@@ -207,7 +253,6 @@ export class CombatController {
       if (status === PlayerStatus.Alive && this.lastStatus !== null) {
         this.predictor.reset();
         this.surrender.reset();
-        this.cuff.reset();
       }
       this.lastStatus = status;
     }
@@ -221,7 +266,7 @@ export class CombatController {
         recoilOffset(shot.weapon, shot.burst),
         shot.aiming,
         input.remotes,
-        client.playerId,
+        ID_SELF,
       );
       // Rein kosmetisch: Die Spur zeigt den Weg ohne die geheime Streuung.
       this.effects.tracer(trace.muzzle, trace.blockPoint ?? trace.aimPoint, 'own', nowMs);
@@ -235,15 +280,27 @@ export class CombatController {
     if (this.pendingClicks > 0) this.hud.click(nowMs);
     this.pendingClicks = 0;
 
-    for (const { event } of this.events.drain()) {
+    const events = this.events.drain();
+    // Wer beteiligt ist, bekommt zu einem K. o. oder einer Verhaftung zwei Ereignisse: das für
+    // Zeugen (mit Handle) und die Meldung mit Namen. Dann zählt nur die Meldung mit Namen.
+    const named = new Set<string>();
+    for (const { event, tick } of events) {
+      if (event.type === EventType.Feed) named.add(`${tick}:${event.kind}`);
+    }
+    for (const { event, tick } of events) {
       this.stats.events++;
-      this.handleEvent(event, client, nowMs, input.shakeAllowed);
+      const covered =
+        (event.type === EventType.Died && named.has(`${tick}:${FeedKind.Knockout}`)) ||
+        (event.type === EventType.Arrested && named.has(`${tick}:${FeedKind.Arrested}`));
+      if (!covered) this.handleEvent(event, client, nowMs, input.shakeAllowed);
     }
 
     const offset = this.predictor.aimOffset(view);
     const alive = self?.status === PlayerStatus.Alive;
+    // Im Versteck gibt es kein Fadenkreuz und nichts, was eine Schussbahn blockieren könnte.
+    const hidden = (self?.hidePhase ?? HidePhase.None) === HidePhase.Hidden;
     let blocked = false;
-    if (alive && offset.weapon) {
+    if (alive && !hidden && offset.weapon) {
       const trace = traceAim(
         this.world,
         input.feet,
@@ -252,7 +309,7 @@ export class CombatController {
         offset,
         input.aiming,
         input.remotes,
-        client.playerId,
+        ID_SELF,
       );
       blocked = trace.blocked;
     }
@@ -265,21 +322,31 @@ export class CombatController {
     this.hud.update({
       nowMs,
       cameraYaw: camera.yaw,
-      hold:
-        this.cuff.progress > 0
-          ? { kind: 'cuff', progress: this.cuff.progress }
-          : this.surrender.progress > 0
-            ? { kind: 'surrender', progress: this.surrender.progress }
-            : null,
+      hold: this.holdOf(input.activity),
       surrenderNeedsHeat: this.surrenderState === 'needHeat',
       ammo: ammoWarning(offset.weapon, self, reload !== null),
       reload: alive ? reload : null,
       downed: downedScreen(self),
+      hasTeam: input.hasTeam,
     });
     return {
       blocked,
       shake: input.shakeAllowed ? this.shake.offset(nowMs) : { roll: 0, x: 0, y: 0 },
     };
+  }
+
+  /** Ring um das Fadenkreuz: die Interaktion, die der Server meldet, sonst das Ergeben. */
+  private holdOf(activity: ActivityView | null): CombatHudFrame['hold'] {
+    if (activity !== null) {
+      const { progress, seconds } = activity;
+      if (activity.activity === Activity.Cuff) return { kind: 'cuff', progress, seconds };
+      if (activity.activity === Activity.LeaveHide) return { kind: 'leave', progress, seconds };
+      if (activity.activity === Activity.Open) return { kind: 'open', progress, seconds };
+    }
+    if (this.surrender.progress > 0) {
+      return { kind: 'surrender', progress: this.surrender.progress, seconds: 0 };
+    }
+    return null;
   }
 
   /** Nicht im Spiel: Anzeigen ausblenden. */
@@ -297,7 +364,9 @@ export class CombatController {
     nowMs: number,
     shakeAllowed: boolean,
   ): void {
-    const selfId = client.playerId;
+    // In Ereignissen steht die eigene Figur als ID_SELF. Alle anderen IDs sind Handles oder
+    // Team-Plätze dieses Clients, nie die Shard-ID aus dem Welcome.
+    const selfId = ID_SELF;
     switch (event.type) {
       case EventType.Shot: {
         const segment = shotSegment(event);
@@ -305,6 +374,7 @@ export class CombatController {
         if (event.shooter !== selfId) {
           this.effects.tracer(segment.from, segment.to, 'other', nowMs);
           this.effects.flash(segment.from, nowMs);
+          this.sink.otherShot(event, nowMs);
         }
         // Für den eigenen Schuss ist der Endpunkt der echte Einschlag des Servers.
         if (event.impact !== ShotImpact.None) {
@@ -318,11 +388,29 @@ export class CombatController {
       case EventType.Damage:
         this.hud.damage(event.fromYaw, event.amount, nowMs);
         if (shakeAllowed) this.shake.kick(DAMAGE_SHAKE, nowMs);
+        this.sink.damaged();
+        return;
+      case EventType.Sound:
+        this.sink.sound(event, nowMs);
+        return;
+      case EventType.Contents:
+        this.sink.contents(event, nowMs);
         return;
       default: {
-        const line = feedMessage(event, selfId, (id) => client.getName(id));
+        const line = feedMessage(event, selfId, (id) => this.nameOf(client, id));
         if (line) this.hud.feedLine(line, nowMs);
       }
     }
+  }
+
+  /**
+   * Name für eine Meldung: Teammitglieder haben ihren Spielnamen. Fremde haben auf der Leitung
+   * keinen, für sie steht da, was man sieht (ihre Kleidung).
+   */
+  private nameOf(client: GameClient, id: number): string | undefined {
+    const name = client.getName(id);
+    if (name !== undefined) return name;
+    const known = this.looks.get(id);
+    return known ? tm(outfitName(known.look)) : undefined;
   }
 }

@@ -13,6 +13,82 @@ const MAX_PITCH = pitchToRadians(PITCH_LIMIT);
 /** Leicht nach unten geneigt, damit beim Einstieg der Boden vor der Figur zu sehen ist. */
 export const START_PITCH = -0.15;
 const MAX_TARGET = 0xffff;
+/**
+ * Größte Auslenkung der Bewegungsachsen beim Schleichen (von 127). Der Server macht Schritte ab
+ * mehr als SNEAK_SPEED (2,0 m/s). Gehen ist 4,5 m/s: 56 von 127 ergibt 1,98 m/s und bleibt
+ * lautlos, 57 wäre schon zu hören. "Achsen halbieren" (63) reicht deshalb nicht.
+ */
+export const SNEAK_AXIS_MAX = 56;
+
+/** Kürzt den Bewegungsvektor auf höchstens `max`, ohne seine Richtung zu ändern. */
+export function limitAxes(moveX: number, moveZ: number, max: number): [number, number] {
+  const length = Math.hypot(moveX, moveZ);
+  if (!(length > max)) return [moveX, moveZ];
+  const scale = max / length;
+  // Zur Null hin abschneiden: Aufrunden könnte die Länge wieder über die Grenze heben.
+  return [Math.trunc(moveX * scale) + 0, Math.trunc(moveZ * scale) + 0];
+}
+
+function validTarget(target: number): number {
+  return Number.isInteger(target) && target > 0 && target <= MAX_TARGET ? target : 0;
+}
+
+/**
+ * Macht aus der gehaltenen Taste "interagieren" das, was der Server erwartet (Entwurf M3, 4.6):
+ * Eine Interaktion beginnt nur mit einem neuen Tastendruck und nur mit einem Ziel, und das Ziel
+ * im Eingabe-Frame darf sich danach nicht ändern, solange die Taste unten bleibt.
+ *
+ * Deshalb zählt ein Druck erst, wenn es ein Ziel gibt (wer die Taste schon auf dem Weg zur Tür
+ * hält, drückt für den Server in dem Moment, in dem die Tür in Reichweite kommt), und dieses
+ * Ziel bleibt bis zum Loslassen stehen. Ein Druck gilt für höchstens eine Interaktion: Bricht
+ * sie ab oder lehnt der Server sie ab, braucht es einen neuen Druck. Im Versteck heißt die
+ * Taste "verlassen" und braucht kein Ziel.
+ *
+ * Ob daraus etwas wird, entscheidet der Server (Reichweite, Sicht, Dauer).
+ */
+export class InteractLatch {
+  private sent = false;
+  private current = 0;
+
+  /** Ziel, das seit dem Druck im Eingabe-Frame steht (0 ohne Druck oder im Versteck). */
+  get target(): number {
+    return this.current;
+  }
+
+  /** true: Die Taste ist unten und der Druck ist beim Server angekommen oder unterwegs. */
+  get pressed(): boolean {
+    return this.sent;
+  }
+
+  /**
+   * Einmal pro Eingabe-Frame.
+   *
+   * @param held Taste gerade unten
+   * @param candidate Ziel im Blick und in Reichweite (0 = keins)
+   * @param hidden eigene Figur sitzt in einem Versteck
+   */
+  update(held: boolean, candidate: number, hidden: boolean): boolean {
+    if (!held) {
+      this.sent = false;
+      this.current = 0;
+      return false;
+    }
+    if (this.sent) return true;
+    if (hidden) {
+      this.sent = true;
+      this.current = 0;
+    } else if (candidate !== 0) {
+      this.sent = true;
+      this.current = candidate;
+    }
+    return this.sent;
+  }
+
+  reset(): void {
+    this.sent = false;
+    this.current = 0;
+  }
+}
 
 /** Beitrag eines analogen Geräts (Gamepad, Touch): Achsen -1..1 und Tasten als Bitmaske. */
 export interface AnalogSource {
@@ -53,7 +129,11 @@ export class InputState {
   pad: AnalogSource = NO_SOURCE;
   touch: AnalogSource = NO_SOURCE;
 
+  /** Eigene Figur sitzt in einem Versteck: Dort heißt "interagieren" verlassen. */
+  hidden = false;
+
   private readonly held = new Set<Action>();
+  private readonly latch = new InteractLatch();
   private selectedSlot = 0;
   private slotCount = WEAPON_SLOTS;
 
@@ -65,6 +145,21 @@ export class InputState {
   /** Ob gerade gezielt wird (für die Kamera). Der Server liest dasselbe Bit aus dem Frame. */
   get aiming(): boolean {
     return (this.buttons() & Button.Aim) !== 0;
+  }
+
+  /** Ziel, mit dem die Taste "interagieren" gerade beim Server gedrückt ist (0 = keins). */
+  get interactTarget(): number {
+    return this.latch.target;
+  }
+
+  /** Schleichen (Aktion gehalten): begrenzt die Bewegungsachsen, siehe SNEAK_AXIS_MAX. */
+  get sneak(): boolean {
+    return this.held.has('sneak');
+  }
+
+  /** Ob "interagieren" gehalten wird, egal ob der Druck schon ein Ziel hat. */
+  get interactHeld(): boolean {
+    return (this.buttons() & Button.Interact) !== 0;
   }
 
   /** Taste oder Maustaste einer gehaltenen Aktion gedrückt oder losgelassen. */
@@ -111,6 +206,8 @@ export class InputState {
   reset(yaw: number): void {
     this.yaw = yaw;
     this.pitch = START_PITCH;
+    this.hidden = false;
+    this.latch.reset();
     this.releaseAll();
   }
 
@@ -130,19 +227,33 @@ export class InputState {
   /**
    * Eingabe-Frame für einen Simulations-Tick.
    *
-   * @param target Entität unter dem Fadenkreuz für "interagieren" (0 = keine)
+   * @param candidate Ziel für "interagieren" im Blick und in Reichweite (0 = keins). Es steht nur
+   *   im Frame, solange die Taste dafür gedrückt ist, und bleibt dann bis zum Loslassen gleich
+   *   (siehe InteractLatch).
    */
-  sample(target: number): InputSample {
+  sample(candidate: number): InputSample {
     const axis = (plus: Action, minus: Action): number =>
       (this.held.has(plus) ? 1 : 0) - (this.held.has(minus) ? 1 : 0);
+    let moveX = quantizeAxis(axis('moveRight', 'moveLeft') + this.pad.moveX + this.touch.moveX);
+    let moveZ = quantizeAxis(axis('moveForward', 'moveBack') + this.pad.moveZ + this.touch.moveZ);
+    let buttons = this.buttons();
+    if (this.sneak) {
+      [moveX, moveZ] = limitAxes(moveX, moveZ, SNEAK_AXIS_MAX);
+      // Sprinten wäre auch mit kleiner Auslenkung zu hören (7 m/s mal 0,44).
+      buttons &= ~Button.Sprint;
+    }
+    const held = (buttons & Button.Interact) !== 0;
+    if (!this.latch.update(held, validTarget(candidate), this.hidden)) {
+      buttons &= ~Button.Interact;
+    }
     return {
-      moveX: quantizeAxis(axis('moveRight', 'moveLeft') + this.pad.moveX + this.touch.moveX),
-      moveZ: quantizeAxis(axis('moveForward', 'moveBack') + this.pad.moveZ + this.touch.moveZ),
+      moveX,
+      moveZ,
       yaw: quantizeYaw(this.yaw),
       pitch: quantizePitch(this.pitch),
-      buttons: this.buttons(),
+      buttons,
       slot: this.selectedSlot,
-      target: Number.isInteger(target) && target > 0 && target <= MAX_TARGET ? target : 0,
+      target: this.latch.target,
     };
   }
 }

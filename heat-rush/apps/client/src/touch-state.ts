@@ -1,5 +1,5 @@
-import { Button } from '@heatrush/protocol';
-import type { AnalogSource } from './input-state';
+import { Button, MOVE_AXIS_MAX } from '@heatrush/protocol';
+import { SNEAK_AXIS_MAX, type AnalogSource } from './input-state';
 
 /** Feste Knöpfe der Touch-Bedienung (Prompt 6a). */
 export const TOUCH_BUTTONS = [
@@ -30,6 +30,13 @@ const HOLD_BITS: Readonly<Partial<Record<TouchButton, number>>> = Object.freeze(
 const STICK_DEADZONE = 0.12;
 /** Ab diesem Anteil des Radius sprintet die Figur (äußerer Ring des Sticks). */
 export const STICK_SPRINT_ZONE = 0.92;
+/**
+ * Innerer Bereich des Sticks: Bis zu diesem Anteil des Radius schleicht die Figur (Entwurf M3,
+ * Abschnitt 6). Der Stick zeigt die Grenze als Ring. Der Server hört nur am Tempo, ob jemand
+ * schleicht: Deshalb bleibt die Auslenkung hier sicher unter der Grenze aus input-state.ts.
+ */
+export const STICK_SNEAK_ZONE = 0.45;
+const SNEAK_MAGNITUDE = SNEAK_AXIS_MAX / MOVE_AXIS_MAX;
 /** Mehr Finger verfolgt die Bedienung nicht (Schutz vor endlos vielen erfundenen Zeiger-IDs). */
 const MAX_POINTERS = 10;
 
@@ -70,6 +77,7 @@ export class TouchState {
   private stickX = 0;
   private stickY = 0;
   private stickSprint = false;
+  private stickSneak = false;
   private lookX = 0;
   private lookY = 0;
   private slotSteps = 0;
@@ -106,6 +114,7 @@ export class TouchState {
       this.stickX = 0;
       this.stickY = 0;
       this.stickSprint = false;
+      this.stickSneak = false;
     } else {
       // Ein zweiter Finger links hat keine Aufgabe. Er wird gemerkt, damit sein Loslassen
       // nichts anderes beendet.
@@ -138,6 +147,7 @@ export class TouchState {
       this.stickX = 0;
       this.stickY = 0;
       this.stickSprint = false;
+      this.stickSneak = false;
     }
   }
 
@@ -152,6 +162,7 @@ export class TouchState {
     this.stickX = 0;
     this.stickY = 0;
     this.stickSprint = false;
+    this.stickSneak = false;
   }
 
   /** Schaltet Zielen aus (K. o., Zelle): Nach dem Wiedereinstieg beginnt die Figur ohne Zoom. */
@@ -175,11 +186,16 @@ export class TouchState {
       this.stickX = 0;
       this.stickY = 0;
       this.stickSprint = false;
+      this.stickSneak = false;
       return;
     }
     const clamped = Math.min(1, length);
+    this.stickSneak = length < STICK_SNEAK_ZONE;
     // Hinter der Totzone bei 0 beginnen, damit langsames Gehen möglich bleibt.
-    const scale = (clamped - STICK_DEADZONE) / (1 - STICK_DEADZONE) / length;
+    let magnitude = (clamped - STICK_DEADZONE) / (1 - STICK_DEADZONE);
+    // Im inneren Bereich nie schneller als lautlos, auch wenn sich die Kurve einmal ändert.
+    if (this.stickSneak) magnitude = Math.min(magnitude, SNEAK_MAGNITUDE);
+    const scale = magnitude / length;
     this.stickX = dx * scale;
     this.stickY = dy * scale;
     this.stickSprint = length >= STICK_SPRINT_ZONE;
@@ -191,6 +207,11 @@ export class TouchState {
       if (pointer.button === button) return true;
     }
     return false;
+  }
+
+  /** Ob der Stick im inneren Bereich steht: Die Figur schleicht (kein Schritt-Geräusch). */
+  get sneaking(): boolean {
+    return this.stickSneak;
   }
 
   /** Achsen und Tasten für den Eingabe-Frame. Auf dem Bildschirm zeigt +Y nach unten. */

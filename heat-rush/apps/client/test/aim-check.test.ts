@@ -1,6 +1,6 @@
 import type { RemoteEntity } from '@heatrush/client-core';
 import { GRAYBOX_LEVEL } from '@heatrush/content';
-import { Faction, PlayerStatus, packLook } from '@heatrush/protocol';
+import { LootTier, PlayerStatus, packLook } from '@heatrush/protocol';
 import {
   CAMERA,
   SimWorld,
@@ -44,7 +44,11 @@ function body(id: number, x: number, z: number): RemoteEntity {
     pitch: 0,
     flags: 0,
     status: PlayerStatus.Alive,
-    look: packLook(0, Faction.Police),
+    // Protokoll 3: Die Seite ist kein Feld mehr, Polizei erkennt man an der Uniform (ab 32).
+    look: packLook({ weapon: 0, outfit: 32, loot: LootTier.None, hot: false, heat: 0 }),
+    activity: 0,
+    left: 0,
+    tier: 0,
   };
 }
 

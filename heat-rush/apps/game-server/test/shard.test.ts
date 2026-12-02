@@ -1,18 +1,23 @@
+import { defaultOutfit } from '@heatrush/content';
 import {
   ActionError,
   ActionKind,
+  Activity,
   BUTTON_MASK,
   Button,
   ClientOp,
   EntityFlag,
   EventType,
   Faction,
+  HidePhase,
+  ID_SELF,
   InputDevice,
   KickReason,
   LEAD_UNKNOWN,
   MAX_CLIENT_MESSAGE_BYTES,
   MAX_TICKET_BYTES,
   PITCH_LIMIT,
+  POS_UNIT,
   PROTOCOL_VERSION,
   PlayerStatus,
   SNAPSHOT_RATE,
@@ -22,13 +27,17 @@ import {
   TICK_RATE,
   WEAPON_SLOTS,
   encodeClientMessage,
-  packEntityPitch,
+  isHandle,
+  isPoliceOutfit,
   packLook,
+  packPose,
+  quantizePos,
   unpackLook,
+  unpackPose,
 } from '@heatrush/protocol';
 import { malformedSamples } from '@heatrush/redteam';
 import { issueTicket } from '@heatrush/session';
-import { MAX_INPUT_REPEATS, MOVE } from '@heatrush/sim';
+import { LOADOUTS, MAX_INPUT_REPEATS, MOVE } from '@heatrush/sim';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { DEFAULT_LIMITS } from '../src/index';
 import { FakeConnection, SECRET, createHarness, type Harness } from './helpers';
@@ -868,50 +877,84 @@ describe('Snapshots', () => {
     expect(last.entities).toHaveLength(0);
   });
 
-  it('zeigt andere Spieler mit Namen, aber ohne Konto-ID', () => {
+  it('zeigt Fremde unter einem Handle: ohne Namen, ohne Konto-ID und ohne ihre Shard-ID', () => {
+    // Ein paar Figuren vorweg, damit die Shard-IDs nicht zufällig wie Handles aussehen.
     const a = h.join('discord-id-a', 'Anna');
-    const b = h.join('discord-id-b', 'Ben');
+    const b = h.join('discord-id-b', 'Benedikt');
     h.ticks(6, () => {
       h.input(a);
       h.input(b);
     });
-    const idB = b.welcome()!.playerId;
-    expect(a.lastSnapshot()!.entities.map((entity) => entity.id)).toEqual([idB]);
-    expect(a.playerInfos()).toEqual([{ type: 'playerInfo', id: idB, name: 'Ben' }]);
+    const handle = h.handleOf(a, h.player('discord-id-b'));
+    expect(isHandle(handle)).toBe(true);
+    expect(a.lastSnapshot()!.entities.map((entity) => entity.id)).toEqual([handle]);
+    // Die Shard-ID von B (aus seinem eigenen Welcome) ist nicht sein Handle bei A.
+    expect(handle).not.toBe(b.welcome()!.playerId);
+    // Fremde haben keinen Namen auf der Leitung (Prompt 8.2).
+    expect(a.playerInfos()).toEqual([]);
+    const wire = JSON.stringify(a.sent);
+    expect(wire).not.toContain('Benedikt');
     // In keiner Nachricht an A taucht die Konto-ID von B auf.
-    expect(JSON.stringify(a.sent)).not.toContain('discord-id-b');
+    expect(wire).not.toContain('discord-id-b');
   });
 
-  it('schickt Stammdaten nur einmal und nach einem Wiedereintritt erneut', async () => {
+  it('gibt zwei Betrachtern verschiedene Handles für dieselbe Figur', () => {
+    const a = h.join('a');
+    const b = h.join('b');
+    const c = h.join('c');
+    h.ticks(6, () => {
+      h.input(a);
+      h.input(b);
+      h.input(c);
+    });
+    const target = h.player('c');
+    const forA = h.handleOf(a, target);
+    const forB = h.handleOf(b, target);
+    expect(isHandle(forA) && isHandle(forB)).toBe(true);
+    expect(forA).not.toBe(forB);
+    // Und jeder Betrachter hat pro Figur ein eigenes.
+    expect(h.handleOf(a, h.player('b'))).not.toBe(forA);
+  });
+
+  it('nennt Teammitglieder beim Namen, auf festen Plätzen ab 1, und nur sie', async () => {
     h.dispose();
     h = await createHarness({ limits: { reconnectHoldTicks: 60 } });
-    const a = h.join('a', 'Anna');
-    let b = h.join('b', 'Ben');
-    h.ticks(30, () => {
+    const a = h.join('a', 'Anna', { party: 7 });
+    let b = h.join('b', 'Ben', { party: 7 });
+    // Gleiche Party, aber andere Seite, und gleiche Seite, aber andere Party: kein Team.
+    const cop = h.join('p', 'Paula', { party: 7, side: 'police' });
+    const other = h.join('o', 'Otto', { party: 8 });
+    const all = (): void => {
       h.input(a);
       h.input(b);
-    });
-    expect(a.playerInfos()).toHaveLength(1);
+      h.input(cop);
+      h.input(other);
+    };
+    h.ticks(30, all);
+    expect(a.playerInfos()).toEqual([{ type: 'playerInfo', id: 1, name: 'Ben' }]);
+    expect(h.handleOf(a, h.player('b'))).toBe(1);
+    expect(isHandle(h.handleOf(a, h.player('p')))).toBe(true);
+    expect(isHandle(h.handleOf(a, h.player('o')))).toBe(true);
+    expect(cop.playerInfos()).toEqual([]);
+    expect(other.playerInfos()).toEqual([]);
     h.shard.onDisconnect(b);
     // Die Figur ohne Verbindung bleibt sichtbar, bis die Reconnect-Frist abläuft.
-    h.ticks(3, () => h.input(a));
-    expect(a.lastSnapshot()!.entities).toHaveLength(1);
-    h.ticks(60, () => h.input(a));
-    expect(a.lastSnapshot()!.entities).toHaveLength(0);
-    b = h.join('b', 'Ben');
-    h.ticks(3, () => {
-      h.input(a);
-      h.input(b);
-    });
+    h.ticks(3, all);
+    expect(h.seen(a, h.player('b'))).toBeDefined();
+    h.ticks(60, all);
+    expect(a.lastSnapshot()!.entities).toHaveLength(2);
+    // Stammdaten kommen nur einmal, nach einem Wiedereintritt als neue Figur erneut.
+    expect(a.playerInfos()).toHaveLength(1);
+    b = h.join('b', 'Ben', { party: 7 });
+    h.ticks(3, all);
     expect(a.playerInfos()).toHaveLength(2);
-    expect(a.lastSnapshot()!.entities).toHaveLength(1);
+    expect(a.lastSnapshot()!.entities).toHaveLength(3);
+    expect(b.playerInfos()).toEqual([{ type: 'playerInfo', id: 1, name: 'Anna' }]);
   });
 
-  it('überträgt nur, was die Interest-Regel erlaubt (Grundlage für Fog-of-War in M3)', async () => {
+  it('überträgt nur, was die Sichtbarkeit erlaubt (Fog-of-War)', async () => {
     h.dispose();
-    h = await createHarness({
-      interest: { isRelevant: (_viewer, target) => target.name !== 'Versteckt' },
-    });
+    h = await createHarness({ visible: (_viewer, target) => target.name !== 'Versteckt' });
     const viewer = h.join('v', 'Sucher');
     const hidden = h.join('x', 'Versteckt');
     const visible = h.join('y', 'Sichtbar');
@@ -921,8 +964,11 @@ describe('Snapshots', () => {
       h.input(visible);
     });
     const ids = viewer.lastSnapshot()!.entities.map((entity) => entity.id);
-    expect(ids).toEqual([visible.welcome()!.playerId]);
-    expect(viewer.playerInfos().map((info) => info.name)).toEqual(['Sichtbar']);
+    expect(ids).toEqual([h.handleOf(viewer, h.player('y'))]);
+    expect(h.handleOf(viewer, h.player('x'))).toBe(0);
+    expect(h.seen(viewer, h.player('x'))).toBeUndefined();
+    // Der Versteckte selbst sieht beide anderen.
+    expect(hidden.lastSnapshot()!.entities).toHaveLength(2);
   });
 
   it('lässt Snapshots aus, wenn der Sendepuffer des Clients voll ist', () => {
@@ -999,14 +1045,15 @@ describe('Seite und Eingabegerät', () => {
       h.input(robber);
       h.input(cop);
     });
-    const copId = cop.welcome()!.playerId;
-    const robberId = robber.welcome()!.playerId;
-    // Die Stammdaten nennen ID und Namen, sonst nichts.
-    expect(robber.playerInfos()).toEqual([{ type: 'playerInfo', id: copId, name: 'Paul' }]);
-    expect(cop.playerInfos()).toEqual([{ type: 'playerInfo', id: robberId, name: 'Rita' }]);
-    // Dass Paul Polizist ist, sieht man an seiner Uniform.
-    expect(unpackLook(robber.lastSnapshot()!.entities[0]!.look).faction).toBe(Faction.Police);
-    expect(unpackLook(cop.lastSnapshot()!.entities[0]!.look).faction).toBe(Faction.Crew);
+    // Fremde haben gar keine Stammdaten.
+    expect(robber.playerInfos()).toEqual([]);
+    expect(cop.playerInfos()).toEqual([]);
+    // Dass Paul Polizist ist, sieht man an seiner Uniform (Outfit ab 32).
+    expect(isPoliceOutfit(robber.lastSnapshot()!.entities[0]!.outfit)).toBe(true);
+    expect(isPoliceOutfit(cop.lastSnapshot()!.entities[0]!.outfit)).toBe(false);
+    expect(Object.keys(unpackLook(robber.lastSnapshot()!.entities[0]!.look))).not.toContain(
+      'faction',
+    );
     // Außerhalb von Welcome (eigene Seite) und look steht die Seite in keiner Nachricht.
     for (const message of [...robber.sent, ...cop.sent]) {
       if (message.type !== 'welcome') expect(message).not.toHaveProperty('faction');
@@ -1156,7 +1203,9 @@ describe('Neue Eingabefelder', () => {
       viewDelay: 37,
       pitch: -900,
     });
-    expect(h.telemetry.violations()).toHaveLength(0);
+    // Seit M3: Interagieren mit einem Ziel, das diesem Client nie übertragen wurde, ist der
+    // Verstoß target_unknown (docs/design/M3.md 4.6), einmal pro Tastendruck, nicht pro Tick.
+    expect(h.telemetry.violations().map((violation) => violation.kind)).toEqual(['target_unknown']);
   });
 
   it('nimmt die äußersten gültigen Werte an', () => {
@@ -1186,7 +1235,9 @@ describe('Neue Eingabefelder', () => {
       viewDelay: 0,
     });
     expect(conn.closed).toBe(false);
-    expect(h.telemetry.violations()).toHaveLength(0);
+    // Die Werte sind gültig kodiert. Das geratene Ziel bei gedrücktem Interagieren zählt seit
+    // M3 trotzdem genau einmal als target_unknown (docs/design/M3.md 4.6).
+    expect(h.telemetry.violations().map((violation) => violation.kind)).toEqual(['target_unknown']);
   });
 
   it('übernimmt die Felder erst in dem Tick, für den die Eingabe gilt', () => {
@@ -1303,9 +1354,10 @@ describe('Neue Eingabefelder', () => {
   it('übernimmt keinen Wert aus einer abgelehnten Eingabe', () => {
     const conn = h.join('1');
     h.ticks(DEFAULT_LIMITS.earlyGraceTicks + 10, () => h.input(conn, { slot: 1, target: 5 }));
+    // (5 und 999 sind der Form nach gültige Ziele: ein Team-Platz und ein Handle.)
     // Zu weit in der Zukunft: verfällt und zählt als Verstoß.
     const tooEarly = h.shard.currentTick + 100;
-    h.input(conn, { tick: tooEarly, buttons: Button.Fire, slot: 3, target: 99 });
+    h.input(conn, { tick: tooEarly, buttons: Button.Fire, slot: 3, target: 999 });
     expect(h.telemetry.violations('input_early')).toHaveLength(1);
     // Die beiden Eingaben davor liegen noch beim Server und gelten wie gehabt.
     h.ticks(2);
@@ -1316,14 +1368,14 @@ describe('Neue Eingabefelder', () => {
       const player = h.shard.getPlayerByUid('1')!;
       expect(player.buttons).toBe(0);
       expect(player.slot).toBe(1);
-      expect(player.target).not.toBe(99);
+      expect(player.target).not.toBe(999);
     }
     expect(h.shard.currentTick).toBeGreaterThan(tooEarly);
     expect(h.shard.getPlayerByUid('1')!.lastAppliedTick).toBeLessThan(tooEarly);
   });
 });
 
-describe('Snapshot Version 2', () => {
+describe('Snapshot Version 3', () => {
   it('schickt den eigenen Zustand mit Startwerten, Spawn-Schutz und dem gewählten Slot', () => {
     const conn = h.join('1');
     h.ticks(6, () => h.input(conn, { slot: 2, buttons: Button.Fire }));
@@ -1341,6 +1393,11 @@ describe('Snapshot Version 2', () => {
       reserve: 24,
       burst: 0,
       flags: SelfFlag.Protected,
+      activity: Activity.None,
+      activityLeft: 0,
+      activityTarget: 0,
+      hideSpot: 0,
+      hidePhase: HidePhase.None,
     });
   });
 
@@ -1356,27 +1413,47 @@ describe('Snapshot Version 2', () => {
 
     run(6, { pitch: PITCH_LIMIT, slot: 3, yaw: 1234 });
     const player = h.shard.getPlayerByUid('t')!;
-    expect(seen()).toEqual({
-      id: target.welcome()!.playerId,
-      x: player.state.x,
-      y: player.state.y,
-      z: player.state.z,
-      yaw: 1234,
-      pitch: 127,
-      flags: EntityFlag.Grounded,
-      status: PlayerStatus.Alive,
-      // Slot 3 gibt es in der Ladung der Polizei nicht. Andere sehen die Waffe, die der Server
-      // führt, nicht den Wunsch aus der Eingabe.
-      look: packLook(0, Faction.Police),
+    const policeLoadout = LOADOUTS.police;
+    // Slot 3 gibt es in der Ladung der Polizei nicht. Andere sehen die Waffe, die der Server
+    // führt, nicht den Wunsch aus der Eingabe.
+    const look = packLook({
+      weapon: policeLoadout[0]!,
+      outfit: defaultOutfit('police'),
+      loot: 0,
+      hot: false,
+      heat: 0,
     });
+    expect(seen()).toEqual({
+      id: h.handleOf(viewer, player),
+      // Positionen fremder Figuren kommen in 1/64 m an.
+      x: quantizePos(player.state.x) / POS_UNIT,
+      y: quantizePos(player.state.y) / POS_UNIT,
+      z: quantizePos(player.state.z) / POS_UNIT,
+      // Der Blick horizontal kommt in 256 Schritten an, vertikal in 16 Stufen.
+      yaw: 1280,
+      pitch: PITCH_LIMIT,
+      flags: EntityFlag.Grounded,
+      tier: 0,
+      status: PlayerStatus.Alive,
+      look,
+      weapon: policeLoadout[0]!,
+      outfit: defaultOutfit('police'),
+      heat: 0,
+      activity: Activity.None,
+      left: 0,
+    });
+    expect(Math.abs(seen().x - player.state.x)).toBeLessThanOrEqual(1 / 128);
 
     run(6, { pitch: -PITCH_LIMIT, slot: 0 });
-    expect(seen().pitch).toBe(-127);
-    expect(unpackLook(seen().look)).toEqual({ slot: 0, faction: Faction.Police });
+    expect(seen().pitch).toBe(-PITCH_LIMIT);
+    expect(seen().weapon).toBe(policeLoadout[0]);
     run(6, { pitch: 4000, slot: 1 });
-    expect(seen().pitch).toBe(packEntityPitch(4000));
-    expect(seen().pitch).toBe(32);
-    expect(unpackLook(seen().look).slot).toBe(1);
+    // 4000 Einheiten (22°) liegen zwischen den Stufen 1/7 und 2/7 von 88°, näher an 2/7.
+    expect(seen().pitch).toBe(unpackPose(packPose(4000, 0, 0)).pitch);
+    expect(seen().pitch).toBe(Math.round((2 * PITCH_LIMIT) / 7));
+    expect(seen().weapon).toBe(policeLoadout[1]);
+    // Die Seite steht in keinem Feld: nur das Outfit zeigt die Uniform.
+    expect(isPoliceOutfit(seen().outfit)).toBe(true);
   });
 
   it('verwechselt die internen Zustands-Flags nicht mit den sichtbaren (JumpHeld ist nicht Aiming)', () => {
@@ -1410,9 +1487,11 @@ describe('Snapshot Version 2', () => {
     const own = a.events().flatMap((message) => message.events);
     const witnessed = b.events().flatMap((message) => message.events);
     expect(own).toHaveLength(1);
-    expect(own[0]).toMatchObject({ type: EventType.Shot, shooter: a.welcome()!.playerId });
-    // Der Zeuge sieht denselben Schuss. Gleiche Seite: kein Treffer-Ereignis, kein Schaden.
-    expect(witnessed).toEqual(own);
+    // Im eigenen Ereignis steht die eigene Figur als ID_SELF, nie mit ihrer Shard-ID.
+    expect(own[0]).toMatchObject({ type: EventType.Shot, shooter: ID_SELF });
+    // Der Zeuge sieht denselben Schuss, mit seinem Handle für den Schützen. Gleiche Seite: kein
+    // Treffer-Ereignis, kein Schaden.
+    expect(witnessed).toEqual([{ ...own[0], shooter: h.handleOf(b, h.player('a')) }]);
   });
 });
 

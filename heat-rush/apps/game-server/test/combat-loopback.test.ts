@@ -13,7 +13,13 @@ import { issueTicket } from '@heatrush/session';
 import { CAMERA, SimWorld, cameraPosition, type Vec3 } from '@heatrush/sim';
 import { anglesTo, type Angles } from '@heatrush/redteam';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { MemoryTelemetry, SeededRandom, Shard, type Connection } from '../src/index';
+import {
+  MemoryTelemetry,
+  SeededRandom,
+  Shard,
+  type Connection,
+  type InterestSystem,
+} from '../src/index';
 import type { CombatSystem } from '../src/systems/combat';
 import { SECRET } from './helpers';
 
@@ -181,10 +187,14 @@ function runDuel(
       }
       if (now >= nextFrameAt) {
         nextFrameAt += 1000 / 60;
+        // Der Client kennt das Ziel nur unter seinem Handle. Welches das ist, weiß der Server.
         const botPlayer = shard.getPlayerByUid('bot');
-        const seen = client
-          .getRemoteEntities(now)
-          .find((entity) => botPlayer !== undefined && entity.id === botPlayer.id);
+        const shooterPlayer = shard.getPlayerByUid('shooter');
+        const handle =
+          botPlayer && shooterPlayer
+            ? shard.world.system<InterestSystem>('interest').handleOf(shooterPlayer, botPlayer)
+            : 0;
+        const seen = client.getRemoteEntities(now).find((entity) => entity.id === handle);
         if (seen && measuring) {
           const aim = aimAt(clientWorld, client.predictedState, {
             x: seen.x,

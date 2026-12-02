@@ -7,6 +7,10 @@
  * tasert sie, legt ihr Handschellen an, und Anna sieht den Zellen-Bildschirm. Gesteuert wird
  * über den Entwickler-Zugang window.__heatrush (aim, hold, selectSlot), wie mit Maus und Tasten.
  *
+ * Seit Protokoll 3 (M3) kennt ein Client fremde Figuren nur unter einem Handle, das der Server
+ * pro Betrachter vergibt, ohne Namen und ohne Feld für die Seite. Die beiden Fenster sehen
+ * jeweils genau eine fremde Figur: Gemeint ist immer "die andere", nie eine feste ID.
+ *
  * Phase 2 (nachgebautes Discord): Der API-Server läuft mit AUTH_MODE=discord, die Discord-HTTP-API
  * ersetzt mock-discord-http.mjs. Eine Seite spielt den Discord-Client und bettet das Spiel als
  * iframe ein, wie Discord es tut. Sie beantwortet das Protokoll des Embedded App SDK (Handshake,
@@ -14,11 +18,20 @@
  * SDK, Code, /.proxy/api/token mit Instanzprüfung, Ticket, /.proxy/ws, Spiel.
  * Nicht geprüft: Discords echte CSP, der echte Proxy und das echte SDK-Gegenstück im Client.
  *
+ * Phase 3 (Fog-of-War, M3): Der Game-Server läuft neu mit dem Testlevel "Blockviertel"
+ * (LEVEL_ID=2) und rechnet die Sichtbarkeit im Worker (VIS_WORKER=on). Anna öffnet eine Tür,
+ * öffnet einen Container (Inhalt erst danach), schleicht und versteckt sich in einer Kiste. Cara
+ * rennt außerhalb des Sehschlitzes vorbei: Anna bekommt sie nicht übertragen, sondern hört sie
+ * auf dem Geräusch-Ring. Hinter einer Sichtschutzwand kommt Cara weiter nicht an, erst mit
+ * freier Sicht erscheint sie unter einem Handle. Zum Schluss ein Fenster mit Touch-Emulation.
+ * Orte und Wege gehören zum Blockviertel (packages/content/src/fogtest.ts).
+ *
  * Braucht Playwright mit Chromium (nicht Teil der Projekt-Abhängigkeiten):
  *   pnpm add -Dw playwright && pnpm exec playwright install chromium
  * Das ändert package.json und pnpm-lock.yaml lokal. Diese Änderung nicht committen.
  * Aufruf: node tools/smoke/smoke.mjs [--screenshot pfad.png]
- * Mit --screenshot entsteht zusätzlich pfad-zelle.png: Annas Zellen-Bildschirm.
+ * Mit --screenshot entstehen zusätzlich pfad-zelle.png (Annas Zellen-Bildschirm) und
+ * pfad-versteck.png (Annas Blick durch den Sehschlitz).
  */
 import { spawn } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
@@ -215,17 +228,19 @@ const PlayerStatus = { Alive: 0, Stunned: 2, Cuffed: 5, Jailed: 6 };
 const TASER_SLOT = 1;
 
 /**
- * Zielt mit der Schulterkamera auf die dargestellte Figur id, height Meter über ihren Füßen.
- * Die Kamera sitzt 2,2 m hinter und 0,5 m rechts vom Drehpunkt (packages/sim, CAMERA). Weil
- * der Strahl an der Kamera beginnt, wird die Richtung einige Male nachgerechnet. Liefert den
- * Abstand am Boden oder null, wenn die Figur nicht zu sehen ist.
+ * Zielt mit der Schulterkamera auf die andere Figur, height Meter über ihren Füßen. Das ist
+ * die einzige fremde Figur, die der Client gerade hält: Ihr Handle kann nach einem Sichtabriss
+ * wechseln, deshalb wird sie jedes Mal neu gesucht. Die Kamera sitzt 2,2 m hinter und 0,5 m
+ * rechts vom Drehpunkt (packages/sim, CAMERA). Weil der Strahl an der Kamera beginnt, wird die
+ * Richtung einige Male nachgerechnet. Liefert den Abstand am Boden oder null, wenn die Figur
+ * nicht zu sehen ist.
  */
-async function aimAt(page, id, height) {
+async function aimAt(page, height) {
   return page.evaluate(
-    ([targetId, targetHeight]) => {
+    ([targetHeight]) => {
       const { client, aim } = window.__heatrush;
       const self = client.predictedState;
-      const other = client.getRemoteEntities(performance.now()).find((e) => e.id === targetId);
+      const other = client.getRemoteEntities(performance.now())[0];
       if (!other) return null;
       let yaw = Math.atan2(other.x - self.x, other.z - self.z);
       let pitch = 0;
@@ -248,7 +263,7 @@ async function aimAt(page, id, height) {
       aim(yaw, pitch);
       return Math.hypot(other.x - self.x, other.z - self.z);
     },
-    [id, height],
+    [height],
   );
 }
 
@@ -264,14 +279,14 @@ async function tap(page, action) {
 
 const selfOf = (page) => page.evaluate(() => window.__heatrush.client.self);
 
-/** Geht auf die Figur id zu, bis der Abstand höchstens distance Meter beträgt. */
-async function walkTo(page, id, distance) {
+/** Geht auf die andere Figur zu, bis der Abstand höchstens distance Meter beträgt. */
+async function walkTo(page, distance) {
   const deadline = Date.now() + 20_000;
-  let gap = await aimAt(page, id, 1.2);
+  let gap = await aimAt(page, 1.2);
   await hold(page, 'moveForward', true);
   while (gap !== null && gap > distance && Date.now() < deadline) {
     await page.waitForTimeout(40);
-    gap = await aimAt(page, id, 1.2);
+    gap = await aimAt(page, 1.2);
   }
   await hold(page, 'moveForward', false);
   return gap;
@@ -283,8 +298,6 @@ async function walkTo(page, id, distance) {
  */
 async function combatPhase(anna, ben, read) {
   console.log('Phase 1b: Kampf und Verhaftung');
-  const annaId = await anna.evaluate(() => window.__heatrush.client.playerId);
-  const benId = await ben.evaluate(() => window.__heatrush.client.playerId);
 
   // Ein Schuss mit der Pistole in die Luft: Wer eine tödliche Waffe abfeuert, ist gesucht.
   await anna.bringToFront();
@@ -293,7 +306,7 @@ async function combatPhase(anna, ben, read) {
   await waitFor(async () => ((await selfOf(anna))?.heat ?? 0) >= 3, 'Anna hat Heat 3', 5000);
   check(true, 'Anna hat geschossen und ist gesucht (Heat 3)');
 
-  const gap = await walkTo(anna, benId, 5);
+  const gap = await walkTo(anna, 5);
   check(gap !== null && gap <= 5.5, `Anna steht vor Ben (${gap?.toFixed(1)} m)`);
 
   // Ben zieht den Taser (Slot 2, Ziehen dauert 12 Ticks) und trifft. Ein Fehlschuss leert das
@@ -303,7 +316,7 @@ async function combatPhase(anna, ben, read) {
   await ben.waitForTimeout(800);
   let stunned = false;
   for (let attempt = 0; attempt < 3 && !stunned; attempt++) {
-    await aimAt(ben, annaId, 1.2);
+    await aimAt(ben, 1.2);
     await tap(ben, 'fire');
     const deadline = Date.now() + 1500;
     while (!stunned && Date.now() < deadline) {
@@ -324,15 +337,20 @@ async function combatPhase(anna, ben, read) {
       return { count: combat.feed, lines: combat.visible.feed };
     });
   await waitFor(
-    async () => (await feedOf(ben)).lines.some((line) => line.includes('Anna')),
+    async () => (await feedOf(ben)).lines.length > 0,
     'Ben sieht die Betäubung in der Meldungsliste',
     3000,
   );
   const afterStun = await feedOf(ben);
   check(true, `Ben sieht die Betäubung in der Meldungsliste (${afterStun.lines.join(' | ')})`);
+  // Eine fremde Figur hat keinen Namen auf der Leitung (Prompt 8.2): Die Zeile nennt keinen.
+  check(
+    !afterStun.lines.some((line) => line.includes('Anna')),
+    'Die Meldung zur Betäubung nennt den Namen der Fremden nicht',
+  );
 
-  await walkTo(ben, annaId, 1.4);
-  await aimAt(ben, annaId, 1.1);
+  await walkTo(ben, 1.4);
+  await aimAt(ben, 1.1);
   await hold(ben, 'interact', true);
   await waitFor(
     async () => ((await selfOf(anna))?.status ?? 0) >= PlayerStatus.Cuffed,
@@ -383,9 +401,310 @@ async function combatPhase(anna, ben, read) {
   check(annaView.status === 'playing', 'Anna bleibt verbunden');
 }
 
+/** Bereiche der Objekt-IDs (packages/protocol, Protokoll 3). */
+const isDoorId = (id) => id >= 0xc000 && id < 0xd000;
+const isHideSpotId = (id) => id >= 0xd000 && id < 0xe000;
+const isContainerId = (id) => id >= 0xe000;
+const HidePhase = { None: 0, Hidden: 1, Leaving: 2 };
+const SOUND_STEP = 1;
+const SOUND_DOOR = 4;
+
+const positionOf = (page) => page.evaluate(() => ({ ...window.__heatrush.client.predictedState }));
+const senseOf = (page) => page.evaluate(() => window.__heatrush.getSense());
+const statsOf = (page) => page.evaluate(() => window.__heatrush.getStats());
+const remotesOf = (page) =>
+  page.evaluate(() => {
+    const { client } = window.__heatrush;
+    return client.getRemoteEntities(performance.now()).map((entity) => entity.id);
+  });
+const aim = (page, yaw, pitch = -0.15) =>
+  page.evaluate(([y, p]) => window.__heatrush.aim(y, p), [yaw, pitch]);
+
+/** Läuft geradeaus zum Punkt (x, z), bis der Abstand höchstens stopAt Meter beträgt. */
+async function walkToPoint(page, x, z, stopAt = 0.25, sprint = true) {
+  const deadline = Date.now() + 30_000;
+  await hold(page, 'sprint', sprint);
+  await hold(page, 'moveForward', true);
+  for (;;) {
+    const at = await positionOf(page);
+    const gap = Math.hypot(x - at.x, z - at.z);
+    if (gap <= stopAt) break;
+    if (Date.now() > deadline) {
+      await hold(page, 'moveForward', false);
+      throw new Error(
+        `Zeitüberschreitung: Weg nach ${x}, ${z} endet bei ${at.x.toFixed(2)}, ${at.z.toFixed(2)}`,
+      );
+    }
+    await aim(page, Math.atan2(x - at.x, z - at.z));
+    // Kurz vor dem Ziel langsamer, damit die Figur nicht darüber hinausläuft.
+    if (gap < 2.5) await hold(page, 'sprint', false);
+    await page.waitForTimeout(gap < 1.2 ? 15 : 40);
+  }
+  await hold(page, 'moveForward', false);
+  await hold(page, 'sprint', false);
+  await page.waitForTimeout(350);
+}
+
+/** Wartet, bis ein Ziel der gewünschten Art im Blick und in Reichweite ist, und liefert seine ID. */
+async function targetOf(page, accepts, what) {
+  let target = 0;
+  await waitFor(
+    async () => {
+      target = (await statsOf(page)).target;
+      return accepts(target);
+    },
+    what,
+    5000,
+  );
+  return target;
+}
+
+/**
+ * Fog-of-War über die echte Oberfläche im Blockviertel (M3): Tür, Container, Schleichen,
+ * Versteck, Geräusch statt Figur, Wand, Touch.
+ */
+async function fogPhase(browser) {
+  const errors = [];
+  const contexts = [];
+  const open = async (name, options = {}) => {
+    const context = await browser.newContext({
+      viewport: { width: 640, height: 360 },
+      deviceScaleFactor: 1,
+      ...options,
+    });
+    contexts.push(context);
+    const page = await context.newPage();
+    page.on('pageerror', (error) => errors.push(`${name}: ${error.message}`));
+    page.on('console', (message) => {
+      if (message.type() === 'error') errors.push(`${name}: ${message.text()}`);
+    });
+    await page.goto(`http://127.0.0.1:${CLIENT_PORT}/?name=${name}&side=crew&level=2`);
+    await page.waitForFunction(() => window.__heatrush?.client?.status === 'playing', null, {
+      timeout: 60_000,
+    });
+    return page;
+  };
+
+  const anna = await open('Anna');
+  await anna.waitForFunction(() => window.__heatrush.client.stats.snapshotsReceived > 10);
+  let sense = await senseOf(anna);
+  check(
+    sense.hint === null && !sense.hidden && sense.container === null,
+    'Anna spielt im Blockviertel: kein Hinweis, kein Versteck, keine Liste',
+  );
+
+  // --- Tür: Südtür des Hauses vor dem Crew-Spawn, von der Straße aus.
+  await walkToPoint(anna, -32, -60);
+  await walkToPoint(anna, -32, -53.3, 0.2, false);
+  await aim(anna, 0, -0.1);
+  const door = await targetOf(anna, isDoorId, 'eine Tür ist das Ziel im Blick');
+  sense = await senseOf(anna);
+  check(
+    typeof sense.hint === 'string' && sense.hint.length > 0,
+    `Hinweis an der Tür (${sense.hint})`,
+  );
+  const doorsOpen = sense.doorsOpen;
+  await tap(anna, 'interact');
+  await waitFor(
+    () => anna.evaluate((id) => window.__heatrush.client.getObjects().get(id)?.state === 1, door),
+    'die Tür ist laut Server offen',
+    5000,
+  );
+  sense = await senseOf(anna);
+  check(sense.doorsOpen === doorsOpen + 1, 'Anna hat die Tür geöffnet, die Szene zeigt sie offen');
+  check(sense.tones[SOUND_DOOR] >= 1, 'die eigene Tür macht einen Ton');
+  await anna.waitForTimeout(800);
+
+  // --- Container: durch die Tür ins Haus, dann nach Westen zur Kasse.
+  await walkToPoint(anna, -32, -49.6, 0.25, false);
+  await walkToPoint(anna, -41.6, -49.8, 0.25, false);
+  await aim(anna, Math.PI, -0.35);
+  const container = await targetOf(anna, isContainerId, 'ein Container ist das Ziel im Blick');
+  sense = await senseOf(anna);
+  const known = await anna.evaluate((id) => window.__heatrush.client.getContents(id), container);
+  check(
+    sense.container === null && known === undefined,
+    'vor dem Öffnen kennt der Client den Inhalt des Containers nicht',
+  );
+  await hold(anna, 'interact', true);
+  await waitFor(
+    async () => {
+      const progress = (await senseOf(anna)).progress;
+      return progress !== null && progress > 0 && progress < 1;
+    },
+    'der Fortschrittsring läuft',
+    3000,
+  );
+  check(true, 'der Fortschrittsring läuft, solange Anna die Taste hält');
+  await waitFor(
+    async () => (await senseOf(anna)).container !== null,
+    'die Liste des Inhalts erscheint',
+    6000,
+  );
+  await hold(anna, 'interact', false);
+  sense = await senseOf(anna);
+  check(
+    Array.isArray(sense.container),
+    `nach dem Öffnen steht der Inhalt in der Liste (${sense.container.length} Einträge)`,
+  );
+
+  // --- Schleichen: unter 2 m/s macht der Server keine Schritte.
+  await aim(anna, Math.PI / 2);
+  const sneakFrom = await positionOf(anna);
+  await hold(anna, 'sneak', true);
+  await hold(anna, 'moveForward', true);
+  await anna.waitForTimeout(1500);
+  const sneakTo = await positionOf(anna);
+  const sneaking = (await senseOf(anna)).sneaking;
+  await hold(anna, 'moveForward', false);
+  await hold(anna, 'sneak', false);
+  const sneakSpeed = Math.hypot(sneakTo.vx, sneakTo.vz);
+  check(
+    sneaking && sneakSpeed > 1.5 && sneakSpeed <= 2.0,
+    `Anna schleicht mit ${sneakSpeed.toFixed(2)} m/s (höchstens 2 m/s)`,
+  );
+  check(
+    Math.hypot(sneakTo.x - sneakFrom.x, sneakTo.z - sneakFrom.z) > 1,
+    'Anna kommt beim Schleichen voran',
+  );
+
+  // --- Versteck: zurück auf die Straße und zur Kiste hinter der Sichtschutzwand.
+  await walkToPoint(anna, -32, -49.6, 0.3, false);
+  await walkToPoint(anna, -32, -58);
+  await walkToPoint(anna, -68, -58);
+  await walkToPoint(anna, -68, -20.1);
+  await walkToPoint(anna, -60.45, -20.1, 0.2, false);
+  await aim(anna, Math.PI / 2, -0.2);
+  const spot = await targetOf(anna, isHideSpotId, 'ein Versteck ist das Ziel im Blick');
+  // Cara steigt erst jetzt ein: Sie steht am Crew-Spawn, rund 40 m entfernt und ohne Sicht.
+  const cara = await open('Cara');
+  await hold(anna, 'interact', true);
+  await waitFor(
+    async () => (await selfOf(anna))?.hidePhase === HidePhase.Hidden,
+    'Anna sitzt im Versteck',
+    6000,
+  );
+  await hold(anna, 'interact', false);
+  const hiddenSelf = await selfOf(anna);
+  sense = await senseOf(anna);
+  check(
+    hiddenSelf.hideSpot === spot && sense.hidden,
+    'Anna sitzt im Versteck und sieht durch den Sehschlitz',
+  );
+  const slitView = await statsOf(anna);
+  await aim(anna, 0, 1);
+  await anna.waitForTimeout(250);
+  const clamped = await statsOf(anna);
+  check(
+    Math.abs(clamped.yaw - slitView.yaw) <= 1.1 && Math.abs(clamped.pitch) <= 0.3,
+    'der Blick bleibt im Kegel des Sehschlitzes',
+  );
+  if (screenshotPath) {
+    const hideShot = screenshotPath.replace(/(\.png)?$/, '-versteck.png');
+    await anna.bringToFront();
+    await anna.screenshot({ path: hideShot });
+    console.log(`  Bildschirmfoto Versteck: ${hideShot}`);
+  }
+
+  // --- Geräusch statt Figur: Cara rennt die Straße hinauf, außerhalb des Schlitzes.
+  const stepTones = sense.tones[SOUND_STEP];
+  await hold(cara, 'sprint', true);
+  await hold(cara, 'moveForward', true);
+  let heard = [];
+  let seenWhileHidden = 0;
+  for (let i = 0; i < 80 && heard.length === 0; i++) {
+    const at = await positionOf(cara);
+    if (at.z > -24) break;
+    await aim(cara, Math.atan2(-66 - at.x, -18 - at.z));
+    await anna.waitForTimeout(100);
+    heard = (await senseOf(anna)).sounds;
+    seenWhileHidden = Math.max(seenWhileHidden, (await remotesOf(anna)).length);
+  }
+  await hold(cara, 'moveForward', false);
+  await hold(cara, 'sprint', false);
+  sense = await senseOf(anna);
+  check(
+    heard.length > 0 && heard.every((mark) => mark.kind === SOUND_STEP),
+    'Anna hört Caras Schritte: Der Geräusch-Ring zeigt sie an',
+  );
+  check(
+    heard.every((mark) => Number.isInteger(mark.sector) && mark.sector >= 0 && mark.sector < 16),
+    `das Geräusch nennt nur einen Sektor und eine Stufe (Sektor ${heard[0].sector}, Stufe ${heard[0].range})`,
+  );
+  check(sense.tones[SOUND_STEP] > stepTones, 'zum Geräusch spielt ein Ton');
+  check(
+    seenWhileHidden === 0,
+    'Cara wird Anna dabei nicht übertragen (keine Figur ohne Sichtlinie)',
+  );
+
+  // --- Verlassen: neuer Druck auf "interagieren".
+  await hold(anna, 'interact', true);
+  await waitFor(
+    async () => (await selfOf(anna))?.hidePhase !== HidePhase.Hidden,
+    'Anna verlässt das Versteck',
+    4000,
+  );
+  await hold(anna, 'interact', false);
+  await waitFor(
+    async () => (await selfOf(anna))?.hidePhase === HidePhase.None,
+    'Anna steht wieder draußen',
+    4000,
+  );
+  check(true, 'Anna hat das Versteck verlassen und steht am Ausgang');
+  await anna.waitForTimeout(700);
+  check(
+    (await remotesOf(anna)).length === 0,
+    'hinter der Sichtschutzwand kommt Cara weiter nicht an',
+  );
+  // Um die Wand herum: Jetzt liegt die Straße frei.
+  await walkToPoint(anna, -68, -20.5, 0.3, false);
+  await aim(anna, Math.PI - 0.15, -0.05);
+  let seen = [];
+  await waitFor(
+    async () => {
+      seen = await remotesOf(anna);
+      return seen.length === 1;
+    },
+    'Anna sieht Cara mit freier Sicht',
+    5000,
+  );
+  check(seen[0] >= 256, 'mit freier Sicht erscheint Cara, unter einem Handle und ohne Namen');
+  check((await senseOf(anna)).figures === 1, 'die Szene zeigt genau eine fremde Figur');
+
+  // --- Touch (Emulation): Schleich-Ring im Stick und Knopf zum Interagieren.
+  const finn = await open('Finn', {
+    viewport: { width: 740, height: 360 },
+    hasTouch: true,
+    isMobile: true,
+  });
+  await finn.waitForTimeout(800);
+  const touchUi = await finn.evaluate(() => ({
+    touch: window.document.body.classList.contains('touch'),
+    ring: window.document.querySelector('.touch-sneak-ring') !== null,
+    interact: window.document.querySelector('.touch-interact') !== null,
+  }));
+  check(
+    touchUi.touch && touchUi.ring && touchUi.interact,
+    'Touch-Bedienung zeigt den Schleich-Ring im Stick und den Knopf zum Interagieren',
+  );
+
+  for (const [name, page] of [
+    ['Anna', anna],
+    ['Cara', cara],
+  ]) {
+    const status = await page.evaluate(() => window.__heatrush.client.status);
+    check(status === 'playing', `${name} ist bis zum Ende verbunden (kein Rauswurf)`);
+  }
+  check(
+    errors.length === 0,
+    `keine Fehler in der Browser-Konsole${errors.length ? `: ${errors.join(' | ')}` : ''}`,
+  );
+  for (const context of contexts) await context.close();
+}
+
 async function main() {
   let api = startServer('api', 'api');
-  startServer('game', 'game-server');
+  let game = startServer('game', 'game-server');
   start(
     'client',
     'pnpm',
@@ -486,13 +805,22 @@ async function main() {
   await ben.waitForFunction(
     () => window.__heatrush.client.getRemoteEntities(performance.now()).length === 1,
   );
+  // Fremde haben seit Protokoll 3 kein Namensschild: Namen gibt es nur im eigenen Team.
   const annaView = await read(anna);
-  check(annaView.remotes[0].name === 'Ben', 'Anna sieht Ben mit Namen');
+  check(
+    annaView.remotes.length === 1 && !annaView.remotes[0].name,
+    'Anna sieht Ben, aber nicht seinen Namen',
+  );
 
   const benView = await read(ben);
   check(
-    benView.remotes.length === 1 && benView.remotes[0].name === 'Anna',
-    'Ben sieht Anna mit Namen',
+    benView.remotes.length === 1 && !benView.remotes[0].name,
+    'Ben sieht Anna, aber nicht ihren Namen',
+  );
+  // Das Handle vergibt der Server pro Betrachter (256 bis 49151), nie die Shard-ID der Figur.
+  check(
+    annaView.remotes[0].id >= 256 && benView.remotes[0].id >= 256,
+    'Fremde Figuren tragen ein Handle, keine feste ID',
   );
   const seen = benView.remotes[0];
   const offset = Math.hypot(seen.x - annaView.position.x, seen.z - annaView.position.z);
@@ -504,11 +832,14 @@ async function main() {
   );
   check(apart > 25, `Crew und Polizei starten getrennt (Abstand ${apart.toFixed(1)} m)`);
 
-  // Seiten (Protokoll Version 2): 0 = Crew, 1 = Polizei. Bit 7 im Aussehen zeigt die Polizei.
+  // Seiten: Die eigene steht im Welcome (0 = Crew, 1 = Polizei). Bei Fremden ist die Seite kein
+  // Datenfeld mehr (Protokoll 3): Man erkennt sie am Outfit, Uniformen sind die Outfits ab 32.
+  // Das Outfit steht in den Bits 3 bis 8 des Aussehens.
+  const isPolice = (look) => ((look >> 3) & 0x3f) >= 32;
   check(annaView.faction === 0, 'Anna spielt als Crew (Standard)');
   check(benView.faction === 1, 'Ben spielt als Polizei (?side=police)');
-  check((annaView.remotes[0].look & 0x80) !== 0, 'Anna sieht Ben als Polizisten');
-  check((seen.look & 0x80) === 0, 'Ben sieht Anna als Crew');
+  check(isPolice(annaView.remotes[0].look), 'Anna sieht Ben in Uniform');
+  check(!isPolice(seen.look), 'Ben sieht Anna ohne Uniform');
   check(
     annaView.self?.health === 100 && annaView.self?.status === 0,
     'Anna kennt ihren eigenen Zustand vom Server (Leben 100, lebt)',
@@ -576,6 +907,16 @@ async function main() {
     `keine Fehler in der Browser-Konsole${discordErrors.length ? `: ${discordErrors.join(' | ')}` : ''}`,
   );
   await context.close();
+
+  console.log('Phase 3: Fog-of-War im Blockviertel (Worker)');
+  await stop(api);
+  await stop(game);
+  await Promise.all([waitForPort(API_PORT, false), waitForPort(GAME_PORT, false)]);
+  api = startServer('api-dev', 'api');
+  // Der Server wartet beim Start auf den Sichtbarkeits-Worker: Der Port öffnet erst danach.
+  game = startServer('game-blockviertel', 'game-server', [], { LEVEL_ID: '2', VIS_WORKER: 'on' });
+  await Promise.all([waitForPort(API_PORT), waitForPort(GAME_PORT, true, 60_000)]);
+  await fogPhase(browser);
   await browser.close();
 }
 

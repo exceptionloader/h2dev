@@ -1,0 +1,21 @@
+{
+  "name": "@heatrush/pvs-bake",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "scripts": {
+    "bake": "tsx src/main.ts",
+    "typecheck": "tsc --noEmit -p tsconfig.json"
+  },
+  "dependencies": {
+    "@heatrush/content": "workspace:*",
+    "@heatrush/sim": "workspace:*"
+  },
+  "devDependencies": {
+    "@heatrush/protocol": "workspace:*",
+    "tsx": "^4.19.2"
+  }
+}

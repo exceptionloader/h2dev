@@ -1,5 +1,6 @@
 /**
- * Alle Nachrichten zwischen Client und Server (Protokoll Version 2, siehe docs/design/M2.md).
+ * Alle Nachrichten zwischen Client und Server (Protokoll Version 3, siehe docs/design/M3.md).
+ * Der Snapshot steht in snapshot.ts.
  *
  * Wichtig für den Anti-Cheat: Es gibt eine feste, kleine Liste von Nachrichtentypen.
  * Der Client kann nur EINGABEN und WÜNSCHE (Aktionen) senden. Es existiert keine Nachricht, mit
@@ -9,40 +10,49 @@
 import { ByteReader, ByteWriter, ProtocolError } from './codec';
 import {
   BUTTON_MASK,
-  ENTITY_FLAG_MASK,
-  ENTITY_PITCH_MAX,
   EventType,
+  ID_SELF,
   MAX_CLIENT_MESSAGE_BYTES,
+  MAX_CONTENTS_ITEMS,
+  MAX_EVENTS_BYTES,
   MAX_EVENTS_PER_MESSAGE,
-  MAX_HEAT,
   MAX_NAME_CHARS,
-  MAX_SNAPSHOT_ENTITIES,
   MAX_TICKET_BYTES,
   MOVE_AXIS_MAX,
   PITCH_LIMIT,
-  SELF_FLAG_MASK,
-  STATE_FLAG_MASK,
+  SOUND_SECTORS,
+  SOUND_VOLUME_MAX,
   WEAPON_SLOTS,
   isActionCode,
   isActionKind,
   isArrestKind,
+  isContainerId,
+  isEntityId,
   isFaction,
+  isFeedKind,
   isHitZone,
   isInputDevice,
   isKickReason,
-  isPlayerStatus,
   isShotImpact,
-  isValidLook,
+  isSoundKind,
+  isSoundRange,
+  isTargetId,
+  isTeamSlot,
+  isValidEnv,
   type ActionCode,
   type ActionKind,
   type ArrestKind,
   type Faction,
+  type FeedKind,
   type HitZone,
   type InputDevice,
   type KickReason,
-  type PlayerStatus,
   type ShotImpact,
+  type SoundKind,
+  type SoundRange,
 } from './constants';
+import { SNAPSHOT_OP, decodeSnapshot, encodeSnapshot, type SnapshotMessage } from './snapshot';
+import { CHARACTER_STATE_BYTES, readState, writeState, type CharacterState } from './state';
 
 export const ClientOp = {
   Hello: 0x01,
@@ -52,26 +62,12 @@ export const ClientOp = {
 
 export const ServerOp = {
   Welcome: 0x81,
-  Snapshot: 0x82,
+  Snapshot: SNAPSHOT_OP,
   PlayerInfo: 0x83,
   Kick: 0x84,
   Events: 0x85,
   ActionResult: 0x86,
 } as const;
-
-/** Autoritativer Bewegungszustand einer Spielfigur. Alle Werte sind exakt als float32 darstellbar. */
-export interface CharacterState {
-  /** Position der Füße in Metern. */
-  x: number;
-  y: number;
-  z: number;
-  /** Geschwindigkeit in m/s. */
-  vx: number;
-  vy: number;
-  vz: number;
-  /** Bitmaske aus StateFlag. */
-  flags: number;
-}
 
 // ---------------------------------------------------------------------------
 // Client -> Server
@@ -112,7 +108,11 @@ export interface InputMessage {
   buttons: number;
   /** Gewählter Waffen-Slot, 0 bis WEAPON_SLOTS - 1. */
   slot: number;
-  /** Entität für "interagieren" (0 = keine). Ob sie erreichbar ist, prüft allein der Server. */
+  /**
+   * Ziel für "interagieren": 0 = keins, sonst ein Handle, ein Team-Platz oder die ID eines
+   * Welt-Objekts (siehe isTargetId). Der Server löst nur IDs auf, die er genau diesem Client
+   * übertragen hat. Ob das Ziel erreichbar ist, prüft allein der Server.
+   */
   target: number;
 }
 
@@ -220,6 +220,7 @@ export function decodeClientMessage(bytes: Uint8Array): ClientMessage {
         throw new ProtocolError('Pitch außerhalb des Bereichs');
       if ((buttons & ~BUTTON_MASK) !== 0) throw new ProtocolError('Unbekannte Tasten-Bits');
       if (slot >= WEAPON_SLOTS) throw new ProtocolError('Unbekannter Waffen-Slot');
+      if (!isTargetId(target)) throw new ProtocolError('Ziel im reservierten Bereich');
       return {
         type: 'input',
         tick,
@@ -257,7 +258,10 @@ export function decodeClientMessage(bytes: Uint8Array): ClientMessage {
 export interface WelcomeMessage {
   type: 'welcome';
   protocolVersion: number;
-  /** Shard-interne ID. Die Discord-ID anderer Spieler wird nie übertragen. */
+  /**
+   * Shard-interne ID der eigenen Figur. Nur der Spieler selbst erfährt sie. Die Shard-ID eines
+   * Fremden verlässt den Server nie: Andere Figuren haben Handles oder Team-Plätze.
+   */
   playerId: number;
   tickRate: number;
   serverTick: number;
@@ -268,68 +272,14 @@ export interface WelcomeMessage {
   faction: Faction;
   /** true: Die Verbindung hat eine Figur übernommen, die schon in der Welt stand (Reconnect). */
   resumed: boolean;
+  /** Wetter und Tageszeit des Shards (siehe packEnv). Der Client braucht sie für den Dunst. */
+  env: number;
   state: CharacterState;
 }
 
 /**
- * Eigener Zustand im Snapshot. Nur der Spieler selbst bekommt diese Werte. Lebenspunkte,
- * Munition, Heat und Feuerstoß-Zähler anderer Spieler werden nie übertragen.
- */
-export interface SelfState {
-  /** Autoritativer Bewegungszustand nach dem Tick des Snapshots. */
-  state: CharacterState;
-  health: number;
-  status: PlayerStatus;
-  /** Verbleibende Ticks des Status (0, wenn unbegrenzt). */
-  statusTicks: number;
-  /** Fahndungsstufe 0 bis MAX_HEAT. */
-  heat: number;
-  /** Waffen-Slot, den der Server gerade als gewählt führt. */
-  slot: number;
-  /** Munition im Magazin und in Reserve für den gewählten Slot. */
-  ammo: number;
-  reserve: number;
-  /** Schuss-Zähler im laufenden Feuerstoß (bestimmt den Rückstoß). */
-  burst: number;
-  /** Bitmaske aus SelfFlag. */
-  flags: number;
-}
-
-/** Was andere von einer Spielfigur sehen: nur, was für die Darstellung nötig ist. */
-export interface PlayerEntity {
-  id: number;
-  x: number;
-  y: number;
-  z: number;
-  yaw: number;
-  /** Blick vertikal in ±ENTITY_PITCH_MAX Schritten (siehe packEntityPitch). */
-  pitch: number;
-  /** Bitmaske aus EntityFlag. */
-  flags: number;
-  status: PlayerStatus;
-  /** Sichtbarer Waffen-Slot und Seite (siehe packLook). */
-  look: number;
-}
-
-export interface SnapshotMessage {
-  type: 'snapshot';
-  /** Server-Tick, zu dem dieser Zustand gehört. Alle Eingaben bis zu diesem Tick sind verarbeitet. */
-  tick: number;
-  /**
-   * Vorlauf der Eingaben dieses Clients in Ticks: neueste empfangene Eingabe minus aktueller
-   * Server-Tick. Negativ heißt, die Eingaben kommen zu spät an. LEAD_UNKNOWN, solange der
-   * Server noch keine Eingabe erhalten hat. Der Client regelt damit sein Simulationstempo.
-   */
-  lead: number;
-  /** Autoritativer Zustand der eigenen Spielfigur nach diesem Tick. */
-  self: SelfState;
-  /** Andere Spielfiguren, die dieser Client sehen darf. */
-  entities: PlayerEntity[];
-}
-
-/**
- * Stammdaten eines anderen Spielers. Bewusst ohne die Seite: Wer Polizist ist, erkennt man nur
- * an dem, was man sieht (Uniform-Bit in PlayerEntity.look), nie an einem eigenen Datenfeld.
+ * Name eines Teammitglieds. id ist sein fester Team-Platz (1..15). Fremde haben keinen Namen
+ * auf der Leitung (Prompt 8.2), und die Seite ist nie ein Datenfeld.
  */
 export interface PlayerInfoMessage {
   type: 'playerInfo';
@@ -342,7 +292,12 @@ export interface KickMessage {
   reason: KickReason;
 }
 
-/** Ein Schuss. Für den Schützen selbst ist e* der echte Einschlag. */
+/**
+ * Ein Schuss. Für den Schützen selbst ist e* der echte Einschlag. shooter ist ein Handle oder
+ * Team-Platz des Empfängers, ID_SELF steht für seine eigene Figur. Wem das Opfer nicht
+ * übertragen wird, der bekommt als Ende den Einschlag in der Welt dahinter (impact nie
+ * Character).
+ */
 export interface ShotEvent {
   type: typeof EventType.Shot;
   shooter: number;
@@ -358,7 +313,7 @@ export interface ShotEvent {
   impact: ShotImpact;
 }
 
-/** Geht nur an den Schützen. */
+/** Geht nur an den Schützen, und nur, wenn ihm das Opfer übertragen wird. */
 export interface HitConfirmEvent {
   type: typeof EventType.HitConfirm;
   zone: HitZone;
@@ -388,14 +343,52 @@ export interface StunnedEvent {
   victim: number;
 }
 
+/**
+ * Ein Geräusch, dessen Quelle dem Hörer nicht übertragen wird. Nennt nur einen Sektor und eine
+ * grobe Entfernung, nie eine Koordinate und nie die Quelle.
+ */
+export interface SoundEvent {
+  type: typeof EventType.Sound;
+  kind: SoundKind;
+  /** Richtung zur Quelle in 22,5°-Schritten (0 = Norden/+Z, im Uhrzeigersinn). */
+  sector: number;
+  range: SoundRange;
+  /** 1 leise bis SOUND_VOLUME_MAX laut. */
+  volume: number;
+}
+
+/** Inhalt eines Containers. Geht nur an den Spieler, der ihn geöffnet hat. */
+export interface ContentsEvent {
+  type: typeof EventType.Contents;
+  object: number;
+  /** Höchstens MAX_CONTENTS_ITEMS Einträge (ITEMS in packages/content). */
+  items: number[];
+}
+
+/** Meldung an Beteiligte und ihr Team: Spielnamen, kein Ort. */
+export interface FeedEvent {
+  type: typeof EventType.Feed;
+  kind: FeedKind;
+  actor: string;
+  subject: string;
+}
+
 export type ServerEvent =
-  ShotEvent | HitConfirmEvent | DamageEvent | DiedEvent | ArrestedEvent | StunnedEvent;
+  | ShotEvent
+  | HitConfirmEvent
+  | DamageEvent
+  | DiedEvent
+  | ArrestedEvent
+  | StunnedEvent
+  | SoundEvent
+  | ContentsEvent
+  | FeedEvent;
 
 export interface EventsMessage {
   type: 'events';
   /** Server-Tick, in dem die Ereignisse passiert sind. */
   tick: number;
-  /** Höchstens MAX_EVENTS_PER_MESSAGE, ältere zuerst. */
+  /** Höchstens MAX_EVENTS_PER_MESSAGE und zusammen höchstens MAX_EVENTS_BYTES, ältere zuerst. */
   events: ServerEvent[];
 }
 
@@ -415,34 +408,10 @@ export type ServerMessage =
   | EventsMessage
   | ActionResultMessage;
 
-const CHARACTER_STATE_BYTES = 25;
-const SELF_STATE_BYTES = CHARACTER_STATE_BYTES + 11;
-const PLAYER_ENTITY_BYTES = 20;
-/** Größtes Ereignis (Shot) samt Typ-Byte. */
-const MAX_EVENT_BYTES = 29;
-
-function writeState(writer: ByteWriter, state: CharacterState): void {
-  writer
-    .f32(state.x)
-    .f32(state.y)
-    .f32(state.z)
-    .f32(state.vx)
-    .f32(state.vy)
-    .f32(state.vz)
-    .u8(state.flags);
-}
-
-function readState(reader: ByteReader): CharacterState {
-  const x = reader.f32();
-  const y = reader.f32();
-  const z = reader.f32();
-  const vx = reader.f32();
-  const vy = reader.f32();
-  const vz = reader.f32();
-  const flags = reader.u8();
-  if ((flags & ~STATE_FLAG_MASK) !== 0) throw new ProtocolError('Unbekannte Zustands-Flags');
-  return { x, y, z, vx, vy, vz, flags };
-}
+/** Opcode, Tick und Anzahl eines Events-Pakets. */
+export const EVENTS_HEADER_BYTES = 6;
+const NAME_MAX_BYTES = MAX_NAME_CHARS * 4;
+const textEncoder = new TextEncoder();
 
 function readFlag(reader: ByteReader, name: string): boolean {
   const value = reader.u8();
@@ -456,74 +425,87 @@ function readFaction(reader: ByteReader): Faction {
   return faction;
 }
 
-function readStatus(reader: ByteReader): PlayerStatus {
-  const status = reader.u8();
-  if (!isPlayerStatus(status)) throw new ProtocolError('Unbekannter Status');
-  return status;
+/** Entität in einem Ereignis: die eigene Figur des Empfängers, ein Team-Platz oder ein Handle. */
+function isEventEntity(id: number): boolean {
+  return id === ID_SELF || isEntityId(id);
 }
 
-function writeSelf(writer: ByteWriter, self: SelfState): void {
-  writeState(writer, self.state);
-  writer
-    .u8(self.health)
-    .u8(self.status)
-    .u16(self.statusTicks)
-    .u8(self.heat)
-    .u8(self.slot)
-    .u8(self.ammo)
-    .u16(self.reserve)
-    .u8(self.burst)
-    .u8(self.flags);
-}
-
-function readSelf(reader: ByteReader): SelfState {
-  const state = readState(reader);
-  const health = reader.u8();
-  const status = readStatus(reader);
-  const statusTicks = reader.u16();
-  const heat = reader.u8();
-  const slot = reader.u8();
-  const ammo = reader.u8();
-  const reserve = reader.u16();
-  const burst = reader.u8();
-  const flags = reader.u8();
-  if (heat > MAX_HEAT) throw new ProtocolError('Heat außerhalb des Bereichs');
-  if (slot >= WEAPON_SLOTS) throw new ProtocolError('Unbekannter Waffen-Slot');
-  if ((flags & ~SELF_FLAG_MASK) !== 0)
-    throw new ProtocolError('Unbekannte Flags im eigenen Zustand');
-  return { state, health, status, statusTicks, heat, slot, ammo, reserve, burst, flags };
-}
-
-function writeEntity(writer: ByteWriter, entity: PlayerEntity): void {
-  writer
-    .u16(entity.id)
-    .f32(entity.x)
-    .f32(entity.y)
-    .f32(entity.z)
-    .u16(entity.yaw)
-    .i8(entity.pitch)
-    .u8(entity.flags)
-    .u8(entity.status)
-    .u8(entity.look);
-}
-
-function readEntity(reader: ByteReader): PlayerEntity {
+function readEventEntity(reader: ByteReader): number {
   const id = reader.u16();
-  const x = reader.f32();
-  const y = reader.f32();
-  const z = reader.f32();
-  const yaw = reader.u16();
-  const pitch = reader.i8();
-  const flags = reader.u8();
-  const status = readStatus(reader);
-  const look = reader.u8();
-  if (pitch < -ENTITY_PITCH_MAX) throw new ProtocolError('Pitch außerhalb des Bereichs');
-  if ((flags & ~ENTITY_FLAG_MASK) !== 0) throw new ProtocolError('Unbekannte Entitäts-Flags');
-  if (!isValidLook(look)) throw new ProtocolError('Ungültiges Aussehen');
-  return { id, x, y, z, yaw, pitch, flags, status, look };
+  if (!isEventEntity(id)) throw new ProtocolError('Ungültige Entität in einem Ereignis');
+  return id;
+}
+
+/** Bytes eines Ereignisses samt Typ-Byte. Der Server plant damit sein Budget pro Tick. */
+export function eventSize(event: ServerEvent): number {
+  switch (event.type) {
+    case EventType.Shot:
+      return 29;
+    case EventType.HitConfirm:
+      return 3;
+    case EventType.Damage:
+      return 4;
+    case EventType.Died:
+      return 3;
+    case EventType.Arrested:
+      return 4;
+    case EventType.Stunned:
+      return 3;
+    case EventType.Sound:
+      return 5;
+    case EventType.Contents:
+      return 4 + event.items.length * 2;
+    case EventType.Feed:
+      return 6 + textEncoder.encode(event.actor).length + textEncoder.encode(event.subject).length;
+  }
+}
+
+function checkEvent(event: ServerEvent): void {
+  switch (event.type) {
+    case EventType.Shot:
+      if (!isEventEntity(event.shooter)) throw new ProtocolError('Ungültiger Schütze');
+      if (!isShotImpact(event.impact)) throw new ProtocolError('Unbekannte Einschlag-Art');
+      break;
+    case EventType.HitConfirm:
+      if (!isHitZone(event.zone)) throw new ProtocolError('Unbekannte Trefferzone');
+      break;
+    case EventType.Damage:
+      break;
+    case EventType.Died:
+    case EventType.Stunned:
+      if (!isEventEntity(event.victim)) throw new ProtocolError('Ungültiges Opfer');
+      break;
+    case EventType.Arrested:
+      if (!isEventEntity(event.suspect)) throw new ProtocolError('Ungültiger Verdächtiger');
+      if (!isArrestKind(event.kind)) throw new ProtocolError('Unbekannte Art der Verhaftung');
+      break;
+    case EventType.Sound:
+      if (!isSoundKind(event.kind)) throw new ProtocolError('Unbekannte Art eines Geräuschs');
+      if (!Number.isInteger(event.sector) || event.sector < 0 || event.sector >= SOUND_SECTORS) {
+        throw new ProtocolError('Sektor außerhalb des Bereichs');
+      }
+      if (!isSoundRange(event.range)) throw new ProtocolError('Unbekannte Entfernungsstufe');
+      if (!Number.isInteger(event.volume) || event.volume < 1 || event.volume > SOUND_VOLUME_MAX) {
+        throw new ProtocolError('Lautstärke außerhalb des Bereichs');
+      }
+      break;
+    case EventType.Contents:
+      if (!isContainerId(event.object)) throw new ProtocolError('Inhalt ohne Container');
+      if (event.items.length > MAX_CONTENTS_ITEMS) throw new ProtocolError('Zu viele Einträge');
+      for (const item of event.items) {
+        if (!Number.isInteger(item) || item < 1 || item > 0xffff) {
+          throw new ProtocolError('Ungültiger Gegenstand');
+        }
+      }
+      break;
+    case EventType.Feed:
+      if (!isFeedKind(event.kind)) throw new ProtocolError('Unbekannte Art einer Meldung');
+      break;
+  }
 }
 
 function writeEvent(writer: ByteWriter, event: ServerEvent): void {
+  checkEvent(event);
   writer.u8(event.type);
   switch (event.type) {
     case EventType.Shot:
@@ -553,11 +535,25 @@ function writeEvent(writer: ByteWriter, event: ServerEvent): void {
     case EventType.Stunned:
       writer.u16(event.victim);
       break;
+    case EventType.Sound:
+      writer.u8(event.kind).u8(event.sector).u8(event.range).u8(event.volume);
+      break;
+    case EventType.Contents:
+      writer.u16(event.object).u8(event.items.length);
+      for (const item of event.items) writer.u16(item);
+      break;
+    case EventType.Feed:
+      writer
+        .u8(event.kind)
+        .string(event.actor, NAME_MAX_BYTES)
+        .string(event.subject, NAME_MAX_BYTES);
+      break;
   }
 }
 
 function readEvent(reader: ByteReader): ServerEvent {
   const type = reader.u8();
+  let event: ServerEvent;
   switch (type) {
     case EventType.Shot: {
       const shooter = reader.u16();
@@ -568,40 +564,75 @@ function readEvent(reader: ByteReader): ServerEvent {
       const ex = reader.f32();
       const ey = reader.f32();
       const ez = reader.f32();
-      const impact = reader.u8();
-      if (!isShotImpact(impact)) throw new ProtocolError('Unbekannte Einschlag-Art');
-      return { type: EventType.Shot, shooter, weapon, ox, oy, oz, ex, ey, ez, impact };
+      const impact = reader.u8() as ShotImpact;
+      event = { type, shooter, weapon, ox, oy, oz, ex, ey, ez, impact };
+      break;
     }
     case EventType.HitConfirm: {
-      const zone = reader.u8();
+      const zone = reader.u8() as HitZone;
       const lethal = readFlag(reader, 'lethal');
-      if (!isHitZone(zone)) throw new ProtocolError('Unbekannte Trefferzone');
-      return { type: EventType.HitConfirm, zone, lethal };
+      event = { type, zone, lethal };
+      break;
     }
     case EventType.Damage: {
       const amount = reader.u8();
       const fromYaw = reader.u16();
-      return { type: EventType.Damage, amount, fromYaw };
+      event = { type, amount, fromYaw };
+      break;
     }
     case EventType.Died:
-      return { type: EventType.Died, victim: reader.u16() };
+      event = { type, victim: readEventEntity(reader) };
+      break;
     case EventType.Arrested: {
       const suspect = reader.u16();
-      const kind = reader.u8();
-      if (!isArrestKind(kind)) throw new ProtocolError('Unbekannte Art der Verhaftung');
-      return { type: EventType.Arrested, suspect, kind };
+      const kind = reader.u8() as ArrestKind;
+      event = { type, suspect, kind };
+      break;
     }
     case EventType.Stunned:
-      return { type: EventType.Stunned, victim: reader.u16() };
+      event = { type, victim: readEventEntity(reader) };
+      break;
+    case EventType.Sound: {
+      const kind = reader.u8() as SoundKind;
+      const sector = reader.u8();
+      const range = reader.u8() as SoundRange;
+      const volume = reader.u8();
+      event = { type, kind, sector, range, volume };
+      break;
+    }
+    case EventType.Contents: {
+      const object = reader.u16();
+      const count = reader.u8();
+      if (count > MAX_CONTENTS_ITEMS) throw new ProtocolError('Zu viele Einträge');
+      const items: number[] = [];
+      for (let i = 0; i < count; i++) items.push(reader.u16());
+      event = { type, object, items };
+      break;
+    }
+    case EventType.Feed: {
+      const kind = reader.u8() as FeedKind;
+      const actor = reader.string(NAME_MAX_BYTES);
+      const subject = reader.string(NAME_MAX_BYTES);
+      event = { type, kind, actor, subject };
+      break;
+    }
     default:
       throw new ProtocolError(`Unbekannter Ereignistyp ${type}`);
   }
+  checkEvent(event);
+  return event;
 }
 
+/**
+ * Kodiert eine Server-Nachricht. Wirft ProtocolError bei Werten, die der Decoder ablehnen
+ * würde, und bei Paketen über ihrer Grenze (Snapshot, Events): Der Server hält sein Budget
+ * selbst ein, ein Verstoß ist ein Fehler im Server und soll im Test auffallen.
+ */
 export function encodeServerMessage(message: ServerMessage): Uint8Array {
   switch (message.type) {
     case 'welcome': {
-      const writer = new ByteWriter(16 + CHARACTER_STATE_BYTES);
+      if (!isValidEnv(message.env)) throw new ProtocolError('Ungültige Umgebung');
+      const writer = new ByteWriter(17 + CHARACTER_STATE_BYTES);
       writer
         .u8(ServerOp.Welcome)
         .u16(message.protocolVersion)
@@ -611,29 +642,17 @@ export function encodeServerMessage(message: ServerMessage): Uint8Array {
         .u16(message.levelId)
         .u16(message.yaw)
         .u8(message.faction)
-        .u8(message.resumed ? 1 : 0);
+        .u8(message.resumed ? 1 : 0)
+        .u8(message.env);
       writeState(writer, message.state);
       return writer.finish();
     }
-    case 'snapshot': {
-      if (message.entities.length > MAX_SNAPSHOT_ENTITIES) {
-        throw new ProtocolError('Zu viele Entitäten im Snapshot');
-      }
-      const writer = new ByteWriter(
-        7 + SELF_STATE_BYTES + message.entities.length * PLAYER_ENTITY_BYTES,
-      );
-      writer.u8(ServerOp.Snapshot).u32(message.tick).i8(message.lead);
-      writeSelf(writer, message.self);
-      writer.u8(message.entities.length);
-      for (const entity of message.entities) writeEntity(writer, entity);
-      return writer.finish();
-    }
+    case 'snapshot':
+      return encodeSnapshot(message);
     case 'playerInfo': {
+      if (!isTeamSlot(message.id)) throw new ProtocolError('Name nur für einen Team-Platz');
       const writer = new ByteWriter(16 + message.name.length * 4);
-      writer
-        .u8(ServerOp.PlayerInfo)
-        .u16(message.id)
-        .string(message.name, MAX_NAME_CHARS * 4);
+      writer.u8(ServerOp.PlayerInfo).u16(message.id).string(message.name, NAME_MAX_BYTES);
       return writer.finish();
     }
     case 'kick':
@@ -642,9 +661,10 @@ export function encodeServerMessage(message: ServerMessage): Uint8Array {
       if (message.events.length > MAX_EVENTS_PER_MESSAGE) {
         throw new ProtocolError('Zu viele Ereignisse in einem Paket');
       }
-      const writer = new ByteWriter(6 + message.events.length * MAX_EVENT_BYTES);
+      const writer = new ByteWriter(MAX_EVENTS_BYTES);
       writer.u8(ServerOp.Events).u32(message.tick).u8(message.events.length);
       for (const event of message.events) writeEvent(writer, event);
+      if (writer.length > MAX_EVENTS_BYTES) throw new ProtocolError('Events-Paket zu groß');
       return writer.finish();
     }
     case 'actionResult':
@@ -674,8 +694,10 @@ export function decodeServerMessage(bytes: Uint8Array): ServerMessage {
       const yaw = reader.u16();
       const faction = readFaction(reader);
       const resumed = readFlag(reader, 'resumed');
+      const env = reader.u8();
       const state = readState(reader);
       reader.expectEnd();
+      if (!isValidEnv(env)) throw new ProtocolError('Ungültige Umgebung');
       return {
         type: 'welcome',
         protocolVersion,
@@ -686,23 +708,17 @@ export function decodeServerMessage(bytes: Uint8Array): ServerMessage {
         yaw,
         faction,
         resumed,
+        env,
         state,
       };
     }
-    case ServerOp.Snapshot: {
-      const tick = reader.u32();
-      const lead = reader.i8();
-      const self = readSelf(reader);
-      const count = reader.u8();
-      const entities: PlayerEntity[] = [];
-      for (let i = 0; i < count; i++) entities.push(readEntity(reader));
-      reader.expectEnd();
-      return { type: 'snapshot', tick, lead, self, entities };
-    }
+    case ServerOp.Snapshot:
+      return decodeSnapshot(bytes);
     case ServerOp.PlayerInfo: {
       const id = reader.u16();
-      const name = reader.string(MAX_NAME_CHARS * 4);
+      const name = reader.string(NAME_MAX_BYTES);
       reader.expectEnd();
+      if (!isTeamSlot(id)) throw new ProtocolError('Name nur für einen Team-Platz');
       return { type: 'playerInfo', id, name };
     }
     case ServerOp.Kick: {
@@ -712,6 +728,7 @@ export function decodeServerMessage(bytes: Uint8Array): ServerMessage {
       return { type: 'kick', reason };
     }
     case ServerOp.Events: {
+      if (bytes.byteLength > MAX_EVENTS_BYTES) throw new ProtocolError('Events-Paket zu groß');
       const tick = reader.u32();
       const count = reader.u8();
       if (count > MAX_EVENTS_PER_MESSAGE) throw new ProtocolError('Zu viele Ereignisse');

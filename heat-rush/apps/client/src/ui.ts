@@ -1,8 +1,8 @@
-import { SIDES, sideNameKey, type Side } from '@heatrush/content';
-import { MAX_NAME_CHARS } from '@heatrush/protocol';
+import { ITEMS, SIDES, sideNameKey, type Side } from '@heatrush/content';
+import { MAX_CONTENTS_ITEMS, MAX_NAME_CHARS } from '@heatrush/protocol';
 import { bindText, byId, el } from './dom';
-import { msg, type Message } from './i18n';
-import { sideIcon } from './icons';
+import { msg, tm, type Message } from './i18n';
+import { icon, sideIcon } from './icons';
 
 const overlay = byId('overlay');
 const text = byId('overlay-text');
@@ -99,4 +99,75 @@ export function askName(): Promise<string> {
     extra.append(form);
     input.focus();
   });
+}
+
+/**
+ * Liste des Inhalts eines Containers, den dieser Spieler gerade selbst geöffnet hat. Den Inhalt
+ * schickt der Server erst nach dem Öffnen und nur dem Öffnenden (Ereignis Contents): Vorher
+ * kennt ihn der Client nicht, auch nicht verdeckt. Nehmen kommt mit M4, die Liste ist deshalb
+ * reine Anzeige und fängt keine Eingaben ab.
+ */
+export class ContainerList {
+  private readonly root = el('div', 'container-list');
+  private readonly title = el('h2', 'container-title');
+  private readonly titleText = el('span');
+  private readonly items = el('ul', 'container-items');
+  private readonly empty = el('p', 'container-empty');
+  private shownObject = 0;
+  private shownItems: readonly number[] | null = null;
+
+  constructor() {
+    this.root.setAttribute('role', 'status');
+    this.title.append(icon('container'), this.titleText);
+    bindText(this.empty, msg('container.empty'));
+    this.root.append(this.title, this.items, this.empty);
+    this.root.hidden = true;
+    byId('hud').append(this.root);
+  }
+
+  /** Objekt-ID des gezeigten Containers, 0 wenn die Liste zu ist. */
+  get objectId(): number {
+    return this.root.hidden ? 0 : this.shownObject;
+  }
+
+  /**
+   * Zeigt den Inhalt.
+   *
+   * @param name Art des Containers (zum Beispiel "Kasse")
+   * @param items Nummern aus ITEMS, wie der Server sie geschickt hat
+   */
+  show(objectId: number, name: Message, items: readonly number[]): void {
+    if (!this.root.hidden && objectId === this.shownObject && items === this.shownItems) return;
+    this.shownObject = objectId;
+    this.shownItems = items;
+    bindText(this.titleText, msg('container.title', { name: nameText(name) }));
+    const lines: HTMLElement[] = [];
+    for (const item of items.slice(0, MAX_CONTENTS_ITEMS)) {
+      // Eine Nummer, die dieser Client nicht kennt (neuerer Server), bleibt ohne Zeile.
+      const def = Object.hasOwn(ITEMS, item) ? ITEMS[item] : undefined;
+      if (!def) continue;
+      const line = el('li');
+      bindText(line, msg(def.nameKey));
+      lines.push(line);
+    }
+    this.items.replaceChildren(...lines);
+    this.items.hidden = lines.length === 0;
+    this.empty.hidden = lines.length > 0;
+    this.root.hidden = false;
+  }
+
+  hide(): void {
+    if (!this.root.hidden) this.root.hidden = true;
+  }
+
+  /** Für den Browser-Test: die Zeilen, wie sie dastehen. null: Liste zu. */
+  get lines(): string[] | null {
+    if (this.root.hidden) return null;
+    return Array.from(this.items.children, (line) => line.textContent ?? '');
+  }
+}
+
+function nameText(name: Message): string {
+  // Der Name der Art steht im Titel in der Sprache des Augenblicks. Die Liste lebt nur Sekunden.
+  return tm(name);
 }

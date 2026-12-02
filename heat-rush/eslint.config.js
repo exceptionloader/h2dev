@@ -39,8 +39,30 @@ export default tseslint.config(
                 '@heatrush/anticheat/*',
                 '@heatrush/game-server',
                 '@heatrush/api',
+                // Werkzeuge des Servers (M3): Sie binden die Sichtbarkeits-Tabellen und die
+                // Server-Daten der Level über relative Pfade ein.
+                '@heatrush/pvs-bake',
+                '@heatrush/pvs-bake/*',
+                '@heatrush/fogcheck',
+                '@heatrush/fogcheck/*',
               ],
               message: 'Serverseitiger Code darf nicht im Client-Bundle landen.',
+            },
+            {
+              // Fog-of-War (M3): Sichtbarkeits-Tabellen, ihre Berechnung und die Server-Daten der
+              // Level (Container, Beute-Tabellen) kennt nur der Server. Auch nicht über einen
+              // relativen Pfad am Paketnamen vorbei.
+              group: [
+                '**/game-server/src/visibility/**',
+                '**/game-server/src/content/**',
+                '**/game-server/data/**',
+                '**/tools/pvs-bake/**',
+                '**/tools/fogcheck/**',
+                '**/*.pvs',
+                '**/*.pvs?*',
+              ],
+              message:
+                'Sichtbarkeits-Tabellen (PVS) und Server-Daten der Level dürfen nicht in den Client gelangen.',
             },
           ],
         },

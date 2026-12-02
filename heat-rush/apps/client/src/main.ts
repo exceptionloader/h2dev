@@ -8,18 +8,61 @@ import {
   yawToRadians,
   type CloseCause,
   type InputSample,
+  type RemoteEntity,
 } from '@heatrush/client-core';
-import { GRAYBOX_LEVEL, type Side } from '@heatrush/content';
-import { Faction, KickReason, PlayerStatus } from '@heatrush/protocol';
-import { LOADOUTS, SimWorld, viewDirection } from '@heatrush/sim';
+import {
+  CONTAINER_KINDS,
+  GRAYBOX_LEVEL,
+  getLevel,
+  type LevelDef,
+  type Side,
+} from '@heatrush/content';
+import {
+  Activity,
+  EntityFlag,
+  Faction,
+  HidePhase,
+  ID_SELF,
+  KickReason,
+  ObjectKind,
+  ObjectState,
+  PlayerStatus,
+  SoundKind,
+  StateFlag,
+  dequantizeMarker,
+  isDoorId,
+  isTeamSlot,
+} from '@heatrush/protocol';
+import {
+  BODY,
+  INTERACT,
+  LOADOUTS,
+  SimWorld,
+  WeaponId,
+  bodyOverlapsBox,
+  inReach,
+  viewDirection,
+  weaponInSlot,
+  type Vec3,
+} from '@heatrush/sim';
+import { AudioOut } from './audio';
 import { devSideFromUrl, login } from './auth';
+import { codeLabel } from './bindings';
 import { CameraRig, HIDE_SELF_DISTANCE, type CameraPose } from './camera';
-import { CombatController } from './combat';
+import { CombatController, type WorldEventSink } from './combat';
 import { CombatHud } from './combat-hud';
 import { DeviceTracker, hasCoarsePointer, watchFirstInput } from './device';
 import { discordLocale, discordSdk, lockLandscape } from './discord';
 import { byId } from './dom';
-import { DebugPanel, Hud, collectStats, type HudFrame } from './hud';
+import {
+  DebugPanel,
+  Hud,
+  SenseHud,
+  collectStats,
+  type HudFrame,
+  type SenseFrame,
+  type TeamMark,
+} from './hud';
 import { sideOf } from './hud-model';
 import {
   getLocale,
@@ -27,18 +70,42 @@ import {
   onLocaleChange,
   pickLocale,
   setLocale,
+  tm,
   type Message,
   type TextKey,
 } from './i18n';
 import { InputController } from './input';
+import { START_PITCH } from './input-state';
+import {
+  ActivityClock,
+  InteractFeedback,
+  LevelObjects,
+  clampToSlit,
+  cuffableFigures,
+  describeTarget,
+  type FeedbackContext,
+  type InteractHint,
+  type TargetProbe,
+} from './interact-model';
 import { UserError, inDiscord, webSocketUrl } from './net';
-import { GameView } from './scene';
+import { GameView, type WorldObjectsView } from './scene';
+import {
+  SoundMarks,
+  StepCadence,
+  gainOf,
+  panOf,
+  placeMarker,
+  positionalSound,
+  sectorBearing,
+  type MovingFigure,
+  type ViewCamera,
+} from './sense-model';
 import { SettingsStore, type Settings } from './settings';
 import { SettingsPanel } from './settings-panel';
 import { browserStore } from './storage';
-import { findTarget } from './targeting';
-import { TouchControls } from './touch';
-import { askSide, hideOverlay, overlayVisible, showError, showStatus } from './ui';
+import { TARGET_RANGE, findTarget, seesObject, type ObjectTarget, type Target } from './targeting';
+import { TouchControls, type TouchInteract } from './touch';
+import { ContainerList, askSide, hideOverlay, overlayVisible, showError, showStatus } from './ui';
 
 const KICK_TEXT: Record<KickReason, TextKey> = {
   [KickReason.ProtocolError]: 'kick.protocolError',
@@ -54,6 +121,38 @@ const KICK_TEXT: Record<KickReason, TextKey> = {
 const BACKGROUND_TICK_MS = 250;
 /** Längere Pausen zwischen zwei Frames (Tab im Hintergrund) zählen für Übergänge nicht voll. */
 const MAX_FRAME_MS = 100;
+/** So lange bleibt die Liste eines gerade geöffneten Containers stehen, wenn man davor bleibt. */
+const CONTAINER_LIST_MS = 8000;
+/** Weiter als so weit vom Ort des Öffnens entfernt schließt die Liste (Meter). */
+const CONTAINER_LIST_RANGE = 1.5;
+/** Mündungsfeuer: So lange gilt eine Figur nach ihrem Schuss als beleuchtet (30 Ticks). */
+const MUZZLE_LIT_MS = 1000;
+/**
+ * Bis zu diesen Entfernungen macht der Client den Ton einer Figur, die er sieht (Meter). Das
+ * sind Werte der Tonausgabe dieses Clients. Wer was hört, ohne es zu sehen, entscheidet der
+ * Server mit seinen eigenen Hörweiten und schickt dafür das Ereignis Sound.
+ */
+const AUDIBLE = { stepWalk: 12, stepSprint: 22, shot: 160, taser: 30 } as const;
+/** Höhe des Markers über den Füßen eines Teammitglieds (über dem Kopf). */
+const TEAM_MARKER_HEIGHT = BODY.halfHeight * 2 + 0.45;
+const LEAVE_HINT = msg('interact.hintLeave');
+const TOUCH_USE = msg('touch.interact');
+
+/**
+ * Level dieses Builds. Der Client muss dasselbe Level laden wie der Server (er sagt die eigene
+ * Bewegung darin vorher), erfährt dessen Nummer aber erst mit dem Welcome. Deshalb steht sie in
+ * der Konfiguration (VITE_LEVEL_ID, öffentlich wie die Level-Daten selbst). In Entwicklungs-
+ * Builds außerhalb von Discord geht auch "?level=2" in der Adresse. Passt das Level nicht zum
+ * Server, endet die Verbindung mit der Meldung "nicht kompatibel".
+ */
+function configuredLevel(): LevelDef {
+  let id = Number(import.meta.env.VITE_LEVEL_ID ?? '');
+  if (import.meta.env.DEV && !inDiscord()) {
+    const fromUrl = new URLSearchParams(location.search).get('level');
+    if (fromUrl !== null) id = Number(fromUrl);
+  }
+  return getLevel(id) ?? GRAYBOX_LEVEL;
+}
 
 /** Meldung für das Ende einer Verbindung. null: selbst beendet, nichts anzuzeigen. */
 function closeMessage(cause: CloseCause, reachedGame: boolean): Message | null {
@@ -112,13 +211,14 @@ async function boot(): Promise<void> {
   const canvas = byId<HTMLCanvasElement>('game');
   const hint = byId('hint');
 
+  const level = configuredLevel();
   let view: GameView;
   let world: SimWorld;
   try {
-    view = new GameView(canvas, GRAYBOX_LEVEL);
+    view = new GameView(canvas, level);
     // Dieselbe Simulation wie auf dem Server, hier für die Vorhersage der eigenen Figur und
     // für die Kamera (Kollision mit Wänden).
-    world = await SimWorld.create(GRAYBOX_LEVEL);
+    world = await SimWorld.create(level);
   } catch {
     showError(msg('error.noWebgl'));
     return;
@@ -136,10 +236,94 @@ async function boot(): Promise<void> {
   const debug = new DebugPanel();
   const rig = new CameraRig();
 
+  // Sinne und Interaktion (M3). Alles hier zeigt nur, was der Server geschickt hat: Geräusche
+  // als Sektor, Teammitglieder als Marker, den Inhalt eines Containers erst nach dem Öffnen.
+  const objects = new LevelObjects(level);
+  const audio = new AudioOut(window);
+  const sounds = new SoundMarks();
+  const steps = new StepCadence();
+  const sense = new SenseHud();
+  const containerList = new ContainerList();
+  const clock = new ActivityClock();
+  const feedback = new InteractFeedback();
+  /** Wann welche Figur (Handle oder Team-Platz) zuletzt geschossen hat, für das Mündungsfeuer. */
+  const firedAt = new Map<number, number>();
+  const nearby: ObjectTarget[] = [];
+  const moving: MovingFigure[] = [];
+  let cameraYaw = 0;
+  let listener: Vec3 = { x: 0, y: 0, z: 0 };
+  let lastRemotes: readonly RemoteEntity[] = [];
+  let ownFeet: Vec3 = { x: 0, y: 0, z: 0 };
+  let opened: { id: number; untilMs: number; x: number; y: number; z: number } | null = null;
+  /** Tür, auf die zuletzt gedrückt wurde, mit ihrem Zustand davor (für den eigenen Tür-Ton). */
+  let pressedDoor: { id: number; wasOpen: boolean; untilMs: number } | null = null;
+
+  const sink: WorldEventSink = {
+    sound: (event, nowMs) => {
+      sounds.add(event, nowMs);
+      // Der Ton kommt aus der Mitte des gemeldeten Sektors, nie genauer.
+      audio.play(event.kind, panOf(sectorBearing(event.sector, cameraYaw)), gainOf(event.volume));
+    },
+    contents: (event, nowMs) => {
+      opened = { id: event.object, untilMs: nowMs + CONTAINER_LIST_MS, ...ownFeet };
+    },
+    otherShot: (event, nowMs) => {
+      firedAt.set(event.shooter, nowMs);
+      if (firedAt.size > 256) {
+        for (const [id, at] of firedAt) if (nowMs - at > MUZZLE_LIT_MS) firedAt.delete(id);
+      }
+      const taser = event.weapon === WeaponId.Taser;
+      const { pan, gain } = positionalSound(
+        listener,
+        yawToRadians(cameraYaw),
+        { x: event.ox, y: event.oy, z: event.oz },
+        taser ? AUDIBLE.taser : AUDIBLE.shot,
+      );
+      audio.play(taser ? SoundKind.Taser : SoundKind.Shot, pan, gain);
+    },
+    ownShot: (tick, weapon) => {
+      feedback.noteShot(tick);
+      audio.play(weapon.id === WeaponId.Taser ? SoundKind.Taser : SoundKind.Shot, 0, 1);
+    },
+    damaged: () => feedback.noteDamage(),
+  };
+
+  /** Wie es um ein Ziel aus Sicht dieses Clients steht (für den geratenen Abbruchgrund). */
+  const probe = (id: number): TargetProbe => {
+    const active = client;
+    if (!active) return 'gone';
+    const object = objects.find(id, active.getObjects());
+    if (object) {
+      if (!inReach(ownFeet, object.point, INTERACT.range)) return 'range';
+      return seesObject(world, ownFeet, object) ? 'ok' : 'sight';
+    }
+    const figure = lastRemotes.find((entity) => entity.id === id);
+    if (!figure) return 'gone';
+    const distance = Math.hypot(figure.x - ownFeet.x, figure.y - ownFeet.y, figure.z - ownFeet.z);
+    return distance > TARGET_RANGE ? 'range' : 'ok';
+  };
+  const doorOpen = (id: number): boolean | undefined => {
+    const record = client?.getObjects().get(id);
+    return record ? record.state === ObjectState.Open : undefined;
+  };
+  const feedbackContext: FeedbackContext = {
+    probe,
+    doorOpen,
+    doorBlocked: (id) => {
+      const door = objects.find(id, client?.getObjects() ?? new Map());
+      const half = door?.halfExtents;
+      if (!door || !half) return false;
+      return (
+        bodyOverlapsBox(ownFeet, door.point, half) ||
+        lastRemotes.some((entity) => bodyOverlapsBox(entity, door.point, half))
+      );
+    },
+  };
+
   // Kampf: Vorhersage von Rückstoß und eigener Spur, Ereignisse des Servers, Anzeigen. Der
   // Knopf "Wieder einsteigen" schickt nur den Wunsch, die Wartezeit prüft der Server.
   const combatHud = new CombatHud(() => combat.requestRespawn(client));
-  const combat = new CombatController(world, combatHud, view.effects);
+  const combat = new CombatController(world, combatHud, view.effects, sink);
 
   // Esc gibt die gefangene Maus frei, ohne dass die Seite den Tastendruck sieht. Damit Esc
   // trotzdem die Einstellungen öffnet, öffnen sie sich, wenn die Maus im Spiel freikommt.
@@ -182,10 +366,33 @@ async function boot(): Promise<void> {
   let pose: CameraPose | null = null;
   let selfVisible = false;
   let shownStatus: PlayerStatus | null = null;
+  let shownPhase: HidePhase = HidePhase.None;
+  let shownSpot = 0;
+  let hadTeam = false;
+  let shownHint: InteractHint | null = null;
+  let shownProgress: number | null = null;
   const sampleInput = (tick: number): InputSample => {
     const sample = controls.sample(target);
-    // Genau die Eingabe, die an den Server geht: Daraus entstehen Spur und Rückstoß-Kick.
-    if (client) combat.onTick(tick, sample, client);
+    const active = client;
+    if (active) {
+      // Genau die Eingabe, die an den Server geht: Daraus entstehen Spur und Rückstoß-Kick.
+      combat.onTick(tick, sample, active);
+      const notice = feedback.onTick(
+        tick,
+        sample.buttons,
+        sample.target,
+        active.self,
+        active.predictedState,
+        feedbackContext,
+      );
+      if (notice) combatHud.showNotice(notice, performance.now());
+      if (isDoorId(sample.target) && pressedDoor?.id !== sample.target) {
+        const wasOpen = doorOpen(sample.target);
+        if (wasOpen !== undefined) {
+          pressedDoor = { id: sample.target, wasOpen, untilMs: performance.now() + 1500 };
+        }
+      }
+    }
     return sample;
   };
   const readStats = () =>
@@ -227,6 +434,19 @@ async function boot(): Promise<void> {
           reachedGame = true;
           combat.reset();
           shownStatus = null;
+          shownPhase = HidePhase.None;
+          shownSpot = 0;
+          hadTeam = false;
+          opened = null;
+          pressedDoor = null;
+          objects.reset();
+          clock.reset();
+          feedback.reset();
+          sounds.clear();
+          steps.clear();
+          firedAt.clear();
+          containerList.hide();
+          view.setEnv(created.env);
           controls.reset(yawToRadians(created.spawnYaw));
           const ownSide = sideOf(created.faction);
           if (ownSide) controls.state.setSlotCount(LOADOUTS[ownSide].length);
@@ -261,6 +481,8 @@ async function boot(): Promise<void> {
     active?.update(now, sampleInput);
 
     let frame: HudFrame | null = null;
+    let senseFrame: SenseFrame | null = null;
+    let touchInteract: TouchInteract | null = null;
     if (active?.status === 'playing') {
       // Die Kamera folgt in jedem Frame der vorhergesagten, geglätteten Position der Figur.
       const local = active.getLocalRenderState(now);
@@ -268,27 +490,91 @@ async function boot(): Promise<void> {
       const status = self?.status ?? PlayerStatus.Alive;
       const alive = status === PlayerStatus.Alive;
       const faction = active.faction ?? Faction.Crew;
+      const side = sideOf(faction);
+      ownFeet = local;
+
+      // Versteck: Die Phase meldet der Server. Der Client stellt nur seine Kamera darauf ein.
+      const phase = self?.hidePhase ?? HidePhase.None;
+      if (phase === HidePhase.Hidden && self) shownSpot = self.hideSpot;
+      if (phase !== shownPhase) {
+        const spotDef = objects.hideSpots.get(shownSpot);
+        if (phase === HidePhase.Hidden && spotDef) {
+          // Hinein: Blick durch den Schlitz.
+          controls.state.yaw = yawToRadians(spotDef.slit.yaw);
+          controls.state.pitch = 0;
+          audio.play(SoundKind.Hide, 0, 0.8);
+        } else if (shownPhase === HidePhase.Hidden) {
+          // Hinaus: Der Server stellt die Figur an den Ausgang, nennt aber keine Blickrichtung
+          // (das Protokoll hat dafür kein Feld). Sie steht in den öffentlichen Level-Daten.
+          if (spotDef) {
+            controls.state.yaw = yawToRadians(spotDef.exitYaw);
+            controls.state.pitch = START_PITCH;
+          }
+          rig.reset();
+          audio.play(SoundKind.Hide, 0, 0.8);
+        }
+        shownPhase = phase;
+      }
+      const hiddenIn = phase === HidePhase.Hidden ? objects.hideSpots.get(shownSpot) : undefined;
+      controls.state.hidden = phase === HidePhase.Hidden;
+      if (hiddenIn) {
+        const clamped = clampToSlit(controls.state.yaw, controls.state.pitch, hiddenIn.slit);
+        controls.state.yaw = clamped.yaw;
+        controls.state.pitch = clamped.pitch;
+      }
+
       // Dieselben gerundeten Winkel wie im Eingabe-Frame: Damit rechnet auch der Server.
       const yaw = quantizeYaw(controls.yaw);
       const pitch = quantizePitch(controls.pitch);
-      const aiming = alive && controls.state.aiming;
+      const aiming = alive && !hiddenIn && controls.state.aiming;
       // Die Kamera bekommt den Rückstoß dazu, wie beim Schuss auf dem Server. So zeigt das
       // Fadenkreuz dorthin, wohin der nächste Schuss geht.
       const aim = combat.view(active, yaw, pitch);
-      const camera = rig.update(world, local, aim.yaw, aim.pitch, aiming, elapsed);
+      let camera: CameraPose;
+      if (hiddenIn) {
+        // Im Versteck sieht man nur vom Schlitz aus. Von dort rechnet auch der Server die Sicht.
+        const [x, y, z] = hiddenIn.slit.origin;
+        camera = { x, y, z, pivotDistance: 0 };
+      } else {
+        camera = rig.update(world, local, aim.yaw, aim.pitch, aiming, elapsed);
+      }
       pose = camera;
-      selfVisible = camera.pivotDistance >= HIDE_SELF_DISTANCE;
+      selfVisible = !hiddenIn && camera.pivotDistance >= HIDE_SELF_DISTANCE;
+      cameraYaw = aim.yaw;
+      listener = camera;
       const remotes = active.getRemoteEntities(now);
-      target = alive
-        ? findTarget(
-            world,
-            camera,
-            viewDirection(aim.yaw, aim.pitch),
-            local,
+      lastRemotes = remotes;
+      const records = active.getObjects();
+
+      // Ziel für "interagieren": nur Dinge, die der Server diesem Client gemeldet hat.
+      let found: Target | null = null;
+      let described: InteractHint | null = null;
+      if (alive && phase === HidePhase.None) {
+        objects.collect(local, records, nearby);
+        found = findTarget(
+          world,
+          camera,
+          viewDirection(aim.yaw, aim.pitch),
+          local,
+          cuffableFigures(side, self, remotes),
+          nearby,
+        );
+        if (found) {
+          described = describeTarget(found, {
+            objects,
+            records,
             remotes,
-            active.playerId,
-          )
-        : 0;
+            nameOf: (id) => active.getName(id),
+          });
+        }
+      }
+      target = found && described ? found.id : 0;
+      shownHint = described;
+
+      clock.update(self, records, now);
+      const activity = clock.view(now);
+      shownProgress = activity?.progress ?? null;
+      hadTeam ||= active.getTeamMarkers().size > 0 || remotes.some((e) => isTeamSlot(e.id));
       const fight = combat.frame({
         nowMs: now,
         client: active,
@@ -298,6 +584,8 @@ async function boot(): Promise<void> {
         aiming,
         remotes,
         shakeAllowed: settings.current.screenShake,
+        activity,
+        hasTeam: hadTeam,
       });
       if (status !== shownStatus) {
         // K. o.: Maus freigeben, damit sich "Wieder einsteigen" anklicken lässt. Zielen per
@@ -309,6 +597,56 @@ async function boot(): Promise<void> {
         if (status !== PlayerStatus.Alive) touch.state.releaseAim();
         shownStatus = status;
       }
+
+      // Eigener Tür-Ton: Die Tür, auf die gerade gedrückt wurde, hat geschaltet.
+      if (pressedDoor) {
+        const openNow = doorOpen(pressedDoor.id);
+        if (openNow !== undefined && openNow !== pressedDoor.wasOpen) {
+          audio.play(SoundKind.Door, 0, 0.9);
+          pressedDoor = null;
+        } else if (now > pressedDoor.untilMs) {
+          pressedDoor = null;
+        }
+      }
+
+      // Schritte der Figuren, die dieser Client sieht, und die eigenen. Für sie schickt der
+      // Server kein Geräusch: Der Ton entsteht aus der Bewegung der Entität.
+      moving.length = 0;
+      if (alive && phase === HidePhase.None) {
+        moving.push({
+          id: ID_SELF,
+          x: local.x,
+          y: local.y,
+          z: local.z,
+          grounded: (local.flags & StateFlag.Grounded) !== 0,
+        });
+      }
+      for (const entity of remotes) {
+        if (entity.status !== PlayerStatus.Alive) continue;
+        moving.push({
+          id: entity.id,
+          x: entity.x,
+          y: entity.y,
+          z: entity.z,
+          grounded: (entity.flags & EntityFlag.Grounded) !== 0,
+        });
+      }
+      const viewYaw = yawToRadians(aim.yaw);
+      for (const step of steps.update(moving, elapsed)) {
+        const audible = step.sprint ? AUDIBLE.stepSprint : AUDIBLE.stepWalk;
+        const heard =
+          step.id === ID_SELF
+            ? { pan: 0, gain: 0.5 }
+            : positionalSound(camera, viewYaw, step, audible);
+        audio.play(SoundKind.Step, heard.pan, heard.gain * (step.sprint ? 1 : 0.6));
+      }
+
+      const ownWeapon = side ? weaponInSlot(side, self?.slot ?? controls.state.slot) : undefined;
+      const worldView: WorldObjectsView = {
+        doorClosed: (id) => world.isOccluderActive(id),
+        records,
+        recentlyFired: (id) => now - (firedAt.get(id) ?? -Infinity) < MUZZLE_LIT_MS,
+      };
       view.update(
         {
           x: local.x,
@@ -318,36 +656,138 @@ async function boot(): Promise<void> {
           pitch: controls.pitch,
           status,
           faction,
-          slot: controls.state.slot,
+          weapon: ownWeapon?.id ?? 0,
+          activity: self?.activity ?? Activity.None,
+          grounded: (local.flags & StateFlag.Grounded) !== 0,
           visible: selfVisible,
         },
         {
           x: camera.x + fight.shake.x,
           y: camera.y + fight.shake.y,
           z: camera.z,
-          yaw: yawToRadians(aim.yaw),
+          yaw: viewYaw,
           pitch: pitchToRadians(aim.pitch),
           roll: fight.shake.roll,
         },
         remotes,
         active,
+        worldView,
       );
+
+      // Liste des Inhalts: nur für Container, die dieser Spieler selbst geöffnet hat.
+      let listed = 0;
+      if (alive && phase === HidePhase.None) {
+        if (found?.kind === 'container' && active.getContents(found.id)) {
+          listed = found.id;
+        } else if (
+          opened &&
+          now < opened.untilMs &&
+          Math.hypot(local.x - opened.x, local.y - opened.y, local.z - opened.z) <=
+            CONTAINER_LIST_RANGE
+        ) {
+          listed = opened.id;
+        }
+      }
+      const listedRecord = listed === 0 ? undefined : records.get(listed);
+      const listedItems = listed === 0 ? undefined : active.getContents(listed);
+      if (listedRecord?.kind === ObjectKind.Container && listedItems) {
+        const type = listedRecord.containerType;
+        const kind = Object.hasOwn(CONTAINER_KINDS, type) ? CONTAINER_KINDS[type] : undefined;
+        containerList.show(listed, msg(kind?.nameKey ?? 'container.crate'), listedItems);
+      } else {
+        containerList.hide();
+      }
+
+      // Teammitglieder: als Marker, wenn sie nicht ohnehin mit Namensschild im Bild stehen.
+      const viewCamera: ViewCamera = {
+        x: camera.x,
+        y: camera.y,
+        z: camera.z,
+        yaw: viewYaw,
+        pitch: pitchToRadians(aim.pitch),
+      };
+      const width = view.engine.getRenderWidth();
+      const height = view.engine.getRenderHeight();
+      const aspect = height > 0 ? width / height : 1;
+      const team: TeamMark[] = [];
+      const mark = (slot: number, x: number, y: number, z: number, state: PlayerStatus) => {
+        const place = placeMarker(viewCamera, view.fovY, aspect, {
+          x,
+          y: y + TEAM_MARKER_HEIGHT,
+          z,
+        });
+        return {
+          slot,
+          name: active.getName(slot),
+          place,
+          meters: Math.hypot(x - local.x, y - local.y, z - local.z),
+          status: state,
+        };
+      };
+      if (hadTeam) {
+        for (const entity of remotes) {
+          if (!isTeamSlot(entity.id)) continue;
+          const entry = mark(entity.id, entity.x, entity.y, entity.z, entity.status);
+          if (!entry.place.inside) team.push(entry);
+        }
+        for (const marker of active.getTeamMarkers().values()) {
+          team.push(
+            mark(
+              marker.slot,
+              dequantizeMarker(marker.x),
+              dequantizeMarker(marker.y),
+              dequantizeMarker(marker.z),
+              marker.status,
+            ),
+          );
+        }
+      }
+      senseFrame = {
+        cameraYaw: aim.yaw,
+        sounds: sounds.visible(now),
+        team,
+        hidden: hiddenIn !== undefined && alive,
+      };
+
+      const keyCode = settings.current.bindings.interact[0];
+      const keyLabel = touch.visible || keyCode === undefined ? null : codeLabel(keyCode);
+      const leaving = phase === HidePhase.Hidden && alive;
+      // Läuft schon eine Interaktion, stehen an derselben Stelle Ring und Restzeit.
+      const idle = activity === null;
       frame = {
         self,
-        side: sideOf(faction),
+        side,
         selectedSlot: controls.state.slot,
-        targetName: target === 0 ? null : (active.getName(target) ?? ''),
+        targetName: described && idle ? described.name : null,
+        hint: leaving
+          ? { key: keyLabel, action: LEAVE_HINT }
+          : described && idle
+            ? { key: keyLabel, action: described.action }
+            : null,
+        hidden: hiddenIn !== undefined,
         blocked: fight.blocked,
         fovY: view.fovY,
         viewportHeight: window.innerHeight,
+      };
+      touchInteract = {
+        icon: leaving ? 'leave' : (described?.icon ?? 'interact'),
+        label: leaving ? LEAVE_HINT : TOUCH_USE,
+        available: leaving || described !== null,
+        progress: activity && activity.activity !== Activity.LeaveHide ? activity.progress : null,
       };
     } else {
       pose = null;
       target = 0;
       selfVisible = false;
-      view.update(null, null, [], null);
+      shownHint = null;
+      shownProgress = null;
+      lastRemotes = [];
+      view.update(null, null, [], null, null);
       combat.idle();
+      containerList.hide();
     }
+    sense.update(senseFrame);
+    touch.setInteract(touchInteract);
     view.effects.update(now);
     // Auf dem Bildschirm für K. o. und Zelle braucht es die Maus für den Knopf, nicht im Spiel.
     const downed = shownStatus === PlayerStatus.Dead || shownStatus === PlayerStatus.Jailed;
@@ -391,6 +831,16 @@ async function boot(): Promise<void> {
       hold: (action, down) => controls.state.setHeld(action, down),
       selectSlot: (slot) => controls.state.selectSlot(slot),
       respawn: () => combat.requestRespawn(client),
+      getSense: () => ({
+        ...sense.visible,
+        hint: shownHint ? tm(shownHint.action) : null,
+        progress: shownProgress,
+        hidden: shownPhase === HidePhase.Hidden,
+        sneaking: controls.state.sneak || touch.state.sneaking,
+        container: containerList.lines,
+        tones: { ...audio.counts },
+        ...view.counts,
+      }),
     };
   }
 

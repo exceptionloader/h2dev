@@ -23,6 +23,17 @@ const PATHS = {
   reload:
     'M12 3a9 9 0 1 0 8.5 12h-2.7A6.5 6.5 0 1 1 12 5.5c1.7 0 3.3.7 4.5 1.8L13.5 10H21V2.5l-2.7 2.9A9 9 0 0 0 12 3Z',
   switchWeapon: 'M3 8h13V4.5L21.5 9.5 16 14.5V11H3Z M21 16H8v3.5L2.5 14.5 8 9.5V13h13Z',
+  // M3: Ziele der Taste "interagieren", Geräusch-Arten und Teammitglieder. Jede Art hat eine
+  // eigene Form, damit sie ohne Farbe zu unterscheiden ist.
+  door: 'M6 2h12v20H6Z M8 4v16h8V4Z M13 11h2v2.5h-2Z',
+  container: 'M3 9h18v11H3Z M5 11v7h14v-7Z M2 4h20v4H2Z M10 13h4v2h-4Z',
+  hideSpot: 'M5 2h14v20H5Z M7 4v16h10V4Z M9 7h6v2H9Z',
+  cuff: 'M7 7a5 5 0 1 0 0 10 5 5 0 0 0 0-10Z M7 9.5a2.5 2.5 0 1 1 0 5 2.5 2.5 0 0 1 0-5Z M17 7a5 5 0 1 0 0 10 5 5 0 0 0 0-10Z M17 9.5a2.5 2.5 0 1 1 0 5 2.5 2.5 0 0 1 0-5Z',
+  leave: 'M3 3h9v2.5H5.5v13H12V21H3Z M13 7l7 5-7 5v-3.5H8v-3h5Z',
+  step: 'M5 3h5v8H5Z M5 12.5h5V15H5Z M14 9h5v8h-5Z M14 18.5h5V21h-5Z',
+  shot: 'M12 2 14 9 21 6 17 12 22 16 15 15.5 12 22 9 15.5 2 16 7 12 3 6 10 9Z',
+  taser: 'M13 2 5 13.5h5L8.5 22 19 9.5h-5.5Z',
+  team: 'M12 3a4 4 0 1 0 0 8 4 4 0 0 0 0-8Z M4 21c0-4.4 3.6-8 8-8s8 3.6 8 8Z',
 } as const;
 
 export type IconName = keyof typeof PATHS;

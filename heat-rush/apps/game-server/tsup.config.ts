@@ -1,7 +1,12 @@
 import { defineConfig } from 'tsup';
 
 export default defineConfig({
-  entry: ['src/main.ts'],
+  // Zwei Dateien: der Server und der Sichtbarkeits-Worker. Der Worker ist ein eigener Thread
+  // mit eigenem Einstiegspunkt, WorkerVisibility lädt ihn als Nachbardatei von main.js.
+  entry: {
+    main: 'src/main.ts',
+    'visibility-worker': 'src/visibility/worker-main.ts',
+  },
   format: ['esm'],
   target: 'node22',
   clean: true,
