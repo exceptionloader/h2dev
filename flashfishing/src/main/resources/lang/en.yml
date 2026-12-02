@@ -1,5 +1,8 @@
 # English texts (MiniMessage). <prefix> gets replaced everywhere.
 
+# Don't change. If this file is older than the one in the plugin, it gets replaced on startup (backup: .old)
+version: 1
+
 prefix: '<gradient:#FFFA35:#CFC100><bold>⚡</bold></gradient> <dark_gray>»</dark_gray> '
 
 rarity:

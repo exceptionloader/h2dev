@@ -1,5 +1,8 @@
 # Deutsche Texte (MiniMessage). <prefix> wird überall automatisch ersetzt.
 
+# Nicht ändern. Ist die Datei älter als die im Plugin, wird sie beim Start ersetzt (Sicherung: .old)
+version: 1
+
 prefix: '<gradient:#FFFA35:#CFC100><bold>⚡</bold></gradient> <dark_gray>»</dark_gray> '
 
 rarity:

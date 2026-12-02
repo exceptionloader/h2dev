@@ -53,18 +53,35 @@ public final class Messages {
             if (!file.exists()) {
                 plugin.saveResource(path, false);
             }
+            YamlConfiguration bundled = bundled(plugin, path);
             YamlConfiguration yaml = YamlConfiguration.loadConfiguration(file);
-            // fehlende Schlüssel (z.B. nach einem Update) kommen aus der Datei im Jar
-            try (InputStream in = plugin.getResource(path)) {
-                if (in != null) {
-                    yaml.setDefaults(YamlConfiguration.loadConfiguration(new InputStreamReader(in, StandardCharsets.UTF_8)));
+
+            // Texte mit geänderten Platzhaltern würden sonst kaputt angezeigt
+            if (yaml.getInt("version", 0) < bundled.getInt("version", 0)) {
+                File backup = new File(file.getParentFile(), lang.code() + ".yml.old");
+                if ((!backup.exists() || backup.delete()) && file.renameTo(backup)) {
+                    plugin.saveResource(path, true);
+                    yaml = YamlConfiguration.loadConfiguration(file);
+                    plugin.getLogger().warning(path + " war veraltet und wurde ersetzt, die alte Datei liegt unter " + backup.getName());
                 }
-            } catch (Exception e) {
-                plugin.getLogger().warning("Konnte " + path + " nicht aus dem Jar lesen: " + e.getMessage());
             }
+
+            // fehlende Schlüssel kommen aus der Datei im Jar
+            yaml.setDefaults(bundled);
             files.put(lang, yaml);
         }
         return new Messages(files, fallback, clientLocale, plugin.getLogger());
+    }
+
+    private static YamlConfiguration bundled(JavaPlugin plugin, String path) {
+        try (InputStream in = plugin.getResource(path)) {
+            if (in != null) {
+                return YamlConfiguration.loadConfiguration(new InputStreamReader(in, StandardCharsets.UTF_8));
+            }
+        } catch (Exception e) {
+            plugin.getLogger().warning("Konnte " + path + " nicht aus dem Jar lesen: " + e.getMessage());
+        }
+        return new YamlConfiguration();
     }
 
     public Lang lang(CommandSender sender) {
