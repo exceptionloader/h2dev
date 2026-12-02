@@ -37,7 +37,9 @@ let files;
 try {
   files = walk(dist);
 } catch {
-  console.error(`Kein Build gefunden unter ${relative(root, dist)}. Zuerst "pnpm --filter @heatrush/client build" ausführen.`);
+  console.error(
+    `Kein Build gefunden unter ${relative(root, dist)}. Zuerst "pnpm --filter @heatrush/client build" ausführen.`,
+  );
   process.exit(2);
 }
 
