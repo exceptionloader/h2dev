@@ -3,7 +3,8 @@
 # Diese Datei ist eine Vorlage und läuft hier noch nicht. Zum Einschalten kopierst du sie nach
 # .github/workflows/heat-rush.yml im Wurzelverzeichnis des Repositorys.
 #
-# Job "pruefen":  Typprüfung, Linter, alle Tests, Client-Build, Bundle-Prüfung.
+# Job "pruefen":  Formatierung, Typprüfung, Linter, alle Tests, Build aller Pakete, Bundle-Prüfung
+#                 (alles in "pnpm verify").
 # Job "browser":  Determinismus-Test in Chromium, Firefox und WebKit sowie der Rauchtest im Browser.
 name: HEAT RUSH
 
@@ -42,7 +43,6 @@ jobs:
           cache-dependency-path: heat-rush/pnpm-lock.yaml
       - run: pnpm install --frozen-lockfile
       - run: pnpm verify
-      - run: pnpm build
 
   browser:
     needs: pruefen
@@ -64,5 +64,8 @@ jobs:
       - run: pnpm exec playwright install --with-deps chromium firefox webkit
       - name: Determinismus (Node gegen Chromium, Firefox, WebKit)
         run: pnpm determinism
+        env:
+          # Alle drei sind Pflicht: Fehlt einer, schlägt der Schritt fehl statt ihn zu überspringen.
+          DETERMINISM_REQUIRE: chromium,firefox,webkit
       - name: Rauchtest im Browser
         run: pnpm smoke

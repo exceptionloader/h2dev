@@ -81,9 +81,26 @@ function isExactOrigin(value: string): boolean {
 
 const LOOPBACK_HOSTS: ReadonlySet<string> = new Set(['127.0.0.1', '::1', 'localhost']);
 
+/** Erlaubte Werte für NODE_ENV. Alles andere ist ein Tippfehler und bricht den Start ab. */
+const NODE_ENVS: ReadonlySet<string> = new Set(['', 'development', 'test', 'production']);
+
+/**
+ * Liest NODE_ENV ohne Rücksicht auf Groß- und Kleinschreibung und Leerzeichen. Ein Wert wie
+ * "Production" oder "prod" schaltete sonst still alle Schutzmaßnahmen für Produktion ab.
+ */
+export function readNodeEnv(env: NodeJS.ProcessEnv): string {
+  const value = (env.NODE_ENV ?? '').trim().toLowerCase();
+  if (!NODE_ENVS.has(value)) {
+    throw new Error(
+      `NODE_ENV="${String(env.NODE_ENV).slice(0, 40)}" ist unbekannt (erlaubt: development, test, production oder leer)`,
+    );
+  }
+  return value;
+}
+
 /** Liest die Konfiguration aus Umgebungsvariablen und bricht bei unsicheren Werten ab. */
 export function loadConfig(env: NodeJS.ProcessEnv = process.env): ApiConfig {
-  const production = env.NODE_ENV === 'production';
+  const production = readNodeEnv(env) === 'production';
   const sessionSecret = env.SESSION_SECRET ?? '';
   if (sessionSecret.length < MIN_SECRET_LENGTH) {
     throw new Error(`SESSION_SECRET fehlt oder ist kürzer als ${MIN_SECRET_LENGTH} Zeichen`);

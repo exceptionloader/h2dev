@@ -3,7 +3,9 @@ import { loadConfig, type ApiConfig } from './config';
 
 let config: ApiConfig;
 try {
-  config = loadConfig();
+  // NODE_ENV einzeln nennen: Im gebauten Server ersetzt tsup genau diesen Ausdruck durch
+  // "production" (tsup.config.ts). Ein gebauter Server ist damit immer ein Produktionsserver.
+  config = loadConfig({ ...process.env, NODE_ENV: process.env.NODE_ENV });
 } catch (error) {
   // Verständliche Meldung statt Stacktrace: Hier liegt fast immer ein Fehler in der .env vor.
   console.error(`Konfigurationsfehler: ${error instanceof Error ? error.message : String(error)}`);

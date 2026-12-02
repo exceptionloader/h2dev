@@ -1,8 +1,45 @@
+import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { defineConfig, loadEnv, type Plugin, type ProxyOptions } from 'vite';
 
 /** Die Datei .env liegt im Wurzelverzeichnis des Monorepos (../..), egal von wo Vite startet. */
 const ENV_DIR = fileURLToPath(new URL('../..', import.meta.url));
+
+/**
+ * Ordner, aus denen der Dev-Server Dateien ausliefern darf. Ohne diese Liste gibt Vite jede
+ * Datei des Workspaces unter /@fs/ heraus (Konzept, Anti-Cheat-Doku, Red-Team-Werkzeuge), und
+ * über einen Tunnel für Discord ist der Dev-Server öffentlich. Ein neues Workspace-Paket, das
+ * der Client importiert, muss hier ergänzt werden.
+ */
+export const CLIENT_SOURCE_DIRS = [
+  'apps/client',
+  'packages/protocol',
+  'packages/sim',
+  'packages/content',
+  'packages/client-core',
+  'node_modules',
+] as const;
+
+/**
+ * Standard-Adresse von Dev-Server und Vorschau: nur der eigene Rechner. Sie leiten /api und /ws
+ * an API und Game-Server weiter. Auf allen Schnittstellen wäre die Entwickler-Anmeldung damit
+ * aus dem ganzen Netz erreichbar, obwohl die API selbst nur auf 127.0.0.1 lauscht.
+ */
+export const DEFAULT_DEV_HOST = '127.0.0.1';
+
+/**
+ * Adresse, auf der Dev-Server und Vorschau lauschen. DEV_HOST nur setzen, wenn der Dev-Server
+ * bewusst im Netz erreichbar sein soll. Ein Tunnel braucht das nicht, er verbindet sich selbst
+ * mit 127.0.0.1.
+ */
+export function devServerHost(devEnv: Readonly<Record<string, string | undefined>>): string {
+  return devEnv.DEV_HOST?.trim() || DEFAULT_DEV_HOST;
+}
+
+/** Absolute Pfade der Ordner aus CLIENT_SOURCE_DIRS unterhalb der Wurzel des Monorepos. */
+export function devServerFsAllow(root: string): string[] {
+  return CLIENT_SOURCE_DIRS.map((dir) => join(root, dir));
+}
 
 const SERVER_PACKAGES = ['@heatrush/session', '@heatrush/game-server', '@heatrush/api'];
 const SERVER_PATHS = ['/apps/game-server/', '/apps/api/', '/packages/session/'];
@@ -65,15 +102,23 @@ export default defineConfig(({ mode }) => {
   // DEV_ALLOWED_HOSTS (kommagetrennt) erlaubt den Hostnamen eines Tunnels für Tests in Discord.
   const tunnelHosts = (devEnv.DEV_ALLOWED_HOSTS ?? '')
     .split(',')
-    .map((host) => host.trim())
-    .filter((host) => host.length > 0);
+    .map((name) => name.trim())
+    .filter((name) => name.length > 0);
+  const host = devServerHost(devEnv);
 
   return {
     // In den Client gelangen nur Variablen mit dem Präfix VITE_ (Standard von Vite).
     envDir: ENV_DIR,
     plugins: [forbidServerImports()],
-    server: { port: 5173, strictPort: true, host: true, allowedHosts: tunnelHosts, proxy },
-    preview: { port: 4173, strictPort: true, host: true, allowedHosts: tunnelHosts, proxy },
+    server: {
+      port: 5173,
+      strictPort: true,
+      host,
+      allowedHosts: tunnelHosts,
+      proxy,
+      fs: { strict: true, allow: devServerFsAllow(ENV_DIR) },
+    },
+    preview: { port: 4173, strictPort: true, host, allowedHosts: tunnelHosts, proxy },
     // Rapier (WASM als Base64 eingebettet) braucht keinen Eintrag in optimizeDeps: Vite findet
     // es beim Start über die verlinkten Workspace-Pakete und bündelt es für den Dev-Server vor.
     build: {

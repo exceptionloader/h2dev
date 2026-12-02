@@ -27,10 +27,13 @@ import {
   PROTOCOL_VERSION,
   PlayerStatus,
   ProtocolError,
+  SNAPSHOT_RATE,
   SelfFlag,
   ServerOp,
   ShotImpact,
   StateFlag,
+  TICK_MS,
+  TICK_RATE,
   WEAPON_SLOTS,
   decodeClientMessage,
   decodeServerMessage,
@@ -227,13 +230,21 @@ describe('Client-Nachrichten', () => {
 
   it('lehnt leere und zu große Nachrichten ab', () => {
     expect(() => decodeClientMessage(new Uint8Array(0))).toThrow(ProtocolError);
+    // Die Größengrenze selbst greift, nicht erst ein späterer Formatfehler.
     expect(() => decodeClientMessage(new Uint8Array(MAX_CLIENT_MESSAGE_BYTES + 1))).toThrow(
-      ProtocolError,
+      /zu groß/,
     );
     // Das größte erlaubte Hello passt genau in die Grenze.
     const largest = encodeClientMessage({ ...hello, ticket: 'x'.repeat(MAX_TICKET_BYTES) });
     expect(largest.byteLength).toBe(MAX_CLIENT_MESSAGE_BYTES);
     expect(decodeClientMessage(largest).type).toBe('hello');
+    // Vorgabe: Die größte Client-Nachricht hat höchstens 1.000 Bytes (1 kB). Eingaben und
+    // Aktionen sind ohnehin viel kleiner.
+    expect(MAX_TICKET_BYTES).toBe(960);
+    expect(MAX_CLIENT_MESSAGE_BYTES).toBe(966);
+    expect(MAX_CLIENT_MESSAGE_BYTES).toBeLessThanOrEqual(1000);
+    expect(INPUT_MESSAGE_BYTES).toBeLessThan(MAX_CLIENT_MESSAGE_BYTES);
+    expect(ACTION_MESSAGE_BYTES).toBeLessThan(MAX_CLIENT_MESSAGE_BYTES);
   });
 
   it('lehnt unbekannte Nachrichtentypen ab (z. B. eine erfundene "SetPosition"-Nachricht)', () => {
@@ -552,14 +563,25 @@ describe('Server-Nachrichten', () => {
   });
 
   it('kodiert und dekodiert PlayerInfo und Kick', () => {
-    for (const faction of Object.values(Faction)) {
-      const info = { type: 'playerInfo' as const, id: 3, faction, name: 'Jörg 🚓' };
-      expect(decodeServerMessage(encodeServerMessage(info))).toEqual(info);
-    }
+    const info = { type: 'playerInfo' as const, id: 3, name: 'Jörg 🚓' };
+    expect(decodeServerMessage(encodeServerMessage(info))).toEqual(info);
     for (const reason of Object.values(KickReason)) {
       const kick = { type: 'kick' as const, reason };
       expect(decodeServerMessage(encodeServerMessage(kick))).toEqual(kick);
     }
+  });
+
+  it('überträgt in PlayerInfo nur ID und Namen, nie die Seite als Datenfeld', () => {
+    // Aufbau: Opcode, id u16, Länge u16, Name. Kein Byte für die Seite.
+    const bytes = encodeServerMessage({ type: 'playerInfo', id: 0x0102, name: 'Ben' });
+    expect([...bytes]).toEqual([ServerOp.PlayerInfo, 0x02, 0x01, 3, 0, 0x42, 0x65, 0x6e]);
+    expect(Object.keys(decodeServerMessage(bytes)).sort()).toEqual(['id', 'name', 'type']);
+    // Der Encoder schreibt auch dann keine Seite, wenn ein Aufrufer sie mitgibt.
+    const withFaction = { type: 'playerInfo' as const, id: 0x0102, name: 'Ben', faction: 1 };
+    expect(encodeServerMessage(withFaction)).toEqual(bytes);
+    // Das alte Format mit einem Byte für die Seite liest der Decoder nicht mehr.
+    const old = new Uint8Array([ServerOp.PlayerInfo, 0x02, 0x01, 1, 3, 0, 0x42, 0x65, 0x6e]);
+    expect(() => decodeServerMessage(old)).toThrow(ProtocolError);
   });
 
   it('kodiert und dekodiert jeden der sechs Ereignistypen', () => {
@@ -651,7 +673,7 @@ describe('Server-Nachrichten', () => {
     const messages: ServerMessage[] = [
       welcome,
       snapshot,
-      { type: 'playerInfo', id: 3, faction: Faction.Crew, name: 'Ben' },
+      { type: 'playerInfo', id: 3, name: 'Ben' },
       { type: 'kick', reason: KickReason.Timeout },
       events,
       { type: 'actionResult', requestId: 9, code: ActionError.Unsupported },
@@ -781,11 +803,10 @@ describe('Server-Nachrichten', () => {
       rejects(snapshot, (v) => v.setUint8(ENTITY_AT + 20 + 18, 7), /Status/);
     });
 
-    it('PlayerInfo: unbekannte Seite, kaputtes UTF-8, zu langer Name', () => {
-      const info: ServerMessage = { type: 'playerInfo', id: 3, faction: Faction.Crew, name: 'Ben' };
-      rejects(info, (v) => v.setUint8(3, 2), /Seite/);
-      rejects(info, (v) => v.setUint8(6, 0xff), /UTF-8/);
-      rejects(info, (v) => v.setUint16(4, MAX_NAME_CHARS * 4 + 1, true), /String zu lang/);
+    it('PlayerInfo: kaputtes UTF-8, zu langer Name', () => {
+      const info: ServerMessage = { type: 'playerInfo', id: 3, name: 'Ben' };
+      rejects(info, (v) => v.setUint8(5, 0xff), /UTF-8/);
+      rejects(info, (v) => v.setUint16(3, MAX_NAME_CHARS * 4 + 1, true), /String zu lang/);
       expect(() => encodeServerMessage({ ...info, name: '🚓'.repeat(MAX_NAME_CHARS + 1) })).toThrow(
         ProtocolError,
       );
@@ -863,7 +884,7 @@ describe('Server-Nachrichten', () => {
       encodeServerMessage(welcome),
       encodeServerMessage(snapshot),
       encodeServerMessage({ ...snapshot, entities: [] }),
-      encodeServerMessage({ type: 'playerInfo', id: 3, faction: Faction.Police, name: 'Jörg 🚓' }),
+      encodeServerMessage({ type: 'playerInfo', id: 3, name: 'Jörg 🚓' }),
       encodeServerMessage({ type: 'kick', reason: KickReason.Violation }),
       encodeServerMessage(events),
       ...allEvents.map((event) => encodeServerMessage(single(event))),
@@ -882,6 +903,12 @@ describe('Server-Nachrichten', () => {
 });
 
 describe('Hilfsfunktionen', () => {
+  it('sendet Snapshots im Takt der Simulation: 30 pro Sekunde, einer pro Tick', () => {
+    expect(TICK_RATE).toBe(30);
+    expect(SNAPSHOT_RATE).toBe(TICK_RATE);
+    expect(TICK_MS * TICK_RATE).toBeCloseTo(1000, 9);
+  });
+
   it('rechnet den Blick vertikal zwischen int16 und int8 um', () => {
     expect(packEntityPitch(0)).toBe(0);
     expect(packEntityPitch(PITCH_LIMIT)).toBe(ENTITY_PITCH_MAX);

@@ -14,8 +14,12 @@ export interface SimInput {
 
 export const NEUTRAL_INPUT: SimInput = Object.freeze({ moveX: 0, moveZ: 0, yaw: 0, buttons: 0 });
 
-/** So viele Ticks hintereinander wiederholt der Server die letzte Eingabe, wenn eine fehlt. */
-export const MAX_INPUT_REPEATS = 6;
+/**
+ * So viele Ticks hintereinander wiederholt der Server die letzte Eingabe, wenn eine fehlt
+ * (100 ms). Danach rechnet er ohne Tasten: Eine Figur, deren Verbindung hängt, läuft und schießt
+ * nicht weiter.
+ */
+export const MAX_INPUT_REPEATS = 3;
 
 /**
  * Eingabe für einen Tick, zu dem keine Eingabe des Spielers vorliegt (z. B. weil die Verbindung
@@ -52,6 +56,13 @@ const MIN_APPROACH = 0.1;
 const CAST_MARGIN = SKIN / MIN_APPROACH;
 /** Toleranz, ab der ein zu kleiner Abstand als Fehler gilt. */
 const SKIN_TOLERANCE = 1e-4;
+/**
+ * Kleinere Korrekturen der Höhe am Boden werden ausgelassen. Die Abfrage nach unten liefert
+ * von Tick zu Tick Werte, die sich im Rauschen der float32-Rechnung unterscheiden. Ohne diese
+ * Schwelle änderte eine stehende Figur in jedem Tick ihr y um einige Zehnmillionstel Meter:
+ * Jeder Snapshot unterschiede sich vom vorigen, und eine Delta-Kompression sparte nichts.
+ */
+const GROUND_SNAP_EPSILON = 1e-5;
 
 /** Kürzere Richtungsvektoren gelten als "ohne Richtung" und machen eine Abfrage ungültig. */
 const MIN_DIRECTION = 1e-9;
@@ -389,7 +400,11 @@ export class SimWorld {
     const wishX = cos * mx + sin * mz;
     const wishZ = -sin * mx + cos * mz;
 
-    const speed = sprintDown && input.moveZ > 0 ? MOVE.sprintSpeed : MOVE.walkSpeed;
+    // Sprint nur, wenn "vorwärts" überwiegt (höchstens 45° neben der Blickrichtung). moveZ > 0
+    // allein reicht nicht: Die Richtung ist oben normiert, mit moveX 127 und moveZ 1 liefe die
+    // Figur sonst mit vollem Sprinttempo fast quer. Tastatur-Diagonalen (W+A) sprinten weiter.
+    const sprinting = sprintDown && input.moveZ > 0 && input.moveZ >= Math.abs(input.moveX);
+    const speed = sprinting ? MOVE.sprintSpeed : MOVE.walkSpeed;
     const targetVx = wishX * speed;
     const targetVz = wishZ * speed;
 
@@ -502,7 +517,7 @@ export class SimWorld {
       if (below && below.ny >= WALKABLE) {
         const drop = below.toi - SKIN / below.ny;
         if (drop <= STEP) {
-          this.py -= drop;
+          if (Math.abs(drop) >= GROUND_SNAP_EPSILON) this.py -= drop;
           this.moveGrounded = true;
         }
       }

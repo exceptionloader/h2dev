@@ -9,11 +9,15 @@ import {
   InputDevice,
   KickReason,
   LEAD_UNKNOWN,
+  MAX_CLIENT_MESSAGE_BYTES,
+  MAX_TICKET_BYTES,
   PITCH_LIMIT,
   PROTOCOL_VERSION,
   PlayerStatus,
+  SNAPSHOT_RATE,
   StateFlag,
   TICK_DT,
+  TICK_RATE,
   WEAPON_SLOTS,
   encodeClientMessage,
   packEntityPitch,
@@ -25,7 +29,7 @@ import { issueTicket } from '@heatrush/session';
 import { MAX_INPUT_REPEATS, MOVE } from '@heatrush/sim';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { DEFAULT_LIMITS } from '../src/index';
-import { SECRET, createHarness, type Harness } from './helpers';
+import { FakeConnection, SECRET, createHarness, type Harness } from './helpers';
 
 let h: Harness;
 
@@ -71,6 +75,43 @@ describe('Anmeldung', () => {
     expect(h.shard.getPlayerByUid('6')!.instanceId).toBeNull();
   });
 
+  it('nimmt ein echtes Ticket mit allen Angaben in voller Länge an (Hello unter 1.000 Bytes)', () => {
+    const ticket = issueTicket({
+      uid: '9'.repeat(64),
+      name: '🚓'.repeat(32),
+      secret: SECRET,
+      now: h.clock.now,
+      side: 'police',
+      instanceId: 'i'.repeat(128),
+    });
+    const bytes = hello(ticket);
+    expect(new TextEncoder().encode(ticket).byteLength).toBeLessThanOrEqual(MAX_TICKET_BYTES);
+    expect(bytes.byteLength).toBeLessThanOrEqual(MAX_CLIENT_MESSAGE_BYTES);
+    expect(MAX_CLIENT_MESSAGE_BYTES).toBeLessThanOrEqual(1000);
+    const conn = h.connect();
+    h.shard.onMessage(conn, bytes, true);
+    expect(conn.welcome()).toBeDefined();
+    expect(h.shard.getPlayerByUid('9'.repeat(64))).toMatchObject({
+      name: '🚓'.repeat(32),
+      instanceId: 'i'.repeat(128),
+      faction: Faction.Police,
+    });
+  });
+
+  it('lehnt ein Ticket ab, das älter als 30 Sekunden ist', () => {
+    const fresh = issueTicket({ uid: 'a', name: 'A', secret: SECRET, now: h.clock.now - 29_000 });
+    const stale = issueTicket({ uid: 'b', name: 'B', secret: SECRET, now: h.clock.now - 30_000 });
+    const ok = h.connect();
+    h.shard.onMessage(ok, hello(fresh), true);
+    expect(ok.welcome()).toBeDefined();
+    const late = h.connect();
+    h.shard.onMessage(late, hello(stale), true);
+    expect(late.kick()?.reason).toBe(KickReason.AuthFailed);
+    expect(h.telemetry.events.filter((event) => event.type === 'auth_failed')).toEqual([
+      expect.objectContaining({ error: 'expired' }),
+    ]);
+  });
+
   it('lehnt gefälschte, abgelaufene und fremd signierte Tickets ab', () => {
     const cases = [
       'kein-ticket',
@@ -86,6 +127,50 @@ describe('Anmeldung', () => {
     expect(h.shard.playerCount).toBe(0);
     expect(h.shard.pendingConnections).toBe(0);
     expect(h.telemetry.count('auth_failed')).toBe(3);
+  });
+
+  it('nimmt in Produktion nur Discord-Tickets mit geprüfter Instanz an', async () => {
+    h.dispose();
+    h = await createHarness({ requireDiscordTickets: true });
+    const ticket = (uid: string, instanceId?: string): string =>
+      issueTicket({
+        uid,
+        name: 'A',
+        secret: SECRET,
+        now: h.clock.now,
+        ...(instanceId === undefined ? {} : { instanceId }),
+      });
+    // Richtig signiert, aber aus der Entwickler-Anmeldung oder ohne Instanzprüfung: Ein falsch
+    // konfigurierter API-Server mit demselben Geheimnis darf damit niemanden ins Spiel bringen.
+    const rejected = [
+      ticket('dev:0123456789ab', 'i-1-gc-2-3'),
+      ticket('dev:0123456789ab'),
+      ticket('112233445566778899'),
+      ticket('abc', 'i-1-gc-2-3'),
+      ticket('1234', 'i-1-gc-2-3'),
+    ];
+    for (const value of rejected) {
+      const conn = h.connect();
+      h.shard.onMessage(conn, hello(value), true);
+      expect(conn.kick()?.reason).toBe(KickReason.AuthFailed);
+      expect(conn.welcome()).toBeUndefined();
+    }
+    expect(h.telemetry.events.filter((event) => event.type === 'auth_failed')).toEqual(
+      rejected.map(() => expect.objectContaining({ error: 'not_discord_ticket' })),
+    );
+    expect(h.shard.playerCount).toBe(0);
+    // Ein echtes Discord-Ticket mit Instanz kommt herein.
+    const ok = h.connect();
+    h.shard.onMessage(ok, hello(ticket('112233445566778899', 'i-1-gc-2-3')), true);
+    expect(ok.welcome()).toBeDefined();
+    expect(h.shard.playerCount).toBe(1);
+  });
+
+  it('nimmt Entwickler-Tickets ohne diese Vorgabe weiter an (lokale Entwicklung, Tests)', () => {
+    const conn = h.connect();
+    const ticket = issueTicket({ uid: 'dev:abc', name: 'A', secret: SECRET, now: h.clock.now });
+    h.shard.onMessage(conn, hello(ticket), true);
+    expect(conn.welcome()).toBeDefined();
   });
 
   it('lässt jedes Ticket nur einmal zu', () => {
@@ -136,14 +221,52 @@ describe('Anmeldung', () => {
     expect(h.shard.pendingConnections).toBe(0);
   });
 
-  it('begrenzt die Zahl wartender Verbindungen', async () => {
+  it('begrenzt die Zahl wartender Verbindungen und verdrängt dafür die älteste', async () => {
     h.dispose();
     h = await createHarness({ limits: { maxPendingConnections: 3 } });
-    const accepted = [h.connect(), h.connect(), h.connect()];
-    const rejected = h.connect();
-    expect(accepted.every((conn) => !conn.closed)).toBe(true);
-    expect(rejected.closed).toBe(true);
+    const [first, second, third] = [h.connect(), h.connect(), h.connect()];
+    const fourth = h.connect();
+    // Nicht die neue Verbindung fliegt raus, sondern die, die am längsten stumm geblieben ist.
+    expect(first.closed).toBe(true);
+    expect(first.kick()?.reason).toBe(KickReason.Timeout);
+    expect([second, third, fourth].map((conn) => conn.closed)).toEqual([false, false, false]);
     expect(h.shard.pendingConnections).toBe(3);
+    const fifth = h.connect();
+    expect(second.closed).toBe(true);
+    expect([third, fourth, fifth].map((conn) => conn.closed)).toEqual([false, false, false]);
+    expect(h.shard.pendingConnections).toBe(3);
+    expect(
+      h.telemetry.events.filter((event) => event.type === 'kick').map((event) => event.detail),
+    ).toEqual(['pending_evicted', 'pending_evicted']);
+  });
+
+  it('lässt sich durch stumme Verbindungen nicht für neue Spieler sperren', async () => {
+    h.dispose();
+    h = await createHarness({ limits: { maxPendingConnections: 4 } });
+    // Ein Angreifer hält alle Warteplätze besetzt und füllt jeden frei werdenden sofort nach.
+    const attacker = Array.from({ length: 4 }, () => h.connect());
+    for (let i = 0; i < 20; i++) {
+      const honest = h.join(`ehrlich-${i}`);
+      expect(honest.welcome(), `Anmeldung ${i}`).toBeDefined();
+      expect(honest.closed, `Anmeldung ${i}`).toBe(false);
+      attacker.push(h.connect());
+    }
+    expect(h.shard.playerCount).toBe(20);
+    expect(h.shard.pendingConnections).toBe(4);
+    // Verdrängt werden nur wartende Verbindungen, nie angemeldete Spieler.
+    expect(h.telemetry.count('leave')).toBe(0);
+    expect(attacker.filter((conn) => !conn.closed)).toHaveLength(4);
+  });
+
+  it('nimmt keine Verbindung an, wenn es keinen Warteplatz gibt', async () => {
+    h.dispose();
+    h = await createHarness({ limits: { maxPendingConnections: 0 } });
+    const conn = h.connect();
+    expect(conn.closed).toBe(true);
+    expect(h.shard.onConnect(new FakeConnection())).toBe(false);
+    expect(h.shard.pendingConnections).toBe(0);
+    h.ticks(3);
+    expect(h.shard.playerCount).toBe(0);
   });
 
   it('trennt bei einem zweiten Hello auf derselben Verbindung', () => {
@@ -177,6 +300,9 @@ describe('Nachrichten-Firewall', () => {
     const conn = h.join('1');
     h.shard.onMessage(conn, new TextEncoder().encode('{"type":"setMoney","amount":50000}'), false);
     expect(conn.kick()?.reason).toBe(KickReason.ProtocolError);
+    // Erkannt als Text-Frame, nicht erst als kaputte Binärnachricht im Decoder.
+    expect(h.telemetry.violations('text_frame')).toHaveLength(1);
+    expect(h.telemetry.violations('malformed')).toHaveLength(0);
   });
 
   it('ignoriert Nachrichten nach der Trennung', () => {
@@ -254,6 +380,9 @@ describe('Bewegung: nur der Server entscheidet', () => {
   it('erkennt und trennt einen Client, dessen Uhr schneller läuft als die des Servers', () => {
     const conn = h.join('cheater');
     let clientTick = h.shard.currentTick + 2;
+    // Erst vier Sekunden normal spielen, dann die Uhr auf doppelte Geschwindigkeit stellen.
+    h.ticks(120, () => h.input(conn, { ...sprint, tick: ++clientTick }));
+    expect(h.telemetry.violations()).toHaveLength(0);
     let kickedAt = -1;
     h.ticks(600, (tick) => {
       if (conn.closed) {
@@ -269,6 +398,25 @@ describe('Bewegung: nur der Server entscheidet', () => {
     expect(kickedAt).toBeGreaterThan(0);
     expect(kickedAt).toBeLessThan(150);
     expect(h.shard.playerCount).toBe(0);
+  });
+
+  it('trennt auch einen Client, dessen Uhr vom ersten Tick an zu schnell läuft', () => {
+    const conn = h.join('cheater');
+    let clientTick = h.shard.currentTick + 2;
+    let kickedAt = -1;
+    h.ticks(600, (tick) => {
+      if (conn.closed) {
+        if (kickedAt < 0) kickedAt = tick;
+        return;
+      }
+      h.input(conn, { ...sprint, tick: ++clientTick });
+      h.input(conn, { ...sprint, tick: ++clientTick });
+    });
+    expect(conn.kick()?.reason).toBe(KickReason.Violation);
+    // Direkt nach der Anmeldung gilt die Schonfrist (die Tick-Uhr des Clients ist da nur
+    // geschätzt). Danach dauert es so lange wie sonst auch.
+    expect(kickedAt).toBeGreaterThan(DEFAULT_LIMITS.earlyGraceTicks);
+    expect(kickedAt).toBeLessThan(DEFAULT_LIMITS.earlyGraceTicks + 100);
   });
 
   it('trennt auch bei nur 5 % zu schneller Uhr', () => {
@@ -396,14 +544,82 @@ describe('Eingabe-Regeln', () => {
     // Client sendet weiter Eingaben, bestätigt aber nie einen Snapshot (Event-Blocker).
     h.ticks(DEFAULT_LIMITS.ackPauseTicks + 30, () => h.input(conn, { ackTick: 0 }));
     const count = conn.snapshots().length;
-    expect(count).toBeGreaterThan(5);
-    expect(count).toBeLessThanOrEqual((DEFAULT_LIMITS.ackPauseTicks * 2) / 3 + 3);
+    // Genau so viele, wie in die Frist ohne Bestätigung passen: einer pro Tick.
+    expect(count).toBe(DEFAULT_LIMITS.ackPauseTicks);
     h.ticks(30, () => h.input(conn, { ackTick: 0 }));
     expect(conn.snapshots().length).toBe(count);
     h.ticks(DEFAULT_LIMITS.ackKickTicks, () => {
       if (!conn.closed) h.input(conn, { ackTick: 0 });
     });
     expect(conn.kick()?.reason).toBe(KickReason.Timeout);
+  });
+
+  it('wertet nur Bestätigungen für künftige Ticks als Verstoß: Sie sind ein Lebenszeichen, kein Empfangsbeweis', () => {
+    const conn = h.join('1');
+    const joinTick = h.shard.currentTick;
+    // Der Client liest keine einzige Nachricht des Servers und bestätigt nach der Uhr.
+    h.ticks(300, (tick) =>
+      h.input(conn, { tick: joinTick + tick + 3, ackTick: Math.max(0, joinTick + tick - 2) }),
+    );
+    // Bekannte Grenze: Das fällt nicht auf. Die Bestätigung belegt nur, dass der Client lebt.
+    expect(conn.closed).toBe(false);
+    expect(h.telemetry.violations()).toHaveLength(0);
+    // Was auffällt, ist allein eine Bestätigung für einen Tick, den es noch nicht gab.
+    h.input(conn, { ackTick: h.shard.currentTick + 1 });
+    expect(h.telemetry.violations('ack_invalid')).toHaveLength(1);
+  });
+
+  it('pausiert Snapshots nicht bei hoher, aber gleichmäßiger Latenz', () => {
+    const conn = h.join('1');
+    const ticks = 300;
+    // Jede Bestätigung kommt 20 Ticks nach ihrem Snapshot an (rund 670 ms Umlaufzeit). Die
+    // Verbindung ist langsam, hängt aber nicht.
+    h.ticks(ticks, () => h.input(conn, { ackTick: Math.max(0, h.shard.currentTick - 20) }));
+    expect(conn.closed).toBe(false);
+    // Nur ganz am Anfang fehlen ein paar: Die erste Bestätigung braucht eben 20 Ticks.
+    expect(conn.snapshots().length).toBeGreaterThan((ticks * SNAPSHOT_RATE) / TICK_RATE - 10);
+  });
+
+  it('bremst eine Leitung, die langsamer abfließt, als der Server sendet, obwohl Bestätigungen eintreffen', () => {
+    const conn = h.join('1');
+    h.ticks(30, () => h.input(conn));
+    // Die Leitung schafft nur 10 Snapshots pro Sekunde: Der Client bestätigt jeden dritten Tick
+    // den nächsten Snapshot, den er tatsächlich gelesen hat. Die Bestätigungen schreiten also
+    // voran, aber immer langsamer als der Server sendet.
+    const sentTicks = (): number[] => conn.snapshots().map((snapshot) => snapshot.tick);
+    let read = sentTicks().length;
+    let ack = sentTicks().at(-1)!;
+    let maxLag = 0;
+    h.ticks(1800, (tick) => {
+      if (tick % 3 === 0 && read < sentTicks().length) ack = sentTicks()[read++]!;
+      h.input(conn, { ackTick: ack });
+      maxLag = Math.max(maxLag, h.shard.currentTick - ack);
+    });
+    expect(conn.closed).toBe(false);
+    // Ohne Grenze wüchse der Stau in einer Minute auf rund 1.200 Snapshots, und der gelesene
+    // Snapshot wäre 40 Sekunden alt. Mit Grenze sendet der Server nur noch, was abfließt: Der
+    // Stau bleibt unter 45 Snapshots, der gelesene Snapshot unter 5 Sekunden alt.
+    expect(sentTicks().length - read).toBeLessThanOrEqual(DEFAULT_LIMITS.ackMaxLagTicks);
+    expect(maxLag).toBeLessThan(5 * TICK_RATE);
+    // Die Leitung bleibt dabei ausgelastet: rund 10 Snapshots pro Sekunde kommen an.
+    expect(read).toBeGreaterThan(550);
+  });
+
+  it('pausiert weiter, wenn die Bestätigungen stehen bleiben, und setzt danach sofort fort', () => {
+    const conn = h.join('1');
+    h.ticks(60, () => h.input(conn));
+    const frozenAck = conn.lastSnapshot()!.tick;
+    const before = conn.snapshots().length;
+    // Die Leitung hängt: Der Client sendet weiter, sieht aber keine neuen Snapshots.
+    h.ticks(90, () => h.input(conn, { ackTick: frozenAck }));
+    const during = conn.snapshots().length - before;
+    expect(during).toBeGreaterThan(0);
+    expect(during).toBeLessThanOrEqual(DEFAULT_LIMITS.ackPauseTicks + 1);
+    // Sobald wieder eine neuere Bestätigung eintrifft, läuft es im vollen Takt weiter.
+    const resumedAt = conn.snapshots().length;
+    h.ticks(30, () => h.input(conn));
+    expect(conn.snapshots().length - resumedAt).toBeGreaterThanOrEqual(SNAPSHOT_RATE - 1);
+    expect(conn.closed).toBe(false);
   });
 
   it('trennt Clients, die keine Eingaben mehr senden', async () => {
@@ -419,9 +635,17 @@ describe('Eingabe-Regeln', () => {
   it('begrenzt die Nachrichtenrate (Flooding)', async () => {
     // Eine Flut fällt zuerst als "zu weit in der Zukunft" auf.
     const conn = h.join('1');
+    h.ticks(DEFAULT_LIMITS.earlyGraceTicks + 10, () => h.input(conn));
     for (let i = 0; i < 1000 && !conn.closed; i++) h.input(conn);
     expect(conn.kick()?.reason).toBe(KickReason.Violation);
     expect(h.telemetry.violations('input_early').length).toBeGreaterThan(0);
+
+    // Direkt nach der Anmeldung zählen zu frühe Eingaben noch nicht (Schonfrist). Eine Flut
+    // stoppt dann das Zeitbudget.
+    const early = h.join('früh');
+    for (let i = 0; i < 1000 && !early.closed; i++) h.input(early);
+    expect(early.kick()?.reason).toBe(KickReason.Violation);
+    expect(h.telemetry.violations('rate_limit').length).toBeGreaterThanOrEqual(30);
 
     // Unabhängig davon greift das Zeitbudget pro Verbindung.
     const bucketOnly = await createHarness({
@@ -449,11 +673,185 @@ describe('Eingabe-Regeln', () => {
   });
 });
 
-describe('Snapshots', () => {
-  it('sendet 20 Snapshots pro Sekunde mit dem autoritativen Zustand', () => {
+describe('Zu frühe Eingaben ohne Schuld des Clients', () => {
+  const sprint = { moveZ: 127, yaw: 16384, buttons: Button.Sprint };
+
+  it('zählt zu frühe Eingaben 90 Ticks lang nicht, nachdem der Server selbst einen Rückstand gemeldet hat', () => {
     const conn = h.join('1');
+    let clientTick = h.shard.currentTick + 2;
+    h.ticks(30, () => h.input(conn, { ...sprint, tick: ++clientTick }));
+    // Aussetzer der Leitung: 10 Ticks kommt nichts an. Der Server meldet einen negativen Vorlauf.
+    h.ticks(10);
+    const report = conn.lastSnapshot()!;
+    expect(report.lead).toBeLessThan(0);
+    const graceEnd = report.tick + DEFAULT_LIMITS.earlyGraceTicks;
+    // Der Client stellt seine Uhr vor, während seine verspäteten Eingaben noch unterwegs sind,
+    // und landet dadurch zu weit vorn.
+    clientTick = h.shard.currentTick + 11;
+    let early = 0;
+    while (h.shard.currentTick < graceEnd) {
+      h.ticks(1, () => h.input(conn, { ...sprint, tick: ++clientTick }));
+      early++;
+    }
+    expect(early).toBeGreaterThan(80);
+    // Die Eingaben verfallen wie immer, zählen aber nicht als Verstoß.
+    expect(h.shard.getPlayerByUid('1')!.earlyInputs).toBe(early);
+    expect(h.telemetry.violations()).toHaveLength(0);
+    expect(conn.closed).toBe(false);
+    // Die Schonfrist endet 90 Ticks nach der letzten Meldung. Wer dann immer noch zu weit vorn
+    // ist, hat die Rückmeldung des Servers ignoriert.
+    h.ticks(10, () => h.input(conn, { ...sprint, tick: ++clientTick }));
+    expect(h.telemetry.violations('input_early')).toHaveLength(10);
+  });
+
+  it('simuliert zu frühe Eingaben auch in der Schonfrist nie (kein Tempogewinn)', () => {
+    const conn = h.join('1');
+    let clientTick = h.shard.currentTick + 2;
+    h.ticks(30, () => h.input(conn, { ...sprint, tick: ++clientTick }));
+    h.ticks(20);
+    const start = { ...h.shard.getPlayerByUid('1')!.state };
+    // Doppelt so viele Eingaben wie Ticks, alle weit voraus.
+    clientTick = h.shard.currentTick + 20;
+    h.ticks(60, () => {
+      h.input(conn, { ...sprint, tick: ++clientTick });
+      h.input(conn, { ...sprint, tick: ++clientTick });
+    });
+    const state = h.shard.getPlayerByUid('1')!.state;
+    expect(Math.hypot(state.x - start.x, state.z - start.z)).toBeLessThan(0.01);
+    expect(h.shard.getPlayerByUid('1')!.earlyInputs).toBe(120);
+  });
+
+  it('zählt zu frühe Eingaben direkt nach der Anmeldung nicht: Die Tick-Uhr ist da nur geschätzt', () => {
+    const conn = h.join('1');
+    const joinTick = h.shard.currentTick;
+    // Das Hello kam verzögert an: Der Client schätzt den Server 30 Ticks zu weit voraus.
+    let clientTick = joinTick + 30;
+    h.ticks(10, () => h.input(conn, { ...sprint, tick: ++clientTick }));
+    expect(h.shard.getPlayerByUid('1')!.earlyInputs).toBe(10);
+    expect(h.telemetry.violations()).toHaveLength(0);
+    // Wer nach der Schonfrist immer noch zu weit vorn ist, hat die Rückmeldung ignoriert.
+    h.ticks(DEFAULT_LIMITS.earlyGraceTicks - 10, () =>
+      h.input(conn, { ...sprint, tick: ++clientTick }),
+    );
+    expect(h.telemetry.violations()).toHaveLength(0);
+    h.ticks(5, () => h.input(conn, { ...sprint, tick: ++clientTick }));
+    expect(h.telemetry.violations('input_early')).toHaveLength(5);
+  });
+
+  it('gibt keine Schonfrist, solange der Server keinen Rückstand gemeldet hat', () => {
+    const conn = h.join('1');
+    let clientTick = h.shard.currentTick + 2;
+    h.ticks(DEFAULT_LIMITS.earlyGraceTicks + 10, () =>
+      h.input(conn, { ...sprint, tick: ++clientTick }),
+    );
+    // Ohne vorherigen Aussetzer: Diese Uhr läuft einfach zu weit vorn.
+    clientTick = h.shard.currentTick + 11;
+    h.ticks(10, () => h.input(conn, { ...sprint, tick: ++clientTick }));
+    expect(h.telemetry.violations('input_early')).toHaveLength(10);
+  });
+
+  describe('Rückstand der Tick-Schleife', () => {
+    let behind = 0;
+
+    beforeEach(async () => {
+      behind = 0;
+      h.dispose();
+      h = await createHarness({ ticksBehind: () => behind });
+    });
+
+    it('misst zu frühe Eingaben an der Uhr, nicht am Tick-Zähler, wenn Ticks fällig sind', () => {
+      const conn = h.join('1');
+      h.ticks(10, () => h.input(conn, sprint));
+      // Der Prozess stand 14 Ticks lang (z. B. Garbage Collection). Die Eingaben der ehrlichen
+      // Clients aus dieser Zeit werden gelesen, bevor die Ticks nachgeholt sind.
+      behind = 14;
+      const tick = h.shard.currentTick;
+      const limit = tick + behind + DEFAULT_LIMITS.maxFutureTicks;
+      for (let t = tick + 4; t <= limit; t++) h.input(conn, { ...sprint, tick: t });
+      expect(h.shard.getPlayerByUid('1')!.earlyInputs).toBe(0);
+      expect(h.telemetry.violations()).toHaveLength(0);
+      // Jede dieser Eingaben wird in ihrem Tick simuliert, wenn die Schleife aufholt.
+      behind = 0;
+      h.ticks(limit - tick);
+      expect(h.shard.getPlayerByUid('1')!.lastAppliedTick).toBe(limit);
+      expect(h.shard.getPlayerByUid('1')!.lateInputs).toBe(0);
+    });
+
+    it('lässt auch im Rückstand nichts zu, was weiter als 8 Ticks vor der Uhr liegt', () => {
+      const conn = h.join('1');
+      h.ticks(10, () => h.input(conn, sprint));
+      behind = 14;
+      const tooFar = h.shard.currentTick + behind + DEFAULT_LIMITS.maxFutureTicks + 1;
+      h.input(conn, { ...sprint, tick: tooFar });
+      expect(h.shard.getPlayerByUid('1')!.earlyInputs).toBe(1);
+      behind = 0;
+      h.ticks(40);
+      expect(h.shard.getPlayerByUid('1')!.lastAppliedTick).toBeLessThan(tooFar);
+    });
+
+    it('zählt nach einem eigenen Rückstand eine Zeit lang niemandem zu frühe Eingaben an', () => {
+      const a = h.join('a');
+      const b = h.join('b');
+      h.ticks(10, () => {
+        h.input(a, sprint);
+        h.input(b, sprint);
+      });
+      behind = 14;
+      h.input(a, { ...sprint, tick: h.shard.currentTick + 40 });
+      behind = 0;
+      // Nach dem Aufholen sind die Uhren der Clients durcheinander. Das gilt für alle, auch für
+      // die, die während des Rückstands gar nichts geschickt haben.
+      const grace = DEFAULT_LIMITS.earlyGraceTicks + 14;
+      let tickA = h.shard.currentTick + 60;
+      let tickB = h.shard.currentTick + 60;
+      h.ticks(grace, () => {
+        h.input(a, { ...sprint, tick: ++tickA });
+        h.input(b, { ...sprint, tick: ++tickB });
+      });
+      expect(h.shard.getPlayerByUid('b')!.earlyInputs).toBe(grace);
+      expect(h.telemetry.violations()).toHaveLength(0);
+      h.ticks(5, () => {
+        h.input(a, { ...sprint, tick: ++tickA });
+        h.input(b, { ...sprint, tick: ++tickB });
+      });
+      expect(h.telemetry.violations('input_early')).toHaveLength(10);
+    });
+
+    it('wertet einen einzelnen fälligen Tick nicht als Rückstand des Servers', () => {
+      const conn = h.join('1');
+      h.ticks(DEFAULT_LIMITS.earlyGraceTicks + 10, () => h.input(conn, sprint));
+      // Der Zeitgeber feuert eine Millisekunde zu spät: Das ist Alltag und keine Entschuldigung.
+      behind = 1;
+      h.input(conn, { ...sprint, tick: h.shard.currentTick + 40 });
+      expect(h.telemetry.violations('input_early')).toHaveLength(1);
+    });
+
+    it('begrenzt einen unsinnig gemeldeten Rückstand', () => {
+      const conn = h.join('1');
+      h.ticks(10, () => h.input(conn, sprint));
+      for (const value of [1e9, Infinity, NaN, -5]) {
+        behind = value;
+        const far =
+          h.shard.currentTick + DEFAULT_LIMITS.maxBacklogTicks + DEFAULT_LIMITS.maxFutureTicks + 1;
+        const before = h.shard.getPlayerByUid('1')!.earlyInputs;
+        h.input(conn, { ...sprint, tick: far + before });
+        expect(h.shard.getPlayerByUid('1')!.earlyInputs, String(value)).toBe(before + 1);
+      }
+    });
+  });
+});
+
+describe('Snapshots', () => {
+  it('sendet in jedem Tick einen Snapshot mit dem autoritativen Zustand (30 pro Sekunde)', () => {
+    const conn = h.join('1');
+    const joinTick = h.shard.currentTick;
     h.ticks(30, () => h.input(conn));
-    expect(conn.snapshots()).toHaveLength(20);
+    expect(SNAPSHOT_RATE).toBe(30);
+    expect(conn.snapshots()).toHaveLength(SNAPSHOT_RATE);
+    // Lückenlos: Jeder Tick hat seinen Snapshot, die Abstände sind gleichmäßig.
+    expect(conn.snapshots().map((snapshot) => snapshot.tick)).toEqual(
+      Array.from({ length: 30 }, (_, i) => joinTick + 1 + i),
+    );
     const last = conn.lastSnapshot()!;
     expect(last.tick).toBe(h.shard.currentTick);
     expect(last.lead).toBe(2);
@@ -470,9 +868,7 @@ describe('Snapshots', () => {
     });
     const idB = b.welcome()!.playerId;
     expect(a.lastSnapshot()!.entities.map((entity) => entity.id)).toEqual([idB]);
-    expect(a.playerInfos()).toEqual([
-      { type: 'playerInfo', id: idB, faction: Faction.Crew, name: 'Ben' },
-    ]);
+    expect(a.playerInfos()).toEqual([{ type: 'playerInfo', id: idB, name: 'Ben' }]);
     // In keiner Nachricht an A taucht die Konto-ID von B auf.
     expect(JSON.stringify(a.sent)).not.toContain('discord-id-b');
   });
@@ -582,7 +978,7 @@ describe('Seite und Eingabegerät', () => {
     expect(police.welcome()!.resumed).toBe(false);
   });
 
-  it('meldet anderen die Seite in den Stammdaten und im Aussehen', () => {
+  it('zeigt anderen die Seite nur am Aussehen, nie als Datenfeld in den Stammdaten', () => {
     const robber = h.join('r', 'Rita');
     const cop = h.join('p', 'Paul', { side: 'police' });
     h.ticks(6, () => {
@@ -591,14 +987,82 @@ describe('Seite und Eingabegerät', () => {
     });
     const copId = cop.welcome()!.playerId;
     const robberId = robber.welcome()!.playerId;
-    expect(robber.playerInfos()).toEqual([
-      { type: 'playerInfo', id: copId, faction: Faction.Police, name: 'Paul' },
-    ]);
-    expect(cop.playerInfos()).toEqual([
-      { type: 'playerInfo', id: robberId, faction: Faction.Crew, name: 'Rita' },
-    ]);
+    // Die Stammdaten nennen ID und Namen, sonst nichts.
+    expect(robber.playerInfos()).toEqual([{ type: 'playerInfo', id: copId, name: 'Paul' }]);
+    expect(cop.playerInfos()).toEqual([{ type: 'playerInfo', id: robberId, name: 'Rita' }]);
+    // Dass Paul Polizist ist, sieht man an seiner Uniform.
     expect(unpackLook(robber.lastSnapshot()!.entities[0]!.look).faction).toBe(Faction.Police);
     expect(unpackLook(cop.lastSnapshot()!.entities[0]!.look).faction).toBe(Faction.Crew);
+    // Außerhalb von Welcome (eigene Seite) und look steht die Seite in keiner Nachricht.
+    for (const message of [...robber.sent, ...cop.sent]) {
+      if (message.type !== 'welcome') expect(message).not.toHaveProperty('faction');
+    }
+  });
+
+  it('lässt Crew und Polizei getrennt an den Spawns ihrer Seite einsteigen', () => {
+    const level = h.world.level;
+    const at = (side: 'crew' | 'police', n: number) => {
+      const spawns = level.spawns.filter((spawn) => spawn.side === side);
+      const spawn = spawns[n % spawns.length]!;
+      return { x: spawn.position[0], z: spawn.position[2], yaw: spawn.yaw };
+    };
+    const place = (conn: FakeConnection) => {
+      const welcome = conn.welcome()!;
+      return { x: welcome.state.x, z: welcome.state.z, yaw: welcome.yaw };
+    };
+    const near = (actual: { x: number; z: number; yaw: number }, expected: typeof actual): void => {
+      expect(actual.x).toBeCloseTo(expected.x, 4);
+      expect(actual.z).toBeCloseTo(expected.z, 4);
+      expect(actual.yaw).toBe(expected.yaw);
+    };
+    // Abwechselnd anmelden: Jede Seite zählt ihre Spawns für sich durch.
+    const crew: FakeConnection[] = [];
+    const police: FakeConnection[] = [];
+    for (let i = 0; i < 10; i++) {
+      crew.push(h.join(`crew-${i}`));
+      if (i < 6) police.push(h.join(`police-${i}`, 'Polizei', { side: 'police' }));
+    }
+    crew.forEach((conn, n) => near(place(conn), at('crew', n)));
+    police.forEach((conn, n) => near(place(conn), at('police', n)));
+    // Mehr Spieler als Spawns: Es geht bei den Spawns der eigenen Seite von vorn los.
+    expect(level.spawns.filter((spawn) => spawn.side === 'crew')).toHaveLength(8);
+    expect(level.spawns.filter((spawn) => spawn.side === 'police')).toHaveLength(4);
+    near(place(crew[8]!), at('crew', 0));
+    near(place(police[4]!), at('police', 0));
+    // Niemand steigt am Sammelpunkt der Gegenseite ein: Der liegt über 30 m entfernt.
+    for (const conn of crew) expect(Math.hypot(place(conn).x, place(conn).z)).toBeLessThan(5);
+    for (const conn of police) expect(Math.hypot(place(conn).x, place(conn).z)).toBeGreaterThan(35);
+  });
+
+  it('setzt eine Figur nach dem Sturz in den Abgrund an den Spawn der eigenen Seite zurück', () => {
+    const cop = h.join('p', 'Paul', { side: 'police' });
+    const spawn = { ...cop.welcome()!.state };
+    // Vom Polizei-Spawn im Südosten zur Lücke in der Westwand sprinten (sie reicht von z = -10
+    // bis z = 10). Bei z = -5 liegt kein Hindernis im Weg.
+    let minY = 0;
+    let respawned = false;
+    h.ticks(900, () => {
+      const state = h.shard.getPlayerByUid('p')!.state;
+      const wasFalling = minY < -5;
+      minY = Math.min(minY, state.y);
+      if (wasFalling && state.y > -1) respawned = true;
+      if (respawned) {
+        h.input(cop);
+      } else if (state.z < -6) {
+        // Erst nach Norden bis auf Höhe der Lücke, dann nach Westen.
+        h.input(cop, { moveZ: 127, yaw: 0, buttons: Button.Sprint });
+      } else {
+        h.input(cop, { moveZ: 127, yaw: 49152, buttons: Button.Sprint });
+      }
+    });
+    expect(minY).toBeLessThan(-5);
+    expect(respawned).toBe(true);
+    const state = h.shard.getPlayerByUid('p')!.state;
+    // Wieder am eigenen Spawn (bis auf die Schritte der Eingaben, die noch unterwegs waren),
+    // nicht bei der Crew in der Mitte.
+    expect(Math.hypot(state.x - spawn.x, state.z - spawn.z)).toBeLessThan(1);
+    expect(Math.hypot(state.x, state.z)).toBeGreaterThan(35);
+    expect(h.telemetry.count('audit_fail')).toBe(0);
   });
 
   it('lässt die Seite durch keine Nachricht des Clients ändern', () => {
@@ -824,18 +1288,24 @@ describe('Neue Eingabefelder', () => {
 
   it('übernimmt keinen Wert aus einer abgelehnten Eingabe', () => {
     const conn = h.join('1');
-    h.ticks(3, () => h.input(conn, { slot: 1, target: 5 }));
-    h.ticks(2);
-    const before = { ...h.shard.getPlayerByUid('1')! };
+    h.ticks(DEFAULT_LIMITS.earlyGraceTicks + 10, () => h.input(conn, { slot: 1, target: 5 }));
     // Zu weit in der Zukunft: verfällt und zählt als Verstoß.
-    h.input(conn, { tick: h.shard.currentTick + 100, buttons: Button.Fire, slot: 3, target: 99 });
-    h.ticks(MAX_INPUT_REPEATS - 2);
-    expect(h.shard.getPlayerByUid('1')!).toMatchObject({
-      buttons: before.buttons,
-      slot: 1,
-      target: 5,
-    });
+    const tooEarly = h.shard.currentTick + 100;
+    h.input(conn, { tick: tooEarly, buttons: Button.Fire, slot: 3, target: 99 });
     expect(h.telemetry.violations('input_early')).toHaveLength(1);
+    // Die beiden Eingaben davor liegen noch beim Server und gelten wie gehabt.
+    h.ticks(2);
+    expect(h.shard.getPlayerByUid('1')!).toMatchObject({ buttons: 0, slot: 1, target: 5 });
+    // Auch wenn der Tick der abgelehnten Eingabe gekommen ist, gilt nichts von ihr.
+    for (let i = 0; i < 105; i++) {
+      h.ticks(1);
+      const player = h.shard.getPlayerByUid('1')!;
+      expect(player.buttons).toBe(0);
+      expect(player.slot).toBe(1);
+      expect(player.target).not.toBe(99);
+    }
+    expect(h.shard.currentTick).toBeGreaterThan(tooEarly);
+    expect(h.shard.getPlayerByUid('1')!.lastAppliedTick).toBeLessThan(tooEarly);
   });
 });
 

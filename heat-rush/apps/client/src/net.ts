@@ -1,5 +1,17 @@
-/** Fehler mit einem deutschen Text, der dem Spieler direkt angezeigt werden darf. */
-export class UserError extends Error {}
+import { msg, type Message, type TextKey, type TextParams } from './i18n';
+
+/**
+ * Fehler mit einer Meldung, die dem Spieler direkt angezeigt werden darf. Die Meldung ist ein
+ * Schlüssel der Sprachdateien und wird erst beim Anzeigen übersetzt.
+ */
+export class UserError extends Error {
+  readonly text: Message;
+
+  constructor(key: TextKey, params?: TextParams) {
+    super(key);
+    this.text = msg(key, params);
+  }
+}
 
 const REQUEST_TIMEOUT_MS = 15_000;
 
@@ -38,18 +50,14 @@ export async function postJson(path: string, body: unknown): Promise<unknown> {
       signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
     });
   } catch {
-    throw new UserError('Der Server ist nicht erreichbar.');
+    throw new UserError('error.serverUnreachable');
   }
-  if (response.status === 403) {
-    throw new UserError('Bitte starte HEAT RUSH über den App Launcher in Discord.');
-  }
-  if (response.status === 429) {
-    throw new UserError('Zu viele Anmeldeversuche. Bitte warte einen Moment.');
-  }
-  if (!response.ok) throw new UserError(`Anmeldung fehlgeschlagen (Fehler ${response.status}).`);
+  if (response.status === 403) throw new UserError('error.useLauncher');
+  if (response.status === 429) throw new UserError('error.tooManyLogins');
+  if (!response.ok) throw new UserError('error.loginStatus', { status: response.status });
   try {
     return await response.json();
   } catch {
-    throw new UserError('Unerwartete Antwort vom Server.');
+    throw new UserError('error.unexpectedResponse');
   }
 }

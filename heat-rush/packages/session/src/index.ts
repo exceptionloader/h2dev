@@ -7,9 +7,17 @@
  */
 import { createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
 
-export const TICKET_VERSION = 1;
+/**
+ * Version des Ticket-Formats. Sie geht in die Signatur ein: Ein Ticket einer anderen Version
+ * hat für diesen Code keine gültige Signatur. Version 2: Der Anspruch `side` ist Pflicht.
+ */
+export const TICKET_VERSION = 2;
 export const MIN_SECRET_LENGTH = 32;
-export const DEFAULT_TICKET_TTL_MS = 60_000;
+/**
+ * Ein Ticket gilt 30 Sekunden. Der Client löst es direkt nach dem Ausstellen ein, mehr Zeit
+ * braucht nur, wer es abgefangen hat.
+ */
+export const DEFAULT_TICKET_TTL_MS = 30_000;
 const MAX_NAME_LENGTH = 32;
 /** Erlaubte Form einer Activity-Instanz-ID. Sie wird in eine URL eingesetzt. */
 export const INSTANCE_ID_PATTERN = /^[A-Za-z0-9_-]{1,128}$/;

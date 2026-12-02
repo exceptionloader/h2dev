@@ -1,3 +1,4 @@
+import type { Side } from '@heatrush/content';
 import {
   ActionError,
   EntityFlag,
@@ -10,7 +11,6 @@ import {
   PROTOCOL_VERSION,
   PlayerStatus,
   ProtocolError,
-  SNAPSHOT_RATE,
   StateFlag,
   TICK_DT,
   TICK_RATE,
@@ -114,7 +114,10 @@ class Player implements PlayerView {
   target = 0;
   viewDelay = DEFAULT_VIEW_DELAY;
 
-  /** Eingaben für kommende Ticks, nach Tick-Nummer. Höchstens maxFutureTicks Einträge. */
+  /**
+   * Eingaben für kommende Ticks, nach Tick-Nummer. Höchstens maxFutureTicks Einträge, im
+   * Rückstand des Servers zusätzlich maxBacklogTicks.
+   */
   readonly inputs = new Map<number, InputMessage>();
   /** Höchste Tick-Nummer, die der Client bisher geschickt hat (0 = noch keine). */
   lastReceivedTick = 0;
@@ -128,6 +131,12 @@ class Player implements PlayerView {
   missedTicks = 0;
   /** Server-Tick, in dem zuletzt irgendein Eingabe-Frame ankam (für die Zeitüberschreitung). */
   lastInputTick: number;
+  /**
+   * Bis zu diesem Tick zählen zu frühe Eingaben nicht als Verstoß: Der Client hat sich gerade
+   * erst angemeldet, oder der Server hat ihm selbst einen Rückstand gemeldet (siehe
+   * Limits.earlyGraceTicks).
+   */
+  earlyGraceUntilTick = 0;
 
   lastSentSnapshotTick: number;
   lastAckedTick: number;
@@ -146,6 +155,8 @@ class Player implements PlayerView {
     readonly instanceId: string | null,
     readonly faction: Faction,
     readonly device: InputDevice,
+    /** Seite in der Schreibweise der Level-Daten, dazu der wievielte Spawn dieser Seite. */
+    readonly side: Side,
     readonly spawnIndex: number,
     state: CharacterState,
     yaw: number,
@@ -204,7 +215,22 @@ export interface ShardOptions {
   now?: () => number;
   limits?: Partial<Limits>;
   interest?: InterestPolicy;
+  /**
+   * Wie viele Ticks nach der Uhr fällig, aber noch nicht simuliert sind. Die Tick-Schleife
+   * liefert das (siehe server.ts). Ohne Angabe gilt 0: tick() wird dann von außen im Takt
+   * aufgerufen (Tests).
+   */
+  ticksBehind?: () => number;
+  /**
+   * Nur Tickets aus der Discord-Anmeldung annehmen (Produktion): Die Konto-ID muss eine
+   * Discord-ID sein und das Ticket eine geprüfte Activity-Instanz nennen. Tickets der
+   * Entwickler-Anmeldung ("dev:...") und Tickets ohne Instanz werden abgelehnt. Standard: false.
+   */
+  requireDiscordTickets?: boolean;
 }
+
+/** Form einer Discord-Konto-ID (Snowflake): nur Ziffern. */
+const DISCORD_USER_ID = /^\d{5,25}$/;
 
 /**
  * Ein Shard: die autoritative Spielwelt für bis zu maxPlayers Spieler.
@@ -226,16 +252,21 @@ export class Shard {
   private readonly now: () => number;
   private readonly limits: Limits;
   private readonly interest: InterestPolicy;
+  private readonly ticksBehind: () => number;
+  private readonly requireDiscordTickets: boolean;
 
+  /** Verbindungen in der Reihenfolge ihres Eintreffens (eine Map behält sie bei). */
   private readonly sessions = new Map<Connection, Session>();
   private readonly players = new Map<number, Player>();
   private readonly playersByUid = new Map<string, Session>();
   private readonly replayGuard = new TicketReplayGuard();
   private pendingCount = 0;
   private nextPlayerId = 1;
-  private nextSpawn = 0;
+  /** Pro Seite ein eigener Zähler: Crew und Polizei verteilen sich getrennt auf ihre Spawns. */
+  private readonly nextSpawn: Record<Side, number> = { crew: 0, police: 0 };
   private tickCount = 0;
-  private snapshotAccumulator = 0;
+  /** Bis zu diesem Tick zählen zu frühe Eingaben bei niemandem: Der Server war im Rückstand. */
+  private serverLateGraceUntilTick = 0;
 
   constructor(options: ShardOptions) {
     this.world = options.world;
@@ -249,6 +280,8 @@ export class Shard {
       violationWeights: { ...DEFAULT_LIMITS.violationWeights, ...options.limits?.violationWeights },
     };
     this.interest = options.interest ?? ALL_VISIBLE;
+    this.ticksBehind = options.ticksBehind ?? (() => 0);
+    this.requireDiscordTickets = options.requireDiscordTickets ?? false;
     if (this.maxPlayers > MAX_SNAPSHOT_ENTITIES + 1) {
       throw new Error(`maxPlayers darf höchstens ${MAX_SNAPSHOT_ENTITIES + 1} sein`);
     }
@@ -278,8 +311,15 @@ export class Shard {
   // Ereignisse aus der Transportschicht
   // -------------------------------------------------------------------------
 
-  /** Liefert false, wenn die Verbindung sofort abgelehnt wurde. */
+  /**
+   * Liefert false, wenn die Verbindung sofort abgelehnt wurde. Die Transportschicht muss auch
+   * dann noch Fehler dieser Verbindung abfangen: Sie ist offen, bis sie wirklich geschlossen ist.
+   */
   onConnect(conn: Connection): boolean {
+    // Sind alle Warteplätze belegt, fliegt die Verbindung raus, die am längsten stumm geblieben
+    // ist, nicht die neue. Sonst könnte jemand ohne Ticket mit ein paar offenen Verbindungen die
+    // Anmeldung für alle sperren. Ein echter Client sendet sein Hello sofort.
+    if (this.pendingCount >= this.limits.maxPendingConnections) this.evictOldestPending();
     if (this.pendingCount >= this.limits.maxPendingConnections) {
       conn.close();
       return false;
@@ -287,6 +327,14 @@ export class Shard {
     this.sessions.set(conn, new Session(conn, this.tickCount, this.limits));
     this.pendingCount++;
     return true;
+  }
+
+  private evictOldestPending(): void {
+    for (const session of this.sessions.values()) {
+      if (session.phase !== 'pending') continue;
+      this.kick(session, KickReason.Timeout, 'pending_evicted');
+      return;
+    }
   }
 
   onMessage(conn: Connection, data: Uint8Array, isBinary: boolean): void {
@@ -364,6 +412,21 @@ export class Shard {
       this.kick(session, KickReason.AuthFailed, result.error);
       return;
     }
+    if (
+      this.requireDiscordTickets &&
+      (!DISCORD_USER_ID.test(result.claims.uid) || result.claims.iid === undefined)
+    ) {
+      // Gültig signiert, aber nicht aus der Discord-Anmeldung mit Instanzprüfung: ein Ticket der
+      // Entwickler-Anmeldung oder eines API-Servers mit abgeschalteter Prüfung. Beides darf in
+      // Produktion nie ins Spiel, auch wenn der API-Server falsch konfiguriert ist.
+      this.telemetry.emit({
+        type: 'auth_failed',
+        tick: this.tickCount,
+        error: 'not_discord_ticket',
+      });
+      this.kick(session, KickReason.AuthFailed, 'not_discord_ticket');
+      return;
+    }
     if (!this.replayGuard.redeem(result.claims, now)) {
       this.telemetry.emit({ type: 'auth_failed', tick: this.tickCount, error: 'ticket_reused' });
       this.kick(session, KickReason.AuthFailed, 'ticket_reused');
@@ -372,7 +435,8 @@ export class Shard {
     const { uid, name } = result.claims;
     const instanceId = result.claims.iid ?? null;
     // Die Seite steht nur im signierten Ticket. Der Client kann sie hier nicht wählen.
-    const faction = result.claims.side === 'police' ? Faction.Police : Faction.Crew;
+    const side: Side = result.claims.side;
+    const faction = side === 'police' ? Faction.Police : Faction.Crew;
 
     // Ein Konto, eine Spielfigur: Eine neue Anmeldung ersetzt die alte Verbindung.
     const existing = this.playersByUid.get(uid);
@@ -384,7 +448,8 @@ export class Shard {
     }
 
     const id = this.allocatePlayerId();
-    const spawnIndex = this.nextSpawn++;
+    // Jede Seite hat eigene Spawns. Niemand steigt am Sammelpunkt der Gegenseite ein.
+    const spawnIndex = this.nextSpawn[side]++;
     const player = new Player(
       id,
       uid,
@@ -392,11 +457,16 @@ export class Shard {
       instanceId,
       faction,
       message.device,
+      side,
       spawnIndex,
-      this.world.spawnState(spawnIndex),
-      this.world.spawnYaw(spawnIndex),
+      this.world.spawnStateFor(side, spawnIndex),
+      this.world.spawnYawFor(side, spawnIndex),
       this.tickCount,
     );
+    // Die Tick-Uhr des Clients ist am Anfang nur geschätzt (aus einer einzigen Laufzeitmessung
+    // beim Verbindungsaufbau). Kam sein Hello verzögert an, liegt er zu weit vorn, bis die erste
+    // Rückmeldung ihn korrigiert. Das ist kein Speedhack.
+    player.earlyGraceUntilTick = this.tickCount + this.limits.earlyGraceTicks;
     session.player = player;
     session.phase = 'active';
     this.pendingCount--;
@@ -466,14 +536,46 @@ export class Shard {
       player.lateInputs++;
       return;
     }
-    if (message.tick > this.tickCount + this.limits.maxFutureTicks) {
+    // Erst mit dem Tick-Zähler vergleichen. Die Uhr wird nur gelesen, wenn es darauf ankommt.
+    if (
+      message.tick > this.tickCount + this.limits.maxFutureTicks &&
+      message.tick > this.tickCount + this.backlog() + this.limits.maxFutureTicks
+    ) {
       // Zu weit voraus: Der Client läuft schneller als die Server-Uhr (Speedhack) oder seine
-      // Uhr ist verstellt. Die Eingabe verfällt.
+      // Uhr ist verstellt. Die Eingabe verfällt in jedem Fall.
       player.earlyInputs++;
-      this.addViolation(session, 'input_early', this.limits.violationWeights.inputEarly);
+      // Als Verstoß zählt sie nur, wenn der Client keinen Anlass hatte, seine Uhr vorzustellen.
+      if (
+        this.tickCount >= player.earlyGraceUntilTick &&
+        this.tickCount >= this.serverLateGraceUntilTick
+      ) {
+        this.addViolation(session, 'input_early', this.limits.violationWeights.inputEarly);
+      }
       return;
     }
     player.inputs.set(message.tick, message);
+  }
+
+  /**
+   * Zahl der Ticks, die nach der Uhr fällig, aber noch nicht simuliert sind, begrenzt auf
+   * maxBacklogTicks. Steht der Prozess kurz (Garbage Collection, überlasteter Host), werden die
+   * wartenden Eingaben gelesen, bevor der Tick-Zähler aufgeholt hat. Gemessen am stehen
+   * gebliebenen Zähler sähen pünktliche Eingaben dann wie ein Speedhack aus.
+   *
+   * War der Server im Rückstand, beginnt außerdem eine Schonfrist für alle: Nach dem Aufholen
+   * sind die Tick-Uhren der Clients kurz durcheinander, und das ist nicht ihre Schuld.
+   */
+  private backlog(): number {
+    const reported = this.ticksBehind();
+    // Der Vergleich schließt NaN und negative Werte aus.
+    const behind = reported > 0 ? Math.min(this.limits.maxBacklogTicks, Math.floor(reported)) : 0;
+    if (behind >= this.limits.serverLateTicks) {
+      this.serverLateGraceUntilTick = Math.max(
+        this.serverLateGraceUntilTick,
+        this.tickCount + behind + this.limits.earlyGraceTicks,
+      );
+    }
+    return behind;
   }
 
   // -------------------------------------------------------------------------
@@ -508,6 +610,9 @@ export class Shard {
 
   /** Simuliert genau einen Server-Tick. */
   tick(): void {
+    // Den eigenen Rückstand auch hier festhalten: Nach einem Stillstand läuft manchmal erst
+    // dieser Tick, und die wartenden Eingaben werden danach gelesen.
+    this.backlog();
     this.tickCount++;
     const tick = this.tickCount;
 
@@ -543,14 +648,12 @@ export class Shard {
       this.simulatePlayer(player);
     }
 
-    // Snapshots mit SNAPSHOT_RATE pro Sekunde, gleichmäßig über die Ticks verteilt
-    this.snapshotAccumulator += SNAPSHOT_RATE;
-    if (this.snapshotAccumulator >= TICK_RATE) {
-      this.snapshotAccumulator -= TICK_RATE;
-      const nowMs = this.now();
-      for (const session of this.sessions.values()) {
-        if (session.phase === 'active' && session.player)
-          this.sendSnapshot(session, session.player, nowMs);
+    // Ein Snapshot pro Tick (SNAPSHOT_RATE = TICK_RATE). Ob ein Client ihn bekommt, entscheiden
+    // die Pause ohne Bestätigungen und der Sendepuffer in sendSnapshot.
+    const nowMs = this.now();
+    for (const session of this.sessions.values()) {
+      if (session.phase === 'active' && session.player) {
+        this.sendSnapshot(session, session.player, nowMs);
       }
     }
   }
@@ -614,7 +717,7 @@ export class Shard {
     }
 
     if (after.y < this.world.level.killY) {
-      after = this.world.spawnState(player.spawnIndex);
+      after = this.world.spawnStateFor(player.side, player.spawnIndex);
     }
     player.state = after;
   }
@@ -626,8 +729,30 @@ export class Shard {
   private sendSnapshot(session: Session, viewer: Player, nowMs: number): void {
     const tick = this.tickCount;
     // Ohne Bestätigungen gibt es keine neuen Snapshots (siehe ackKickTicks für die Trennung).
-    if (viewer.lastSentSnapshotTick - viewer.lastAckedTick > this.limits.ackPauseTicks) return;
+    // Pausiert wird, wenn etwas unbestätigt ist UND die Bestätigungen stehen geblieben sind.
+    // Der bloße Abstand zum bestätigten Tick taugt dafür nicht: Bei hoher, gleichmäßiger Latenz
+    // ist er immer groß, und jede Bestätigung gäbe dann nur einen einzigen Snapshot frei. Erst
+    // ein sehr großer Abstand pausiert auch bei fortschreitenden Bestätigungen: Die Leitung
+    // fließt dann langsamer ab, als der Server sendet, und der Stau wüchse ohne Ende.
+    const unackedTicks = viewer.lastSentSnapshotTick - viewer.lastAckedTick;
+    if (
+      unackedTicks > 0 &&
+      (tick - viewer.lastAckProgressTick > this.limits.ackPauseTicks ||
+        unackedTicks > this.limits.ackMaxLagTicks)
+    ) {
+      return;
+    }
     if (session.conn.bufferedAmount() > this.limits.maxSendBufferBytes) return;
+
+    const lead =
+      viewer.lastReceivedTick === 0
+        ? LEAD_UNKNOWN
+        : Math.max(LEAD_MIN, Math.min(LEAD_MAX, viewer.lastReceivedTick - tick));
+    // Der Client erfährt jetzt, dass seine Eingaben zu spät kommen, und stellt seine Uhr vor.
+    // Sind dabei noch ältere Eingaben unterwegs, landet er kurz zu weit vorn (Schonfrist).
+    if (lead !== LEAD_UNKNOWN && lead <= 0) {
+      viewer.earlyGraceUntilTick = tick + this.limits.earlyGraceTicks;
+    }
 
     const entities: PlayerEntity[] = [];
     let relevantIds: Set<number> | null = null;
@@ -637,13 +762,10 @@ export class Shard {
       if (entities.length >= MAX_SNAPSHOT_ENTITIES) break;
       if (!viewer.known.has(other.id)) {
         viewer.known.add(other.id);
+        // Nur ID und Name. Die Seite geht nie als Datenfeld an andere: Wer Polizist ist, sieht
+        // man an der Uniform (PlayerEntity.look), mehr erfährt ein Client nicht.
         session.conn.send(
-          encodeServerMessage({
-            type: 'playerInfo',
-            id: other.id,
-            faction: other.faction,
-            name: other.name,
-          }),
+          encodeServerMessage({ type: 'playerInfo', id: other.id, name: other.name }),
         );
       }
       entities.push(this.entityOf(other));
@@ -660,10 +782,7 @@ export class Shard {
       encodeServerMessage({
         type: 'snapshot',
         tick,
-        lead:
-          viewer.lastReceivedTick === 0
-            ? LEAD_UNKNOWN
-            : Math.max(LEAD_MIN, Math.min(LEAD_MAX, viewer.lastReceivedTick - tick)),
+        lead,
         self: this.selfOf(viewer),
         entities,
       }),

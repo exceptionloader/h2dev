@@ -27,9 +27,15 @@ interface BufferedSnapshot {
   entities: Map<number, PlayerEntity>;
 }
 
-/** Andere Spieler werden um diese Zeit verzögert dargestellt, damit immer zwei Snapshots vorliegen. */
+/**
+ * Andere Spieler werden um diese Zeit verzögert dargestellt (3 Ticks). Der Server sendet in
+ * jedem Tick einen Snapshot: Der Puffer überbrückt damit zwei verspätete Snapshots in Folge
+ * (rund 67 ms Schwankung), bevor die Darstellung auf den neuesten Stand warten muss.
+ */
 export const INTERPOLATION_DELAY_MS = 100;
+/** Gepufferte Snapshots: gut eine Sekunde bei einem Snapshot pro Tick. */
 const MAX_BUFFERED = 40;
+/** Snapshots, über die der schnellste Paketweg für den Uhrenabgleich gesucht wird. */
 const CLOCK_SAMPLES = 40;
 
 function lerpYaw(from: number, to: number, alpha: number): number {

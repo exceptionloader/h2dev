@@ -327,10 +327,13 @@ export interface SnapshotMessage {
   entities: PlayerEntity[];
 }
 
+/**
+ * Stammdaten eines anderen Spielers. Bewusst ohne die Seite: Wer Polizist ist, erkennt man nur
+ * an dem, was man sieht (Uniform-Bit in PlayerEntity.look), nie an einem eigenen Datenfeld.
+ */
 export interface PlayerInfoMessage {
   type: 'playerInfo';
   id: number;
-  faction: Faction;
   name: string;
 }
 
@@ -630,7 +633,6 @@ export function encodeServerMessage(message: ServerMessage): Uint8Array {
       writer
         .u8(ServerOp.PlayerInfo)
         .u16(message.id)
-        .u8(message.faction)
         .string(message.name, MAX_NAME_CHARS * 4);
       return writer.finish();
     }
@@ -699,10 +701,9 @@ export function decodeServerMessage(bytes: Uint8Array): ServerMessage {
     }
     case ServerOp.PlayerInfo: {
       const id = reader.u16();
-      const faction = readFaction(reader);
       const name = reader.string(MAX_NAME_CHARS * 4);
       reader.expectEnd();
-      return { type: 'playerInfo', id, faction, name };
+      return { type: 'playerInfo', id, name };
     }
     case ServerOp.Kick: {
       const reason = reader.u8();

@@ -11,16 +11,27 @@ export const TICK_RATE = 30;
 export const TICK_DT = 1 / TICK_RATE;
 export const TICK_MS = 1000 / TICK_RATE;
 
-/** Snapshots pro Sekunde an jeden Client. */
-export const SNAPSHOT_RATE = 20;
+/**
+ * Snapshots pro Sekunde an jeden Client: einer pro Tick. Ein Takt, der die Tickrate nicht
+ * teilt (z. B. 20 bei 30 Ticks), ergäbe abwechselnd 33 und 67 ms Abstand.
+ */
+export const SNAPSHOT_RATE = TICK_RATE;
 
-export const MAX_TICKET_BYTES = 1024;
+/**
+ * Größtes Sitzungs-Ticket in Bytes. Ein echtes Ticket mit allen Angaben in voller Länge braucht
+ * gut 600 Bytes. Die Grenze hält die größte Client-Nachricht unter 1.000 Bytes.
+ */
+export const MAX_TICKET_BYTES = 960;
 export const MAX_NAME_CHARS = 32;
 export const MAX_SNAPSHOT_ENTITIES = 255;
 /** Mehr Ereignisse passen nicht in ein Events-Paket. Der Server sendet höchstens eins pro Tick. */
 export const MAX_EVENTS_PER_MESSAGE = 32;
 
-/** Größte erlaubte Client-Nachricht (Hello: Opcode + Version + Gerät + Längenfeld + Ticket). */
+/**
+ * Größte erlaubte Client-Nachricht (Hello: Opcode + Version + Gerät + Längenfeld + Ticket).
+ * Der Transport lehnt alles Größere ab, bevor es den Decoder erreicht. Muss höchstens 1.000
+ * Bytes betragen (1 kB = 1.000 Bytes).
+ */
 export const MAX_CLIENT_MESSAGE_BYTES = 1 + 2 + 1 + 2 + MAX_TICKET_BYTES;
 
 /** Baut aus einer Konstanten-Tabelle eine Prüfung, ob eine Zahl einer ihrer Werte ist. */

@@ -19,9 +19,19 @@ export const BODY_LIMIT_BYTES = 4096;
  * Bewusst großzügig: In Discord kommt jede Anfrage über Discords Proxy an, alle Spieler teilen
  * sich also wenige IP-Adressen. Ein strenges Limit pro IP würde ehrliche Spieler aussperren.
  * Dieses Limit dämpft nur Fluten. Es ist kein Schutz gegen einzelne Angreifer.
+ *
+ * Jede Art von Anfrage hat ihren eigenen Zähler: Weil alle Anfragen von derselben Adresse
+ * kommen, könnte sonst ein einzelner Client mit Health-Abfragen, unbekannten Pfaden oder kaputten
+ * Anmeldungen das Limit für alle aufbrauchen. Health zählt gar nicht, Anmeldungen zählen erst,
+ * wenn ihr Inhalt gültig ist.
  */
 export const RATE_LIMIT_MAX = 600;
 export const RATE_LIMIT_WINDOW_MS = 60_000;
+
+/** Eigener Zähler für eine Anmelde-Route, der nur Anfragen mit gültigem Inhalt zählt. */
+const LOGIN_RATE_LIMIT = {
+  rateLimit: { max: RATE_LIMIT_MAX, timeWindow: RATE_LIMIT_WINDOW_MS, hook: 'preHandler' },
+} as const;
 
 /**
  * Gewünschte Seite. In M2 wählt der Spieler sie bei der Anmeldung frei, ohne Angabe gilt 'crew'.
@@ -102,10 +112,19 @@ function resolveDiscord(config: ApiConfig, deps: AppDeps): DiscordGateway {
   });
 }
 
+/**
+ * Läuft der Prozess in Produktion? Liest process.env.NODE_ENV als genau diesen Ausdruck: Im
+ * gebauten Server steht dort nach dem Bauen der feste Wert "production" (tsup.config.ts).
+ */
+function isProduction(): boolean {
+  return (process.env.NODE_ENV ?? '').trim().toLowerCase() === 'production';
+}
+
 /** Baut den Anmeldedienst. Die Instanz lauscht noch nicht (siehe main.ts). */
 export function buildApp(config: ApiConfig, deps: AppDeps = {}): FastifyInstance {
   assertSecret(config.sessionSecret);
-  if (config.authMode === 'dev' && process.env.NODE_ENV === 'production') {
+  const production = isProduction();
+  if (config.authMode === 'dev' && production) {
     // Zweite Sperre neben loadConfig, falls die Konfiguration von Hand gebaut wurde.
     throw new Error('Die Entwickler-Anmeldung (AUTH_MODE=dev) darf nie in Produktion laufen');
   }
@@ -113,11 +132,7 @@ export function buildApp(config: ApiConfig, deps: AppDeps = {}): FastifyInstance
   const now = deps.now ?? Date.now;
   const sleep =
     deps.sleep ?? ((ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms)));
-  if (
-    config.authMode === 'discord' &&
-    !config.instanceCheck &&
-    process.env.NODE_ENV === 'production'
-  ) {
+  if (config.authMode === 'discord' && !config.instanceCheck && production) {
     throw new Error('Die Instanzprüfung darf in Produktion nicht abgeschaltet sein');
   }
   const allowedOrigins = config.allowedOrigins === null ? null : new Set(config.allowedOrigins);
@@ -178,16 +193,24 @@ export function buildApp(config: ApiConfig, deps: AppDeps = {}): FastifyInstance
 
   // Die Routen entstehen erst nach dem Rate-Limit-Plugin: Es hängt sich nur an spätere Routen.
   app.register(async (routes) => {
-    routes.setNotFoundHandler({ preHandler: routes.rateLimit() }, (_request, reply) =>
-      reply.code(404).send({ error: 'not_found' }),
+    routes.setNotFoundHandler(
+      {
+        preHandler: routes.rateLimit({
+          max: RATE_LIMIT_MAX,
+          timeWindow: RATE_LIMIT_WINDOW_MS,
+          keyGenerator: (request) => `404|${request.ip}`,
+        }),
+      },
+      (_request, reply) => reply.code(404).send({ error: 'not_found' }),
     );
 
-    routes.get('/api/health', async () => ({ ok: true }));
+    // Ohne Limit: Die Antwort kostet nichts, und Überwachung oder Proxy fragen sie oft ab.
+    routes.get('/api/health', { config: { rateLimit: false } }, async () => ({ ok: true }));
 
     if (discord !== null) {
       routes.post<{ Body: { code: string; instance_id?: string; side?: TicketSide } }>(
         '/api/token',
-        { schema: { body: TOKEN_BODY } },
+        { schema: { body: TOKEN_BODY }, config: LOGIN_RATE_LIMIT },
         async (request, reply) => {
           const instanceId = request.body.instance_id;
           if (config.instanceCheck && instanceId === undefined) {
@@ -241,7 +264,7 @@ export function buildApp(config: ApiConfig, deps: AppDeps = {}): FastifyInstance
       app.log.warn('Entwickler-Anmeldung aktiv: Tickets ohne Prüfung. Nur lokal verwenden!');
       routes.post<{ Body: { name?: string; side?: TicketSide } }>(
         '/api/dev-login',
-        { schema: { body: DEV_LOGIN_BODY } },
+        { schema: { body: DEV_LOGIN_BODY }, config: LOGIN_RATE_LIMIT },
         async (request) => {
           const name = sanitizeDisplayName(request.body.name ?? 'Tester');
           const uid = `dev:${randomBytes(6).toString('hex')}`;

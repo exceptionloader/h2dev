@@ -1,4 +1,28 @@
 /* Nur System-Schriften: Im Discord-iframe dürfen keine fremden Adressen geladen werden. */
+:root {
+  /* Sicherheitsränder: Discord setzt sie auf dem Handy selbst, sonst gelten die des Browsers. */
+  --safe-top: var(--discord-safe-area-inset-top, env(safe-area-inset-top, 0px));
+  --safe-right: var(--discord-safe-area-inset-right, env(safe-area-inset-right, 0px));
+  --safe-bottom: var(--discord-safe-area-inset-bottom, env(safe-area-inset-bottom, 0px));
+  --safe-left: var(--discord-safe-area-inset-left, env(safe-area-inset-left, 0px));
+  --crew: #ff9a6b;
+  --police: #8fb4ff;
+  --glass: rgb(10 12 16 / 66%);
+}
+
+/* Schriftgröße in drei Stufen (Einstellungen). Alle Maße der Oberfläche hängen an rem. */
+html {
+  font-size: 16px;
+}
+
+html[data-text-size='0'] {
+  font-size: 14px;
+}
+
+html[data-text-size='2'] {
+  font-size: 19px;
+}
+
 html,
 body {
   margin: 0;
@@ -8,10 +32,17 @@ body {
   background: #14171c;
   color: #f2f4f7;
   font-family: system-ui, sans-serif;
+  -webkit-text-size-adjust: 100%;
+  overscroll-behavior: none;
 }
 
 [hidden] {
   display: none !important;
+}
+
+.icon {
+  fill: currentColor;
+  flex: none;
 }
 
 #game {
@@ -22,10 +53,271 @@ body {
   touch-action: none;
 }
 
+/* ---------------------------------------------------------------- Anzeige im Spiel */
+
 #hud {
   position: fixed;
-  top: 8px;
-  left: 8px;
+  inset: 0;
+  z-index: 10;
+  pointer-events: none;
+  text-shadow: 0 1px 2px rgb(0 0 0 / 70%);
+}
+
+.hud-vitals,
+.hud-weapon,
+.hud-heat,
+.hud-protected,
+.hud-banner,
+.hud-target {
+  position: absolute;
+  padding: 0.45rem 0.7rem;
+  background: var(--glass);
+  border-radius: 6px;
+}
+
+.hud-label {
+  font-size: 0.72rem;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  opacity: 0.85;
+}
+
+.hud-number {
+  min-width: 2ch;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+}
+
+.hud-vitals {
+  left: calc(var(--safe-left) + 1rem);
+  bottom: calc(var(--safe-bottom) + 1rem);
+}
+
+/* Seite: Symbol und Name. Die Farbe kommt nur dazu. */
+.hud-side {
+  display: flex;
+  align-items: center;
+  gap: 0.4rem;
+  margin-bottom: 0.35rem;
+  font-weight: 700;
+}
+
+.hud-side .icon {
+  width: 1.4rem;
+  height: 1.4rem;
+}
+
+.hud-side[data-side='crew'] {
+  color: var(--crew);
+}
+
+.hud-side[data-side='police'] {
+  color: var(--police);
+}
+
+.hud-health {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+}
+
+.hud-bar {
+  width: 9.5rem;
+  height: 0.7rem;
+  overflow: hidden;
+  background: rgb(255 255 255 / 16%);
+  border: 1px solid rgb(255 255 255 / 60%);
+  border-radius: 3px;
+}
+
+.hud-bar-fill {
+  height: 100%;
+  background: #58c26b;
+}
+
+.hud-status {
+  margin-top: 0.3rem;
+  font-size: 0.9rem;
+}
+
+.hud-heat {
+  top: calc(var(--safe-top) + 0.6rem);
+  right: calc(var(--safe-right) + 3.6rem);
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+}
+
+.hud-pips {
+  display: flex;
+  gap: 0.35rem;
+}
+
+/* Leerer Punkt: Kreis mit Rand. Gefüllter Punkt: ausgefüllte Raute. Form und Füllung, dazu die Zahl. */
+.hud-pip {
+  box-sizing: border-box;
+  width: 0.75rem;
+  height: 0.75rem;
+  border: 2px solid rgb(255 255 255 / 80%);
+  border-radius: 50%;
+}
+
+.hud-pip.filled {
+  background: #ffb02e;
+  border-color: #ffb02e;
+  border-radius: 2px;
+  transform: rotate(45deg);
+}
+
+.hud-weapon {
+  right: calc(var(--safe-right) + 1rem);
+  bottom: calc(var(--safe-bottom) + 1rem);
+  min-width: 9rem;
+  text-align: right;
+}
+
+.hud-weapon-name {
+  font-weight: 700;
+}
+
+.hud-ammo {
+  display: flex;
+  align-items: baseline;
+  justify-content: flex-end;
+  gap: 0.5rem;
+}
+
+.hud-ammo .hud-number {
+  font-size: 1.35rem;
+}
+
+.hud-reloading {
+  font-size: 0.85rem;
+}
+
+.hud-slots {
+  margin: 0.35rem 0 0;
+  padding: 0;
+  list-style: none;
+  font-size: 0.8rem;
+}
+
+.hud-slot {
+  padding: 0.05rem 0.35rem;
+  border: 1px solid transparent;
+  opacity: 0.75;
+}
+
+/* Gewählte Waffe: Rahmen und fette Schrift, nicht nur eine andere Farbe. */
+.hud-slot[aria-current='true'] {
+  border-color: #fff;
+  border-radius: 3px;
+  font-weight: 700;
+  opacity: 1;
+}
+
+.hud-protected {
+  top: calc(var(--safe-top) + 0.6rem);
+  left: 50%;
+  display: flex;
+  align-items: center;
+  gap: 0.4rem;
+  transform: translateX(-50%);
+}
+
+.hud-protected .icon {
+  width: 1.2rem;
+  height: 1.2rem;
+}
+
+.hud-banner {
+  top: 22%;
+  left: 50%;
+  font-size: 1.5rem;
+  font-weight: 700;
+  transform: translateX(-50%);
+}
+
+.hud-target {
+  top: calc(50% + 3.2rem);
+  left: 50%;
+  font-size: 0.85rem;
+  transform: translateX(-50%);
+}
+
+/* Fadenkreuz: vier Striche um die Mitte. --gap ist der Streukegel der Waffe in Pixeln. */
+.crosshair {
+  --gap: 3px;
+  position: absolute;
+  top: 50%;
+  left: 50%;
+  width: 0;
+  height: 0;
+}
+
+.crosshair i {
+  position: absolute;
+  background: #fff;
+  box-shadow: 0 0 0 1px rgb(0 0 0 / 65%);
+}
+
+.crosshair-top,
+.crosshair-bottom {
+  left: -1px;
+  width: 2px;
+  height: 9px;
+}
+
+.crosshair-left,
+.crosshair-right {
+  top: -1px;
+  width: 9px;
+  height: 2px;
+}
+
+.crosshair-top {
+  bottom: var(--gap);
+}
+
+.crosshair-bottom {
+  top: var(--gap);
+}
+
+.crosshair-left {
+  right: var(--gap);
+}
+
+.crosshair-right {
+  left: var(--gap);
+}
+
+.crosshair-dot {
+  top: -1px;
+  left: -1px;
+  width: 2px;
+  height: 2px;
+}
+
+/* Figur in Reichweite: ein Ring um das Fadenkreuz. */
+.crosshair.on-target::after {
+  --ring: calc(var(--gap) + 15px);
+  content: '';
+  position: absolute;
+  top: calc(-1 * var(--ring));
+  left: calc(-1 * var(--ring));
+  box-sizing: border-box;
+  width: calc(2 * var(--ring));
+  height: calc(2 * var(--ring));
+  border: 2px solid #fff;
+  border-radius: 50%;
+  box-shadow: 0 0 0 1px rgb(0 0 0 / 65%);
+}
+
+#debug {
+  position: fixed;
+  top: calc(var(--safe-top) + 8px);
+  left: calc(var(--safe-left) + 8px);
+  z-index: 11;
   margin: 0;
   padding: 8px 10px;
   background: rgb(10 12 16 / 72%);
@@ -38,41 +330,219 @@ body {
 
 #hint {
   position: fixed;
-  bottom: 16px;
+  bottom: calc(var(--safe-bottom) + 1rem);
   left: 50%;
+  z-index: 12;
   transform: translateX(-50%);
-  padding: 6px 12px;
+  padding: 0.4rem 0.8rem;
   background: rgb(10 12 16 / 72%);
   border-radius: 4px;
-  font-size: 13px;
+  font-size: 0.82rem;
   pointer-events: none;
 }
+
+/* ---------------------------------------------------------------- Touch-Bedienung */
+
+#touch {
+  /* Größe eines Knopfs: folgt der Bildschirmhöhe, bleibt aber gut treffbar. */
+  --u: clamp(48px, 15vh, 84px);
+  --stick-radius: 54px;
+  position: fixed;
+  inset: 0;
+  z-index: 15;
+  touch-action: none;
+  user-select: none;
+  -webkit-user-select: none;
+  -webkit-touch-callout: none;
+}
+
+.touch-stick {
+  position: absolute;
+  bottom: calc(var(--safe-bottom) + 9vh);
+  left: calc(var(--safe-left) + 6vw);
+  box-sizing: border-box;
+  width: calc(2 * var(--stick-radius));
+  height: calc(2 * var(--stick-radius));
+  background: rgb(10 12 16 / 28%);
+  border: 2px solid rgb(255 255 255 / 45%);
+  border-radius: 50%;
+  pointer-events: none;
+}
+
+.touch-knob {
+  position: absolute;
+  top: 50%;
+  left: 50%;
+  width: 44%;
+  height: 44%;
+  margin: -22% 0 0 -22%;
+  background: rgb(255 255 255 / 55%);
+  border-radius: 50%;
+}
+
+.touch-button {
+  position: absolute;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 2px;
+  box-sizing: border-box;
+  width: var(--u);
+  height: var(--u);
+  background: rgb(10 12 16 / 45%);
+  border: 2px solid rgb(255 255 255 / 55%);
+  border-radius: 50%;
+  color: #fff;
+  /* Die Schrift folgt der Knopfgröße, damit das längste Wort hineinpasst. Die Schriftgröße
+     aus den Einstellungen wirkt in engen Grenzen mit. */
+  font-size: clamp(0.5rem, calc(var(--u) * 0.165), 0.75rem);
+  line-height: 1;
+}
+
+.touch-label {
+  max-width: 92%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.touch-button .icon {
+  width: 40%;
+  height: 40%;
+}
+
+/* Gedrückt (und Zielen eingeschaltet): dickerer Rand und hellere Fläche. */
+.touch-button[aria-pressed='true'] {
+  background: rgb(255 255 255 / 38%);
+  border-width: 5px;
+  border-color: #fff;
+}
+
+.touch-fire {
+  right: calc(var(--safe-right) + var(--u) * 1.25);
+  bottom: calc(var(--safe-bottom) + var(--u) * 0.9);
+  width: calc(var(--u) * 1.45);
+  height: calc(var(--u) * 1.45);
+}
+
+.touch-jump {
+  right: calc(var(--safe-right) + var(--u) * 0.2);
+  bottom: calc(var(--safe-bottom) + var(--u) * 0.35);
+}
+
+.touch-aim {
+  right: calc(var(--safe-right) + var(--u) * 0.15);
+  bottom: calc(var(--safe-bottom) + var(--u) * 1.55);
+}
+
+.touch-reload {
+  right: calc(var(--safe-right) + var(--u) * 1.6);
+  bottom: calc(var(--safe-bottom) + var(--u) * 2.55);
+}
+
+.touch-switchWeapon {
+  right: calc(var(--safe-right) + var(--u) * 0.45);
+  bottom: calc(var(--safe-bottom) + var(--u) * 2.8);
+}
+
+.touch-interact {
+  right: calc(var(--safe-right) + var(--u) * 2.9);
+  bottom: calc(var(--safe-bottom) + var(--u) * 1.75);
+}
+
+.touch-surrender {
+  right: calc(var(--safe-right) + var(--u) * 2.95);
+  bottom: calc(var(--safe-bottom) + var(--u) * 0.35);
+}
+
+/* Mit Touch-Bedienung gehören die unteren Ecken den Daumen: Die Anzeigen wandern nach oben. */
+body.touch .hud-vitals {
+  top: calc(var(--safe-top) + 0.6rem);
+  bottom: auto;
+  left: calc(var(--safe-left) + 0.6rem);
+}
+
+/* Waffe und Munition rechts oben unter Heat und Zahnrad, flach in zwei Zeilen: Rechts unten
+   liegen die Knöpfe, und oben in der Mitte stieße die Anzeige auf kleinen Handys an die
+   Lebensanzeige. Gemessen in rem, damit sie mit der Schriftgröße mitwandert. */
+body.touch .hud-weapon {
+  top: calc(var(--safe-top) + 3.6rem);
+  bottom: auto;
+  box-sizing: border-box;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  justify-content: flex-end;
+  column-gap: 0.75rem;
+  min-width: 0;
+  max-width: 42vw;
+}
+
+body.touch .hud-slots {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 0.2rem;
+  width: 100%;
+}
+
+body.touch #debug {
+  top: calc(var(--safe-top) + 6.5rem);
+  font-size: 10px;
+}
+
+/* Nur Querformat: Hochkant bittet die Oberfläche darum, das Gerät zu drehen. */
+#rotate {
+  position: fixed;
+  inset: 0;
+  z-index: 50;
+  display: none;
+  align-items: center;
+  justify-content: center;
+  padding: 2rem;
+  background: #14171c;
+  font-size: 1.2rem;
+  text-align: center;
+}
+
+@media (orientation: portrait) {
+  body.touch #rotate {
+    display: flex;
+  }
+}
+
+/* ---------------------------------------------------------------- Dialoge */
 
 #overlay {
   position: fixed;
   inset: 0;
+  z-index: 20;
   display: flex;
   align-items: center;
   justify-content: center;
+  padding: var(--safe-top) var(--safe-right) var(--safe-bottom) var(--safe-left);
   background: rgb(10 12 16 / 78%);
 }
 
 .panel {
-  max-width: 420px;
-  padding: 24px 32px;
+  max-width: 34rem;
+  max-height: 100%;
+  overflow: auto;
+  padding: 1.5rem 2rem;
   text-align: center;
 }
 
 .panel h1 {
-  margin: 0 0 12px;
-  font-size: 28px;
+  margin: 0 0 0.75rem;
+  font-size: 1.75rem;
   letter-spacing: 0.12em;
 }
 
 .panel input,
 .panel button {
-  margin: 4px;
-  padding: 8px 14px;
+  margin: 0.25rem;
+  padding: 0.5rem 0.9rem;
   border: 1px solid #5a6472;
   border-radius: 4px;
   background: #232830;
@@ -84,4 +554,182 @@ body {
   cursor: pointer;
   background: #d9482b;
   border-color: #d9482b;
+}
+
+/* Seitenwahl: zwei große Knöpfe mit Symbol und Namen. */
+.side-choice {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 1rem;
+  justify-content: center;
+  margin-top: 0.5rem;
+}
+
+.panel .side-button {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 0.4rem;
+  width: 12rem;
+  min-height: 11rem;
+  margin: 0;
+  padding: 1rem;
+  background: #232830;
+  border: 3px solid currentColor;
+  border-radius: 10px;
+}
+
+.panel .side-button:hover,
+.panel .side-button:focus-visible {
+  background: #2e3540;
+  outline: 3px solid #fff;
+  outline-offset: 2px;
+}
+
+.side-button .icon {
+  width: 4.5rem;
+  height: 4.5rem;
+}
+
+.side-crew {
+  color: var(--crew);
+}
+
+.side-police {
+  color: var(--police);
+}
+
+.side-name {
+  font-size: 1.4rem;
+  font-weight: 700;
+}
+
+.side-hint {
+  color: #f2f4f7;
+  font-size: 0.85rem;
+}
+
+/* ---------------------------------------------------------------- Einstellungen */
+
+#gear {
+  position: fixed;
+  top: calc(var(--safe-top) + 0.5rem);
+  right: calc(var(--safe-right) + 0.5rem);
+  z-index: 30;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 2.6rem;
+  height: 2.6rem;
+  padding: 0;
+  background: var(--glass);
+  border: 1px solid rgb(255 255 255 / 45%);
+  border-radius: 6px;
+  color: inherit;
+  cursor: pointer;
+}
+
+#gear .icon {
+  width: 1.5rem;
+  height: 1.5rem;
+}
+
+#settings {
+  position: fixed;
+  inset: 0;
+  z-index: 40;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  box-sizing: border-box;
+  padding: calc(var(--safe-top) + 0.5rem) calc(var(--safe-right) + 0.5rem)
+    calc(var(--safe-bottom) + 0.5rem) calc(var(--safe-left) + 0.5rem);
+  background: rgb(10 12 16 / 78%);
+}
+
+.settings-panel {
+  box-sizing: border-box;
+  width: min(36rem, 100%);
+  max-height: 100%;
+  overflow: auto;
+  padding: 1rem 1.25rem;
+  background: #1b1f26;
+  border: 1px solid #5a6472;
+  border-radius: 8px;
+}
+
+.settings-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 1rem;
+}
+
+.settings-panel h2 {
+  margin: 0;
+  font-size: 1.3rem;
+}
+
+.settings-panel h3 {
+  margin: 1rem 0 0.25rem;
+  font-size: 1rem;
+}
+
+.settings-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 1rem;
+  padding: 0.3rem 0;
+}
+
+.settings-name {
+  flex: 1;
+}
+
+.settings-panel button,
+.settings-panel select {
+  padding: 0.35rem 0.7rem;
+  background: #232830;
+  border: 1px solid #5a6472;
+  border-radius: 4px;
+  color: inherit;
+  font: inherit;
+  cursor: pointer;
+}
+
+/* Gewählt oder eingeschaltet: heller Rahmen und fette Schrift. */
+.settings-panel button[aria-pressed='true'],
+.settings-panel button[aria-checked='true'] {
+  border-color: #fff;
+  box-shadow: inset 0 0 0 1px #fff;
+  font-weight: 700;
+}
+
+.settings-choice,
+.settings-keys,
+.settings-slider {
+  display: flex;
+  align-items: center;
+  gap: 0.4rem;
+}
+
+.settings-slider output {
+  min-width: 4ch;
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}
+
+.settings-key {
+  min-width: 7.5rem;
+}
+
+.settings-key.capturing {
+  border-style: dashed;
+  border-color: #fff;
+}
+
+.settings-reset {
+  margin-top: 0.75rem;
 }
