@@ -5,3 +5,6 @@ dist
 !.env.example
 *.log
 coverage
+
+# Wegwerf-Dateien von Prüfläufen
+**/zz-review-*
