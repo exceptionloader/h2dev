@@ -43,6 +43,7 @@ export default tseslint.config(
         setTimeout: 'readonly',
         clearTimeout: 'readonly',
         performance: 'readonly',
+        requestAnimationFrame: 'readonly',
         // Der Rauchtest führt Funktionen im Browser aus (page.evaluate).
         window: 'readonly',
       },
