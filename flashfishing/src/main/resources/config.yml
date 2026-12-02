@@ -124,8 +124,8 @@ selling:
   size-factor-max: 1.6
 
 anti-farm:
-  # Vanilla-Check für offenes Wasser (ca. 5x5x4). In kleinen Becken gibt es nur noch
-  # Gewöhnliches und Müll, ohne XP und ohne Wettbewerbspunkte.
+  # Offenes Wasser wie bei Vanilla: 5x5 Fläche, zwei Blöcke tief, darüber frei. In kleinen Becken
+  # gibt es nur noch Gewöhnliches und Müll, ohne XP und ohne Wettbewerbspunkte.
   require-open-water: true
   # Jeder Chunk hat einen Fischbestand von 1.0, der beim Angeln sinkt
   spot:

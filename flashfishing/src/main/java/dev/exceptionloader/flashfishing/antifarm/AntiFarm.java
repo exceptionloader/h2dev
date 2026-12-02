@@ -44,7 +44,7 @@ public final class AntiFarm {
                 location.getBlockX(), location.getBlockY(), location.getBlockZ(),
                 location.getYaw(), location.getPitch()));
 
-        if (s.requireOpenWater() && !hook.isInOpenWater()) {
+        if (s.requireOpenWater() && !OpenWater.check(hook)) {
             return new Verdict(CatchQuality.POOR, Reason.SMALL_WATER);
         }
         if (s.idleCatches() > 0 && still >= s.idleCatches()) {
