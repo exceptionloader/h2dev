@@ -1,11 +1,24 @@
 import {
+  ActionError,
+  ActionKind,
+  BUTTON_MASK,
   Button,
+  ClientOp,
+  EntityFlag,
+  Faction,
+  InputDevice,
   KickReason,
   LEAD_UNKNOWN,
+  PITCH_LIMIT,
   PROTOCOL_VERSION,
+  PlayerStatus,
   StateFlag,
   TICK_DT,
+  WEAPON_SLOTS,
   encodeClientMessage,
+  packEntityPitch,
+  packLook,
+  unpackLook,
 } from '@heatrush/protocol';
 import { malformedSamples } from '@heatrush/redteam';
 import { issueTicket } from '@heatrush/session';
@@ -24,8 +37,11 @@ afterEach(() => {
   h.dispose();
 });
 
-const hello = (ticket: string, protocolVersion = PROTOCOL_VERSION): Uint8Array =>
-  encodeClientMessage({ type: 'hello', protocolVersion, ticket });
+const hello = (
+  ticket: string,
+  protocolVersion = PROTOCOL_VERSION,
+  device: InputDevice = InputDevice.MouseKeyboard,
+): Uint8Array => encodeClientMessage({ type: 'hello', protocolVersion, device, ticket });
 
 describe('Anmeldung', () => {
   it('nimmt ein gültiges Ticket an und schickt Welcome', () => {
@@ -344,7 +360,7 @@ describe('Bewegung: nur der Server entscheidet', () => {
     // Mindestens einmal gefallen und zurückgesetzt: x liegt wieder östlich der Wandlücke
     expect(h.telemetry.count('audit_fail')).toBe(0);
     const snapshots = conn.snapshots();
-    const minY = Math.min(...snapshots.map((s) => s.state.y));
+    const minY = Math.min(...snapshots.map((s) => s.self.state.y));
     expect(minY).toBeLessThan(-5);
     expect(state.x).toBeGreaterThan(-60.5);
   });
@@ -441,7 +457,7 @@ describe('Snapshots', () => {
     const last = conn.lastSnapshot()!;
     expect(last.tick).toBe(h.shard.currentTick);
     expect(last.lead).toBe(2);
-    expect(last.state).toEqual(h.shard.getPlayerByUid('1')!.state);
+    expect(last.self.state).toEqual(h.shard.getPlayerByUid('1')!.state);
     expect(last.entities).toHaveLength(0);
   });
 
@@ -454,7 +470,9 @@ describe('Snapshots', () => {
     });
     const idB = b.welcome()!.playerId;
     expect(a.lastSnapshot()!.entities.map((entity) => entity.id)).toEqual([idB]);
-    expect(a.playerInfos()).toEqual([{ type: 'playerInfo', id: idB, name: 'Ben' }]);
+    expect(a.playerInfos()).toEqual([
+      { type: 'playerInfo', id: idB, faction: Faction.Crew, name: 'Ben' },
+    ]);
     // In keiner Nachricht an A taucht die Konto-ID von B auf.
     expect(JSON.stringify(a.sent)).not.toContain('discord-id-b');
   });
@@ -517,6 +535,461 @@ describe('Snapshots', () => {
     // Der Client fällt zurück: Seine Eingaben kommen zu spät.
     h.ticks(9);
     expect(conn.lastSnapshot()!.lead).toBe(-5);
+  });
+});
+
+describe('Seite und Eingabegerät', () => {
+  it('merkt sich das Eingabegerät aus dem Hello', () => {
+    h.join('maus');
+    h.join('touch', 'Touch', { device: InputDevice.Touch });
+    h.join('pad', 'Pad', { device: InputDevice.Gamepad });
+    expect(h.shard.getPlayerByUid('maus')!.device).toBe(InputDevice.MouseKeyboard);
+    expect(h.shard.getPlayerByUid('touch')!.device).toBe(InputDevice.Touch);
+    expect(h.shard.getPlayerByUid('pad')!.device).toBe(InputDevice.Gamepad);
+  });
+
+  it('trennt bei einem Hello mit unbekanntem Eingabegerät', () => {
+    for (const device of [0, 4, 255]) {
+      const conn = h.connect();
+      const ticket = issueTicket({
+        uid: `d${device}`,
+        name: 'A',
+        secret: SECRET,
+        now: h.clock.now,
+      });
+      const bytes = hello(ticket);
+      bytes[3] = device;
+      h.shard.onMessage(conn, bytes, true);
+      expect(conn.kick()?.reason, String(device)).toBe(KickReason.ProtocolError);
+      expect(conn.closed).toBe(true);
+    }
+    expect(h.shard.playerCount).toBe(0);
+    expect(h.shard.pendingConnections).toBe(0);
+    expect(h.telemetry.violations('malformed')).toHaveLength(3);
+  });
+
+  it('nimmt die Seite aus dem Ticket: ohne Angabe Crew, sonst wie signiert', () => {
+    const crew = h.join('c', 'Cleo');
+    const explicit = h.join('e', 'Eva', { side: 'crew' });
+    const police = h.join('p', 'Paul', { side: 'police' });
+    expect(h.shard.getPlayerByUid('c')!.faction).toBe(Faction.Crew);
+    expect(h.shard.getPlayerByUid('e')!.faction).toBe(Faction.Crew);
+    expect(h.shard.getPlayerByUid('p')!.faction).toBe(Faction.Police);
+    expect(crew.welcome()!.faction).toBe(Faction.Crew);
+    expect(explicit.welcome()!.faction).toBe(Faction.Crew);
+    expect(police.welcome()!.faction).toBe(Faction.Police);
+    // Reconnect gibt es noch nicht: Jede Anmeldung beginnt mit einer neuen Figur.
+    expect(police.welcome()!.resumed).toBe(false);
+  });
+
+  it('meldet anderen die Seite in den Stammdaten und im Aussehen', () => {
+    const robber = h.join('r', 'Rita');
+    const cop = h.join('p', 'Paul', { side: 'police' });
+    h.ticks(6, () => {
+      h.input(robber);
+      h.input(cop);
+    });
+    const copId = cop.welcome()!.playerId;
+    const robberId = robber.welcome()!.playerId;
+    expect(robber.playerInfos()).toEqual([
+      { type: 'playerInfo', id: copId, faction: Faction.Police, name: 'Paul' },
+    ]);
+    expect(cop.playerInfos()).toEqual([
+      { type: 'playerInfo', id: robberId, faction: Faction.Crew, name: 'Rita' },
+    ]);
+    expect(unpackLook(robber.lastSnapshot()!.entities[0]!.look).faction).toBe(Faction.Police);
+    expect(unpackLook(cop.lastSnapshot()!.entities[0]!.look).faction).toBe(Faction.Crew);
+  });
+
+  it('lässt die Seite durch keine Nachricht des Clients ändern', () => {
+    const conn = h.join('r', 'Rita');
+    h.ticks(30, (tick) => {
+      h.input(conn, { buttons: BUTTON_MASK, slot: 3, target: 0xffff, viewDelay: 255 });
+      if (tick % 5 === 0) h.action(conn, { a: Faction.Police, b: 0xffffffff });
+    });
+    expect(conn.closed).toBe(false);
+    expect(h.shard.getPlayerByUid('r')!.faction).toBe(Faction.Crew);
+  });
+
+  it('sagt einem veralteten Client "falsche Version" statt "Protokollfehler"', () => {
+    // Hello im Format der Version 1: Opcode, Version, Längenfeld, Ticket (ohne Geräte-Byte).
+    // Der Decoder kann das nicht lesen. Die Versionsnummer steht aber an der alten Stelle.
+    const ticket = new TextEncoder().encode(
+      issueTicket({ uid: 'alt', name: 'A', secret: SECRET, now: h.clock.now }),
+    );
+    const old = new Uint8Array(5 + ticket.length);
+    const view = new DataView(old.buffer);
+    view.setUint8(0, ClientOp.Hello);
+    view.setUint16(1, 1, true);
+    view.setUint16(3, ticket.length, true);
+    old.set(ticket, 5);
+
+    const conn = h.connect();
+    h.shard.onMessage(conn, old, true);
+    expect(conn.kick()?.reason).toBe(KickReason.BadVersion);
+    expect(conn.closed).toBe(true);
+    // Ein alter Client ist kein Angreifer: kein Verstoß in der Telemetrie.
+    expect(h.telemetry.violations()).toHaveLength(0);
+    expect(h.shard.playerCount).toBe(0);
+
+    // Kaputtes Hello mit der aktuellen Version bleibt ein Protokollfehler.
+    const broken = h.connect();
+    h.shard.onMessage(broken, new Uint8Array([ClientOp.Hello, PROTOCOL_VERSION, 0, 1]), true);
+    expect(broken.kick()?.reason).toBe(KickReason.ProtocolError);
+
+    // Nach der Anmeldung gibt es kein zweites Hello, egal in welchem Format.
+    const active = h.join('neu');
+    h.shard.onMessage(active, old, true);
+    expect(active.kick()?.reason).toBe(KickReason.ProtocolError);
+  });
+});
+
+describe('Neue Eingabefelder', () => {
+  /** Kodiert eine gültige Eingabe für den übernächsten Tick und verändert danach einzelne Bytes. */
+  const rawInput = (mutate: (view: DataView) => void): Uint8Array => {
+    const bytes = encodeClientMessage({
+      type: 'input',
+      tick: h.shard.currentTick + 2,
+      ackTick: 0,
+      viewDelay: 48,
+      moveX: 0,
+      moveZ: 0,
+      yaw: 0,
+      pitch: 0,
+      buttons: 0,
+      slot: 0,
+      target: 0,
+    });
+    mutate(new DataView(bytes.buffer));
+    return bytes;
+  };
+
+  it('merkt sich Tasten, Slot, Ziel und Darstellungsverzögerung der simulierten Eingabe', () => {
+    const conn = h.join('1');
+    const fresh = h.shard.getPlayerByUid('1')!;
+    expect(fresh).toMatchObject({ buttons: 0, slot: 0, target: 0, viewDelay: 48, pitch: 0 });
+
+    const buttons = Button.Fire | Button.Aim | Button.Interact;
+    h.ticks(5, () => h.input(conn, { buttons, slot: 2, target: 4711, viewDelay: 37, pitch: -900 }));
+    expect(h.shard.getPlayerByUid('1')!).toMatchObject({
+      buttons,
+      slot: 2,
+      target: 4711,
+      viewDelay: 37,
+      pitch: -900,
+    });
+    expect(h.telemetry.violations()).toHaveLength(0);
+  });
+
+  it('nimmt die äußersten gültigen Werte an', () => {
+    const conn = h.join('1');
+    h.input(conn, {
+      tick: h.shard.currentTick + 1,
+      buttons: BUTTON_MASK,
+      slot: WEAPON_SLOTS - 1,
+      target: 0xffff,
+      viewDelay: 255,
+      pitch: PITCH_LIMIT,
+    });
+    h.ticks(1);
+    expect(h.shard.getPlayerByUid('1')!).toMatchObject({
+      buttons: BUTTON_MASK,
+      slot: WEAPON_SLOTS - 1,
+      target: 0xffff,
+      viewDelay: 255,
+      pitch: PITCH_LIMIT,
+    });
+    h.input(conn, { tick: h.shard.currentTick + 1, viewDelay: 0 });
+    h.ticks(1);
+    expect(h.shard.getPlayerByUid('1')!).toMatchObject({
+      buttons: 0,
+      slot: 0,
+      target: 0,
+      viewDelay: 0,
+    });
+    expect(conn.closed).toBe(false);
+    expect(h.telemetry.violations()).toHaveLength(0);
+  });
+
+  it('übernimmt die Felder erst in dem Tick, für den die Eingabe gilt', () => {
+    const conn = h.join('1');
+    const tick = h.shard.currentTick + 4;
+    h.input(conn, { tick, buttons: Button.Fire, slot: 1, target: 9 });
+    h.ticks(3);
+    // Die Eingabe liegt schon beim Server, gilt aber noch nicht: Vorab schießen geht nicht.
+    expect(h.shard.getPlayerByUid('1')!).toMatchObject({ buttons: 0, slot: 0, target: 0 });
+    h.ticks(1);
+    expect(h.shard.getPlayerByUid('1')!).toMatchObject({
+      buttons: Button.Fire,
+      slot: 1,
+      target: 9,
+    });
+  });
+
+  it('lässt alle Tasten los und vergisst das Ziel, wenn keine Eingaben mehr kommen', () => {
+    const conn = h.join('1');
+    const held = Button.Fire | Button.Interact | Button.Surrender;
+    h.ticks(10, () => h.input(conn, { buttons: held, slot: 3, target: 12 }));
+    // Zwei Eingaben sind noch unterwegs (Vorlauf), danach hängt die Verbindung.
+    h.ticks(2);
+    h.ticks(MAX_INPUT_REPEATS);
+    // Solange der Server die letzte Eingabe wiederholt, gelten auch ihre Tasten weiter.
+    expect(h.shard.getPlayerByUid('1')!).toMatchObject({ buttons: held, slot: 3, target: 12 });
+    h.ticks(1);
+    // Danach gilt nichts mehr als gedrückt: Niemand feuert weiter, nur weil sein Netz hängt.
+    expect(h.shard.getPlayerByUid('1')!).toMatchObject({ buttons: 0, slot: 3, target: 0 });
+    h.ticks(30);
+    expect(h.shard.getPlayerByUid('1')!).toMatchObject({ buttons: 0, slot: 3, target: 0 });
+  });
+
+  it('bewegt die Figur nur über Achsen, Springen und Sprinten: Die übrigen Felder ändern nichts', async () => {
+    const other = await createHarness();
+    const plain = h.join('1');
+    const loaded = other.join('1');
+    const extra =
+      Button.Fire |
+      Button.Aim |
+      Button.Reload |
+      Button.Interact |
+      Button.Surrender |
+      Button.Handbrake;
+    for (let tick = 0; tick < 120; tick++) {
+      const jump = tick % 40 === 20 ? Button.Jump : 0;
+      const base = { moveX: 30, moveZ: 127, yaw: 16384 + tick * 50, buttons: Button.Sprint | jump };
+      h.ticks(1, () => h.input(plain, base));
+      other.ticks(1, () =>
+        other.input(loaded, {
+          ...base,
+          buttons: base.buttons | extra,
+          slot: tick % WEAPON_SLOTS,
+          target: 1000 + tick,
+          viewDelay: tick,
+          pitch: 500,
+        }),
+      );
+    }
+    expect(other.shard.getPlayerByUid('1')!.state).toEqual(h.shard.getPlayerByUid('1')!.state);
+    // Gegenprobe: Die Figur ist wirklich gelaufen.
+    expect(Math.abs(h.shard.getPlayerByUid('1')!.state.x)).toBeGreaterThan(5);
+    other.dispose();
+  });
+
+  it('trennt bei jedem unbekannten Tasten-Bit', () => {
+    for (let bit = 8; bit < 16; bit++) {
+      const conn = h.join(`bit-${bit}`);
+      h.shard.onMessage(
+        conn,
+        rawInput((v) => v.setUint16(16, 1 << bit, true)),
+        true,
+      );
+      expect(conn.kick()?.reason, `Bit ${bit}`).toBe(KickReason.ProtocolError);
+      expect(conn.closed, `Bit ${bit}`).toBe(true);
+    }
+    // Auch zusammen mit gültigen Tasten
+    const mixed = h.join('mixed');
+    h.shard.onMessage(
+      mixed,
+      rawInput((v) => v.setUint16(16, BUTTON_MASK | 0x0100, true)),
+      true,
+    );
+    expect(mixed.kick()?.reason).toBe(KickReason.ProtocolError);
+    expect(h.shard.playerCount).toBe(0);
+    expect(h.telemetry.violations('malformed')).toHaveLength(9);
+  });
+
+  it('trennt bei einem Waffen-Slot außerhalb von 0 bis 3', () => {
+    for (const slot of [WEAPON_SLOTS, 5, 127, 255]) {
+      const conn = h.join(`slot-${slot}`);
+      h.shard.onMessage(
+        conn,
+        rawInput((v) => v.setUint8(18, slot)),
+        true,
+      );
+      expect(conn.kick()?.reason, `Slot ${slot}`).toBe(KickReason.ProtocolError);
+      expect(conn.closed, `Slot ${slot}`).toBe(true);
+    }
+    expect(h.shard.playerCount).toBe(0);
+  });
+
+  it('trennt bei einer Eingabe im alten Format der Version 1 (16 Byte, Tasten als ein Byte)', () => {
+    const conn = h.join('1');
+    const old = new Uint8Array(16);
+    const view = new DataView(old.buffer);
+    view.setUint8(0, ClientOp.Input);
+    view.setUint32(1, h.shard.currentTick + 2, true);
+    view.setInt8(10, 127);
+    h.shard.onMessage(conn, old, true);
+    expect(conn.kick()?.reason).toBe(KickReason.ProtocolError);
+  });
+
+  it('übernimmt keinen Wert aus einer abgelehnten Eingabe', () => {
+    const conn = h.join('1');
+    h.ticks(3, () => h.input(conn, { slot: 1, target: 5 }));
+    h.ticks(2);
+    const before = { ...h.shard.getPlayerByUid('1')! };
+    // Zu weit in der Zukunft: verfällt und zählt als Verstoß.
+    h.input(conn, { tick: h.shard.currentTick + 100, buttons: Button.Fire, slot: 3, target: 99 });
+    h.ticks(MAX_INPUT_REPEATS - 2);
+    expect(h.shard.getPlayerByUid('1')!).toMatchObject({
+      buttons: before.buttons,
+      slot: 1,
+      target: 5,
+    });
+    expect(h.telemetry.violations('input_early')).toHaveLength(1);
+  });
+});
+
+describe('Snapshot Version 2', () => {
+  it('schickt den eigenen Zustand mit festen Startwerten und dem gewählten Slot', () => {
+    const conn = h.join('1');
+    h.ticks(6, () => h.input(conn, { slot: 2, buttons: Button.Fire }));
+    expect(conn.lastSnapshot()!.self).toEqual({
+      state: h.shard.getPlayerByUid('1')!.state,
+      health: 100,
+      status: PlayerStatus.Alive,
+      statusTicks: 0,
+      heat: 0,
+      slot: 2,
+      ammo: 0,
+      reserve: 0,
+      burst: 0,
+      flags: 0,
+    });
+  });
+
+  it('zeigt anderen Blickwinkel, Bodenkontakt, Status und Aussehen', () => {
+    const viewer = h.join('v', 'Vera');
+    const target = h.join('t', 'Tom', { side: 'police' });
+    const seen = () => viewer.lastSnapshot()!.entities[0]!;
+    const run = (count: number, fields: Parameters<Harness['input']>[1]): void =>
+      h.ticks(count, () => {
+        h.input(viewer);
+        h.input(target, fields);
+      });
+
+    run(6, { pitch: PITCH_LIMIT, slot: 3, yaw: 1234 });
+    const player = h.shard.getPlayerByUid('t')!;
+    expect(seen()).toEqual({
+      id: target.welcome()!.playerId,
+      x: player.state.x,
+      y: player.state.y,
+      z: player.state.z,
+      yaw: 1234,
+      pitch: 127,
+      flags: EntityFlag.Grounded,
+      status: PlayerStatus.Alive,
+      look: packLook(3, Faction.Police),
+    });
+
+    run(6, { pitch: -PITCH_LIMIT, slot: 0 });
+    expect(seen().pitch).toBe(-127);
+    expect(unpackLook(seen().look)).toEqual({ slot: 0, faction: Faction.Police });
+    run(6, { pitch: 4000, slot: 1 });
+    expect(seen().pitch).toBe(packEntityPitch(4000));
+    expect(seen().pitch).toBe(32);
+    expect(unpackLook(seen().look).slot).toBe(1);
+  });
+
+  it('verwechselt die internen Zustands-Flags nicht mit den sichtbaren (JumpHeld ist nicht Aiming)', () => {
+    const viewer = h.join('v');
+    const jumper = h.join('j');
+    const flags = new Set<number>();
+    let airborne = 0;
+    h.ticks(40, () => {
+      h.input(viewer);
+      // Springen gedrückt halten: Intern steht dann JumpHeld (Wert 2) im Zustand.
+      h.input(jumper, { buttons: Button.Jump });
+      const entity = viewer.lastSnapshot()?.entities[0];
+      if (!entity) return;
+      flags.add(entity.flags);
+      if (entity.flags === 0) airborne++;
+    });
+    expect(h.shard.getPlayerByUid('j')!.state.flags & StateFlag.JumpHeld).toBe(StateFlag.JumpHeld);
+    // Sichtbar sind nur "am Boden" oder nichts. Zielen kommt erst mit dem Kampfsystem.
+    expect([...flags].sort()).toEqual([0, EntityFlag.Grounded]);
+    expect(airborne).toBeGreaterThan(5);
+  });
+
+  it('schickt noch keine Ereignisse', () => {
+    const a = h.join('a');
+    const b = h.join('b');
+    h.ticks(30, () => {
+      h.input(a, { buttons: Button.Fire });
+      h.input(b);
+    });
+    expect(a.events()).toHaveLength(0);
+    expect(b.events()).toHaveLength(0);
+  });
+});
+
+describe('Aktionen', () => {
+  it('beantwortet eine gültige Aktion mit einem ActionResult und trennt nicht', () => {
+    const conn = h.join('1');
+    h.ticks(3, () => h.input(conn));
+    const first = h.action(conn);
+    const second = h.action(conn, { requestId: 65535, a: 0xffffffff, b: 1 });
+    expect(first).toBe(1);
+    // Noch verarbeitet kein System Aktionen: Die Antwort lautet "unsupported".
+    expect(conn.actionResults()).toEqual([
+      { type: 'actionResult', requestId: 1, code: ActionError.Unsupported },
+      { type: 'actionResult', requestId: 65535, code: ActionError.Unsupported },
+    ]);
+    expect(second).toBe(65535);
+    expect(conn.closed).toBe(false);
+    expect(conn.kick()).toBeUndefined();
+    // Eine abgelehnte Aktion ist kein Verstoß, wird aber gezählt.
+    expect(h.telemetry.violations()).toHaveLength(0);
+    expect(h.shard.getPlayerByUid('1')!.rejectedActions).toBe(2);
+    h.ticks(30, () => h.input(conn));
+    expect(conn.closed).toBe(false);
+  });
+
+  it('ändert durch eine Aktion nichts am Zustand der Figur', () => {
+    const conn = h.join('1');
+    h.ticks(5, () => h.input(conn));
+    const before = { ...h.shard.getPlayerByUid('1')!.state };
+    for (let i = 0; i < 10; i++) h.action(conn, { a: i, b: 1_000_000 });
+    expect(h.shard.getPlayerByUid('1')!.state).toEqual(before);
+    expect(conn.actionResults()).toHaveLength(10);
+  });
+
+  it('trennt bei einer unbekannten Aktion', () => {
+    for (const kind of [0, 2, 99, 255]) {
+      const conn = h.join(`kind-${kind}`);
+      const bytes = encodeClientMessage({
+        type: 'action',
+        requestId: 1,
+        kind: ActionKind.Respawn,
+        a: 0,
+        b: 0,
+      });
+      bytes[3] = kind;
+      h.shard.onMessage(conn, bytes, true);
+      expect(conn.kick()?.reason, `Art ${kind}`).toBe(KickReason.ProtocolError);
+      expect(conn.closed, `Art ${kind}`).toBe(true);
+      expect(conn.actionResults(), `Art ${kind}`).toHaveLength(0);
+    }
+    expect(h.shard.playerCount).toBe(0);
+    expect(h.telemetry.violations('malformed')).toHaveLength(4);
+  });
+
+  it('trennt bei einer Aktion vor der Anmeldung', () => {
+    const conn = h.connect();
+    h.action(conn);
+    expect(conn.kick()?.reason).toBe(KickReason.ProtocolError);
+    expect(conn.actionResults()).toHaveLength(0);
+    expect(h.telemetry.violations('action_before_hello')).toHaveLength(1);
+    expect(h.shard.pendingConnections).toBe(0);
+  });
+
+  it('zählt Aktionen gegen das Zeitbudget: Eine Flut wird verworfen und führt zur Trennung', () => {
+    const conn = h.join('1');
+    for (let i = 0; i < 1000 && !conn.closed; i++) h.action(conn, { requestId: i });
+    expect(conn.kick()?.reason).toBe(KickReason.Violation);
+    expect(h.telemetry.violations('rate_limit').length).toBeGreaterThanOrEqual(30);
+    // Beantwortet wurde nur, was ins Budget passte.
+    expect(conn.actionResults().length).toBeLessThanOrEqual(DEFAULT_LIMITS.inputBucketCapacity);
+    expect(conn.actionResults().length).toBeGreaterThan(0);
   });
 });
 

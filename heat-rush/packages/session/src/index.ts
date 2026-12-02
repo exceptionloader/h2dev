@@ -14,6 +14,15 @@ const MAX_NAME_LENGTH = 32;
 /** Erlaubte Form einer Activity-Instanz-ID. Sie wird in eine URL eingesetzt. */
 export const INSTANCE_ID_PATTERN = /^[A-Za-z0-9_-]{1,128}$/;
 
+/** Seite, auf der ein Spieler die Runde spielt. */
+export const TICKET_SIDES = ['crew', 'police'] as const;
+export type TicketSide = (typeof TICKET_SIDES)[number];
+export const DEFAULT_TICKET_SIDE: TicketSide = 'crew';
+
+export function isTicketSide(value: unknown): value is TicketSide {
+  return value === 'crew' || value === 'police';
+}
+
 export interface TicketClaims {
   /** Discord-User-ID (oder "dev:<name>" im lokalen Entwicklungsmodus). */
   uid: string;
@@ -23,6 +32,12 @@ export interface TicketClaims {
   exp: number;
   /** Einmal-Kennung: Jedes Ticket kann genau einmal eingelöst werden. */
   jti: string;
+  /**
+   * Seite für diese Sitzung. Der Shard liest sie nur hier, nie aus einer Angabe des Clients an
+   * den Game-Server. In M2 übernimmt der API-Server sie aus der Anmeldung, ab M6 vergibt sie
+   * das Matchmaking.
+   */
+  side: TicketSide;
   /**
    * Discord-Activity-Instanz, in der der Spieler sitzt. Vom API-Server bei Discord geprüft.
    * Fehlt im Entwicklermodus und wenn die Instanzprüfung abgeschaltet ist.
@@ -73,16 +88,22 @@ export interface IssueOptions {
   ttlMs?: number;
   /** Geprüfte Activity-Instanz (optional). */
   instanceId?: string;
+  /** Seite für diese Sitzung. Standard: 'crew'. */
+  side?: TicketSide;
 }
 
 export function issueTicket(options: IssueOptions): string {
   assertSecret(options.secret);
   const now = options.now ?? Date.now();
+  const side = options.side === undefined ? DEFAULT_TICKET_SIDE : options.side;
+  // Die Typen schützen nur zur Übersetzungszeit. Ein Wert aus einer Anfrage kann alles sein.
+  if (!isTicketSide(side)) throw new Error('Ungültige Seite');
   const claims: TicketClaims = {
     uid: options.uid,
     name: sanitizeDisplayName(options.name),
     exp: now + (options.ttlMs ?? DEFAULT_TICKET_TTL_MS),
     jti: randomBytes(16).toString('hex'),
+    side,
   };
   if (options.instanceId !== undefined) {
     if (!INSTANCE_ID_PATTERN.test(options.instanceId)) throw new Error('Ungültige Instanz-ID');
@@ -118,7 +139,7 @@ export function verifyTicket(
     return { ok: false, error: 'malformed' };
   }
   if (typeof parsed !== 'object' || parsed === null) return { ok: false, error: 'bad_claims' };
-  const { uid, name, exp, jti, iid } = parsed as Record<string, unknown>;
+  const { uid, name, exp, jti, iid, side } = parsed as Record<string, unknown>;
   if (
     typeof uid !== 'string' ||
     uid.length === 0 ||
@@ -130,12 +151,16 @@ export function verifyTicket(
     !Number.isFinite(exp) ||
     typeof jti !== 'string' ||
     !/^[0-9a-f]{32}$/.test(jti) ||
+    !isTicketSide(side) ||
     (iid !== undefined && (typeof iid !== 'string' || !INSTANCE_ID_PATTERN.test(iid)))
   ) {
     return { ok: false, error: 'bad_claims' };
   }
   if (now >= exp) return { ok: false, error: 'expired' };
-  return { ok: true, claims: { uid, name, exp, jti, ...(iid === undefined ? {} : { iid }) } };
+  return {
+    ok: true,
+    claims: { uid, name, exp, jti, side, ...(iid === undefined ? {} : { iid }) },
+  };
 }
 
 /**

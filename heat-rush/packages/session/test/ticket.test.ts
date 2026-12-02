@@ -1,8 +1,39 @@
+import { createHmac } from 'node:crypto';
 import { describe, expect, it } from 'vitest';
-import { TicketReplayGuard, issueTicket, sanitizeDisplayName, verifyTicket } from '../src/index';
+import {
+  TICKET_SIDES,
+  TICKET_VERSION,
+  TicketReplayGuard,
+  isTicketSide,
+  issueTicket,
+  sanitizeDisplayName,
+  verifyTicket,
+  type TicketSide,
+} from '../src/index';
 
 const secret = 'test-secret-test-secret-test-secret-1234';
 const other = 'other-secret-other-secret-other-secret-99';
+
+/**
+ * Signiert beliebige Nutzdaten mit dem echten Geheimnis. So lässt sich prüfen, dass auch ein
+ * korrekt signiertes Ticket mit unsinnigem Inhalt abgelehnt wird (z. B. von einem älteren oder
+ * fehlerhaften API-Server).
+ */
+function signed(claims: Record<string, unknown>): string {
+  const payload = Buffer.from(JSON.stringify(claims), 'utf8').toString('base64url');
+  const signature = createHmac('sha256', secret)
+    .update(`heatrush-ticket-v${TICKET_VERSION}.${payload}`)
+    .digest('base64url');
+  return `${payload}.${signature}`;
+}
+
+const validClaims = {
+  uid: '1',
+  name: 'A',
+  exp: 10_000,
+  jti: '0123456789abcdef0123456789abcdef',
+  side: 'crew',
+};
 
 describe('Sitzungs-Tickets', () => {
   it('stellt ein Ticket aus und prüft es erfolgreich', () => {
@@ -58,6 +89,61 @@ describe('Sitzungs-Tickets', () => {
       issueTicket({ uid: '1', name: 'A', secret, instanceId: '../users/@me' }),
     ).toThrow();
     expect(() => issueTicket({ uid: '1', name: 'A', secret, instanceId: '' })).toThrow();
+  });
+
+  it('trägt die Seite: ohne Angabe crew, sonst die gewählte', () => {
+    const plain = verifyTicket(issueTicket({ uid: '1', name: 'A', secret }), secret);
+    expect(plain.ok && plain.claims.side).toBe('crew');
+    for (const side of TICKET_SIDES) {
+      const result = verifyTicket(issueTicket({ uid: '1', name: 'A', secret, side }), secret);
+      expect(result.ok && result.claims.side).toBe(side);
+    }
+    expect(TICKET_SIDES).toEqual(['crew', 'police']);
+  });
+
+  it('stellt kein Ticket mit einer unbekannten Seite aus', () => {
+    for (const side of ['admin', '', 'Police', 'CREW', 1, null, {}]) {
+      expect(
+        () => issueTicket({ uid: '1', name: 'A', secret, side: side as TicketSide }),
+        String(side),
+      ).toThrow(/Seite/);
+    }
+  });
+
+  it('lehnt korrekt signierte Tickets ohne Seite oder mit unbekannter Seite ab', () => {
+    // Gegenprobe: Mit gültiger Seite nimmt verifyTicket die von Hand signierten Daten an.
+    expect(verifyTicket(signed(validClaims), secret, 1)).toEqual({ ok: true, claims: validClaims });
+    expect(verifyTicket(signed({ ...validClaims, side: 'police' }), secret, 1).ok).toBe(true);
+
+    const withoutSide: Record<string, unknown> = { ...validClaims };
+    delete withoutSide.side;
+    expect(verifyTicket(signed(withoutSide), secret, 1)).toEqual({
+      ok: false,
+      error: 'bad_claims',
+    });
+    for (const side of ['admin', '', 'Police', 'crew ', 0, 1, true, null, ['crew'], { a: 1 }]) {
+      expect(
+        verifyTicket(signed({ ...validClaims, side }), secret, 1),
+        JSON.stringify(side),
+      ).toEqual({ ok: false, error: 'bad_claims' });
+    }
+  });
+
+  it('erkennt gültige Seiten', () => {
+    expect(isTicketSide('crew')).toBe(true);
+    expect(isTicketSide('police')).toBe(true);
+    for (const value of ['', 'cop', 'Crew', 0, undefined, null, ['crew']]) {
+      expect(isTicketSide(value), String(value)).toBe(false);
+    }
+  });
+
+  it('lässt sich die Seite nicht nachträglich umschreiben', () => {
+    const ticket = issueTicket({ uid: '1', name: 'A', secret, side: 'crew' });
+    const [payload, signature] = ticket.split('.') as [string, string];
+    const claims = JSON.parse(Buffer.from(payload, 'base64url').toString('utf8'));
+    claims.side = 'police';
+    const forged = `${Buffer.from(JSON.stringify(claims)).toString('base64url')}.${signature}`;
+    expect(verifyTicket(forged, secret)).toEqual({ ok: false, error: 'bad_signature' });
   });
 
   it('bereinigt Anzeigenamen', () => {

@@ -1,0 +1,19 @@
+{
+  "side.crew": "Crew",
+  "side.police": "Police",
+  "status.alive": "Active",
+  "status.cuffed": "Cuffed",
+  "status.dead": "Knocked out",
+  "status.jailed": "In the cell",
+  "status.stunned": "Stunned",
+  "status.surrendered": "Surrendered",
+  "status.surrendering": "Surrendering",
+  "weapon.pistol": "Pistol",
+  "weapon.rifle": "Rifle",
+  "weapon.shotgun": "Shotgun",
+  "weapon.smg": "Submachine gun",
+  "weapon.taser": "Stun gun",
+  "zone.head": "Head",
+  "zone.legs": "Legs",
+  "zone.torso": "Torso"
+}

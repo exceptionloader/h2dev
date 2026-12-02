@@ -5,6 +5,8 @@ import {
   INSTANCE_ID_PATTERN,
   issueTicket,
   sanitizeDisplayName,
+  TICKET_SIDES,
+  type TicketSide,
 } from '@heatrush/session';
 import Fastify, { type FastifyBaseLogger, type FastifyInstance, type FastifyReply } from 'fastify';
 import type { ApiConfig } from './config';
@@ -21,6 +23,12 @@ export const BODY_LIMIT_BYTES = 4096;
 export const RATE_LIMIT_MAX = 600;
 export const RATE_LIMIT_WINDOW_MS = 60_000;
 
+/**
+ * Gewünschte Seite. In M2 wählt der Spieler sie bei der Anmeldung frei, ohne Angabe gilt 'crew'.
+ * Ab M6 vergibt sie das Matchmaking (Verhältnis der Seiten, Wartezeit).
+ */
+const SIDE_FIELD = { type: 'string', enum: [...TICKET_SIDES] } as const;
+
 const TOKEN_BODY = {
   type: 'object',
   additionalProperties: false,
@@ -29,6 +37,7 @@ const TOKEN_BODY = {
     code: { type: 'string', minLength: 1, maxLength: 512 },
     // Activity-Instanz aus dem Embedded App SDK (discordSdk.instanceId)
     instance_id: { type: 'string', pattern: INSTANCE_ID_PATTERN.source },
+    side: SIDE_FIELD,
   },
 } as const;
 
@@ -38,7 +47,7 @@ export const INSTANCE_RETRY_MS = 1000;
 const DEV_LOGIN_BODY = {
   type: 'object',
   additionalProperties: false,
-  properties: { name: { type: 'string', maxLength: 32 } },
+  properties: { name: { type: 'string', maxLength: 32 }, side: SIDE_FIELD },
 } as const;
 
 export interface AppDeps {
@@ -176,7 +185,7 @@ export function buildApp(config: ApiConfig, deps: AppDeps = {}): FastifyInstance
     routes.get('/api/health', async () => ({ ok: true }));
 
     if (discord !== null) {
-      routes.post<{ Body: { code: string; instance_id?: string } }>(
+      routes.post<{ Body: { code: string; instance_id?: string; side?: TicketSide } }>(
         '/api/token',
         { schema: { body: TOKEN_BODY } },
         async (request, reply) => {
@@ -223,19 +232,28 @@ export function buildApp(config: ApiConfig, deps: AppDeps = {}): FastifyInstance
             secret,
             now: now(),
             ...(config.instanceCheck && instanceId !== undefined ? { instanceId } : {}),
+            ...(request.body.side === undefined ? {} : { side: request.body.side }),
           });
           return { access_token: accessToken, ticket, name };
         },
       );
     } else {
       app.log.warn('Entwickler-Anmeldung aktiv: Tickets ohne Prüfung. Nur lokal verwenden!');
-      routes.post<{ Body: { name?: string } }>(
+      routes.post<{ Body: { name?: string; side?: TicketSide } }>(
         '/api/dev-login',
         { schema: { body: DEV_LOGIN_BODY } },
         async (request) => {
           const name = sanitizeDisplayName(request.body.name ?? 'Tester');
           const uid = `dev:${randomBytes(6).toString('hex')}`;
-          return { ticket: issueTicket({ uid, name, secret, now: now() }), name };
+          const { side } = request.body;
+          const ticket = issueTicket({
+            uid,
+            name,
+            secret,
+            now: now(),
+            ...(side === undefined ? {} : { side }),
+          });
+          return { ticket, name };
         },
       );
     }

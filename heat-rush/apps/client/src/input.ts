@@ -5,7 +5,7 @@ import {
   quantizeYaw,
   type InputSample,
 } from '@heatrush/client-core';
-import { Button, PITCH_LIMIT } from '@heatrush/protocol';
+import { Button, InputDevice, PITCH_LIMIT } from '@heatrush/protocol';
 
 const TWO_PI = Math.PI * 2;
 const MAX_PITCH = pitchToRadians(PITCH_LIMIT);
@@ -55,6 +55,7 @@ export class InputController {
   private pad: PadState = NO_PAD;
   private padAllowed = true;
   private lastUpdateMs: number | null = null;
+  private lastDevice: InputDevice = InputDevice.MouseKeyboard;
 
   constructor(private readonly canvas: HTMLCanvasElement) {
     window.addEventListener('keydown', (event) => this.onKey(event, true));
@@ -67,6 +68,7 @@ export class InputController {
     });
     document.addEventListener('mousemove', (event) => {
       if (!this.pointerLocked) return;
+      this.lastDevice = InputDevice.MouseKeyboard;
       this.look(event.movementX * MOUSE_SENSITIVITY, -event.movementY * MOUSE_SENSITIVITY);
     });
     canvas.addEventListener('click', () => {
@@ -78,6 +80,14 @@ export class InputController {
 
   get pointerLocked(): boolean {
     return document.pointerLockElement === this.canvas;
+  }
+
+  /**
+   * Gerät, von dem die letzte Eingabe kam. Der Client nennt es beim Anmelden. Der Server
+   * benutzt die Angabe nur für die Auswertung, sie bringt keinen Vorteil.
+   */
+  get device(): InputDevice {
+    return this.lastDevice;
   }
 
   /** Neue Verbindung: Blickrichtung vom Spawn übernehmen und alte Tasten vergessen. */
@@ -104,8 +114,12 @@ export class InputController {
       // Linker Stick gedrückt oder rechte Schultertaste
       sprint: pressed(10) || pressed(5),
     };
+    const lookX = stick(pad.axes[2]);
+    const lookY = stick(pad.axes[3]);
+    const used = this.pad.moveX !== 0 || this.pad.moveZ !== 0 || this.pad.jump || this.pad.sprint;
+    if (used || lookX !== 0 || lookY !== 0) this.lastDevice = InputDevice.Gamepad;
     const turn = PAD_LOOK_SPEED * dt;
-    this.look(stick(pad.axes[2]) * turn, -stick(pad.axes[3]) * turn);
+    this.look(lookX * turn, -lookY * turn);
   }
 
   /** Wird von GameClient einmal pro Simulations-Tick aufgerufen. */
@@ -122,6 +136,9 @@ export class InputController {
       yaw: quantizeYaw(this.yaw),
       pitch: quantizePitch(this.pitch),
       buttons,
+      // Waffenwahl und Interaktion bekommen ihre Tasten mit dem Kampf (M2).
+      slot: 0,
+      target: 0,
     };
   }
 
@@ -149,6 +166,7 @@ export class InputController {
     // Leertaste und Pfeiltasten würden sonst die Seite scrollen.
     event.preventDefault();
     this.keys.add(event.code);
+    this.lastDevice = InputDevice.MouseKeyboard;
   }
 
   private readPad(): Gamepad | null {

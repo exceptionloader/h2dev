@@ -1,24 +1,42 @@
 import {
+  ActionError,
+  EntityFlag,
+  Faction,
   KickReason,
   LEAD_MAX,
   LEAD_MIN,
   LEAD_UNKNOWN,
   MAX_SNAPSHOT_ENTITIES,
   PROTOCOL_VERSION,
+  PlayerStatus,
   ProtocolError,
   SNAPSHOT_RATE,
   StateFlag,
   TICK_DT,
   TICK_RATE,
+  VIEW_DELAY_UNITS_PER_TICK,
   decodeClientMessage,
   encodeServerMessage,
+  packEntityPitch,
+  packLook,
+  peekHelloVersion,
+  type ActionMessage,
   type CharacterState,
   type HelloMessage,
+  type InputDevice,
   type InputMessage,
-  type SnapshotEntity,
+  type PlayerEntity,
+  type SelfState,
 } from '@heatrush/protocol';
 import { TicketReplayGuard, verifyTicket } from '@heatrush/session';
-import { CONTROLLER, MOVE, substituteInput, type SimInput, type SimWorld } from '@heatrush/sim';
+import {
+  CONTROLLER,
+  MAX_INPUT_REPEATS,
+  MOVE,
+  substituteInput,
+  type SimInput,
+  type SimWorld,
+} from '@heatrush/sim';
 import { DEFAULT_LIMITS, type Limits } from './limits';
 import { TokenBucket } from './rate-limit';
 import { NullTelemetry, type TelemetrySink, type ViolationKind } from './telemetry';
@@ -48,9 +66,30 @@ export interface PlayerView {
   readonly name: string;
   /** Geprüfte Discord-Activity-Instanz (Grundlage für Partys ab M6), sonst null. */
   readonly instanceId: string | null;
+  /** Seite des Spielers. Stammt nur aus dem Ticket, nie aus einer Nachricht des Clients. */
+  readonly faction: Faction;
+  /**
+   * Eingabegerät, das der Client beim Anmelden genannt hat. Ungeprüfte Angabe: Sie dient nur
+   * der Auswertung (Anti-Cheat) und gibt keine Rechte.
+   */
+  readonly device: InputDevice;
   readonly state: Readonly<CharacterState>;
   readonly yaw: number;
   readonly pitch: number;
+  /**
+   * Tasten (Bitmaske aus Button), die im zuletzt simulierten Tick galten. Fehlt die Eingabe,
+   * gelten sie wie die Bewegung noch wenige Ticks weiter und danach als losgelassen.
+   */
+  readonly buttons: number;
+  /** Gewählter Waffen-Slot aus der letzten simulierten Eingabe. */
+  readonly slot: number;
+  /** Ziel-Entität für "interagieren" aus der letzten simulierten Eingabe (0 = keine). */
+  readonly target: number;
+  /**
+   * Vom Client gemeldete Darstellungsverzögerung in 1/16 Tick. Nur eine Behauptung: Wer sie
+   * benutzt (Lag Compensation), muss sie gegen den eigenen Wert des Servers prüfen.
+   */
+  readonly viewDelay: number;
   /** Letzter Tick, in dem eine echte Eingabe des Clients simuliert wurde. */
   readonly lastAppliedTick: number;
   readonly rttMs: number;
@@ -58,14 +97,22 @@ export interface PlayerView {
   readonly lateInputs: number;
   /** Eingaben, die zu weit in der Zukunft lagen und verfielen. */
   readonly earlyInputs: number;
+  /** Aktionen, die der Server mit einem Fehlercode beantwortet hat. */
+  readonly rejectedActions: number;
 }
 
 const RTT_RING = 64;
+/** Darstellungsverzögerung, solange der Client noch nichts gemeldet hat: 3 Ticks. */
+const DEFAULT_VIEW_DELAY = 3 * VIEW_DELAY_UNITS_PER_TICK;
 
 class Player implements PlayerView {
   state: CharacterState;
   yaw: number;
   pitch = 0;
+  buttons = 0;
+  slot = 0;
+  target = 0;
+  viewDelay = DEFAULT_VIEW_DELAY;
 
   /** Eingaben für kommende Ticks, nach Tick-Nummer. Höchstens maxFutureTicks Einträge. */
   readonly inputs = new Map<number, InputMessage>();
@@ -74,6 +121,7 @@ class Player implements PlayerView {
   lastAppliedTick = 0;
   lateInputs = 0;
   earlyInputs = 0;
+  rejectedActions = 0;
   /** Letzte echte Eingabe. Wird wiederholt, wenn für einen Tick keine vorliegt. */
   lastInput: SimInput;
   /** Ticks in Folge ohne Eingabe. */
@@ -96,6 +144,8 @@ class Player implements PlayerView {
     readonly uid: string,
     readonly name: string,
     readonly instanceId: string | null,
+    readonly faction: Faction,
+    readonly device: InputDevice,
     readonly spawnIndex: number,
     state: CharacterState,
     yaw: number,
@@ -261,13 +311,29 @@ export class Shard {
       message = decodeClientMessage(data);
     } catch (error) {
       if (!(error instanceof ProtocolError)) throw error;
+      // Ein veralteter Client schickt ein Hello, das dieser Server nicht mehr lesen kann. Er soll
+      // "falsche Version" hören und nicht "Protokollfehler", damit er zum Neuladen auffordert.
+      const helloVersion = session.phase === 'pending' ? peekHelloVersion(data) : null;
+      if (helloVersion !== null && helloVersion !== PROTOCOL_VERSION) {
+        this.kick(session, KickReason.BadVersion, `version ${helloVersion}`);
+        return;
+      }
       this.reportViolation(session, 'malformed', 0, error.message);
       this.kick(session, KickReason.ProtocolError, 'malformed');
       return;
     }
 
-    if (message.type === 'hello') this.handleHello(session, message);
-    else this.handleInput(session, message);
+    switch (message.type) {
+      case 'hello':
+        this.handleHello(session, message);
+        break;
+      case 'input':
+        this.handleInput(session, message);
+        break;
+      case 'action':
+        this.handleAction(session, message);
+        break;
+    }
   }
 
   onDisconnect(conn: Connection): void {
@@ -305,6 +371,8 @@ export class Shard {
     }
     const { uid, name } = result.claims;
     const instanceId = result.claims.iid ?? null;
+    // Die Seite steht nur im signierten Ticket. Der Client kann sie hier nicht wählen.
+    const faction = result.claims.side === 'police' ? Faction.Police : Faction.Crew;
 
     // Ein Konto, eine Spielfigur: Eine neue Anmeldung ersetzt die alte Verbindung.
     const existing = this.playersByUid.get(uid);
@@ -322,6 +390,8 @@ export class Shard {
       uid,
       name,
       instanceId,
+      faction,
+      message.device,
       spawnIndex,
       this.world.spawnState(spawnIndex),
       this.world.spawnYaw(spawnIndex),
@@ -342,6 +412,9 @@ export class Shard {
         serverTick: this.tickCount,
         levelId: this.world.level.id,
         yaw: player.yaw,
+        faction: player.faction,
+        // Reconnect kommt mit dem Umbau in Welt und Systeme. Bis dahin ist jede Figur neu.
+        resumed: false,
         state: player.state,
       }),
     );
@@ -401,6 +474,32 @@ export class Shard {
       return;
     }
     player.inputs.set(message.tick, message);
+  }
+
+  // -------------------------------------------------------------------------
+  // Aktionen
+  // -------------------------------------------------------------------------
+
+  /**
+   * Eine Aktion ist ein Wunsch, kein Befehl. Der Decoder hat nur die Form geprüft (unbekannte
+   * Arten sind dort schon ein Protokollfehler). Ob die Aktion gerade erlaubt ist, entscheidet
+   * das zuständige System. Solange es noch keins gibt, lautet jede Antwort "unsupported".
+   */
+  private handleAction(session: Session, message: ActionMessage): void {
+    const player = session.player;
+    if (session.phase !== 'active' || !player) {
+      this.reportViolation(session, 'action_before_hello', 0);
+      this.kick(session, KickReason.ProtocolError, 'action_before_hello');
+      return;
+    }
+    player.rejectedActions++;
+    session.conn.send(
+      encodeServerMessage({
+        type: 'actionResult',
+        requestId: message.requestId,
+        code: ActionError.Unsupported,
+      }),
+    );
   }
 
   // -------------------------------------------------------------------------
@@ -471,13 +570,22 @@ export class Shard {
       player.lastAppliedTick = tick;
       player.yaw = message.yaw;
       player.pitch = message.pitch;
+      player.buttons = message.buttons;
+      player.slot = message.slot;
+      player.target = message.target;
+      player.viewDelay = message.viewDelay;
       this.applyStep(player, player.lastInput);
       return;
     }
     // Keine Eingabe für diesen Tick: erst die letzte wiederholen, dann ohne Tasten weiterrechnen.
     // Die Figur wird nie eingefroren. Wer Pakete zurückhält, fällt trotzdem und bleibt angreifbar.
     player.missedTicks++;
-    this.applyStep(player, substituteInput(player.lastInput, player.missedTicks));
+    const substitute = substituteInput(player.lastInput, player.missedTicks);
+    // Für die Tasten gilt dieselbe Regel wie für die Bewegung: Niemand feuert oder interagiert
+    // weiter, nur weil seine Verbindung hängt.
+    player.buttons = substitute.buttons;
+    if (player.missedTicks > MAX_INPUT_REPEATS) player.target = 0;
+    this.applyStep(player, substitute);
   }
 
   private applyStep(player: Player, input: SimInput): void {
@@ -521,7 +629,7 @@ export class Shard {
     if (viewer.lastSentSnapshotTick - viewer.lastAckedTick > this.limits.ackPauseTicks) return;
     if (session.conn.bufferedAmount() > this.limits.maxSendBufferBytes) return;
 
-    const entities: SnapshotEntity[] = [];
+    const entities: PlayerEntity[] = [];
     let relevantIds: Set<number> | null = null;
     for (const other of this.players.values()) {
       if (other === viewer) continue;
@@ -530,17 +638,15 @@ export class Shard {
       if (!viewer.known.has(other.id)) {
         viewer.known.add(other.id);
         session.conn.send(
-          encodeServerMessage({ type: 'playerInfo', id: other.id, name: other.name }),
+          encodeServerMessage({
+            type: 'playerInfo',
+            id: other.id,
+            faction: other.faction,
+            name: other.name,
+          }),
         );
       }
-      entities.push({
-        id: other.id,
-        x: other.state.x,
-        y: other.state.y,
-        z: other.state.z,
-        yaw: other.yaw,
-        flags: other.state.flags & StateFlag.Grounded,
-      });
+      entities.push(this.entityOf(other));
     }
     // Wer nicht mehr übertragen wird, gilt beim Client wieder als unbekannt.
     if (viewer.known.size > entities.length) {
@@ -558,11 +664,45 @@ export class Shard {
           viewer.lastReceivedTick === 0
             ? LEAD_UNKNOWN
             : Math.max(LEAD_MIN, Math.min(LEAD_MAX, viewer.lastReceivedTick - tick)),
-        state: viewer.state,
+        self: this.selfOf(viewer),
         entities,
       }),
     );
     viewer.recordSnapshotSent(tick, nowMs);
+  }
+
+  /**
+   * Eigener Zustand für den Snapshot. Leben, Status, Heat und Munition gehören den
+   * Spielsystemen, die es noch nicht gibt. Bis dahin stehen hier feste Startwerte.
+   */
+  private selfOf(player: Player): SelfState {
+    return {
+      state: player.state,
+      health: 100,
+      status: PlayerStatus.Alive,
+      statusTicks: 0,
+      heat: 0,
+      slot: player.slot,
+      ammo: 0,
+      reserve: 0,
+      burst: 0,
+      flags: 0,
+    };
+  }
+
+  /** Was andere von dieser Figur sehen: nur, was man ihr ansieht. */
+  private entityOf(player: Player): PlayerEntity {
+    return {
+      id: player.id,
+      x: player.state.x,
+      y: player.state.y,
+      z: player.state.z,
+      yaw: player.yaw,
+      pitch: packEntityPitch(player.pitch),
+      flags: (player.state.flags & StateFlag.Grounded) !== 0 ? EntityFlag.Grounded : 0,
+      status: PlayerStatus.Alive,
+      look: packLook(player.slot, player.faction),
+    };
   }
 
   // -------------------------------------------------------------------------

@@ -6,9 +6,11 @@ ist. Das Gesamtkonzept (Fog-of-War, Treffer, Economy, Verhaltensanalyse) steht i
 
 ## Prinzip
 
-1. **Clients senden nur Eingaben.** Das Protokoll kennt vom Client genau zwei Nachrichten: `Hello`
-   (Anmeldung) und `Input` (Tasten, Blickrichtung, Bestätigung). Es gibt keine Nachricht, mit der ein
-   Client eine Position, Geschwindigkeit, Geld oder einen Treffer behaupten kann.
+1. **Clients senden nur Eingaben und Wünsche.** Das Protokoll (Version 2) kennt vom Client genau drei
+   Nachrichten: `Hello` (Anmeldung), `Input` (Tasten, Blickrichtung, Waffen-Slot, Ziel für
+   „interagieren“, Bestätigung) und `Action` (ein Wunsch aus einer festen Liste, den der Server prüft
+   und mit `ActionResult` beantwortet). Es gibt keine Nachricht, mit der ein Client eine Position,
+   Geschwindigkeit, Geld oder einen Treffer behaupten kann.
 2. **Der Server simuliert alles selbst.** Die Bewegung rechnet `packages/sim` auf dem Server. Der Client
    benutzt denselben Code nur, um die eigene Figur ohne Verzögerung darzustellen (Vorhersage). Weicht
    die Vorhersage ab, gilt der Server.
@@ -32,14 +34,14 @@ Die Testnamen stehen in Anführungszeichen. `shard` meint `apps/game-server/test
 | Lag-Switch (Pakete sammeln, dann auf einmal senden) | Wirkungslos: Zurückgehaltene Eingaben gelten für vergangene Ticks und verfallen. Es wird nichts nachgeholt. | `shard`: „macht den Lag-Switch wirkungslos“, „simuliert jede Eingabe genau in ihrem Tick“ |
 | Schneller diagonal, Dauerhüpfen, Sprint rückwärts | Bewegungsregeln liegen in der Server-Simulation. | `packages/sim/test`: „ist diagonal nicht schneller“, „springt etwa einen Meter hoch und nur bei neuem Tastendruck“, „sprintet nur vorwärts“ |
 | Kaputte Nachrichten, unbekannte Felder oder Bits | Strikte Validierung, jeder Formatfehler trennt die Verbindung. Der Decoder wirft bei beliebigen Bytes nur kontrollierte Fehler (Fuzzing). | `packages/protocol/test` (Fuzzing), `shard`, `integration` |
-| Menü-Cheats, die Server-Events auslösen (Ham-Mafia-Typ: „gib Geld“, „spawn Waffe“) | Es gibt kein Event-System, das der Client aufrufen kann. Text-Frames und JSON-Befehle trennen die Verbindung. | `shard`: „trennt bei Text-Frames“; `integration`: „trennt bei Text-Frames und bei übergroßen Nachrichten“ |
+| Menü-Cheats, die Server-Events auslösen (Ham-Mafia-Typ: „gib Geld“, „spawn Waffe“) | Es gibt kein Event-System, das der Client frei aufrufen kann. Aktionen stammen aus einer festen Liste (in M2 nur „Respawn“) und sind Wünsche, die der Server prüft. Unbekannte Aktionen, Text-Frames und JSON-Befehle trennen die Verbindung. | `shard`: „trennt bei Text-Frames“, „trennt bei einer unbekannten Aktion“, „ändert durch eine Aktion nichts am Zustand der Figur“; `integration`: „trennt bei Text-Frames und bei übergroßen Nachrichten“ |
 | Wiederholte oder alte Nachrichten (Replay) | Tick-Nummern müssen streng aufsteigen. Wiederholungen werden verworfen und gezählt. | `shard`: „verwirft wiederholte Tick-Nummern“ |
-| Flooding | Zeitbudget pro Verbindung. Nachrichten über 1029 Bytes lehnt schon der Transport ab. | `shard`: „begrenzt die Nachrichtenrate (Flooding)“ |
+| Flooding | Zeitbudget pro Verbindung. Nachrichten über 1030 Bytes lehnt schon der Transport ab. | `shard`: „begrenzt die Nachrichtenrate (Flooding)“ |
 | Event-Blocker (Server-Nachrichten unterdrücken) | Bestätigungen stecken in den Eingabe-Frames. Ohne Bestätigungen gibt es keine neuen Snapshots (Pause ab 15 unbestätigten Ticks), nach 5 Sekunden wird getrennt. Bestätigungen für nie gesendete Snapshots zählen als Verstoß. | `shard`: „stoppt Snapshots ohne Bestätigungen“, „wertet Bestätigungen für nie gesendete Snapshots als Verstoß“ |
 | Fremde Identität annehmen | Die Identität kommt nur aus einem Ticket, das unser API-Server nach dem Discord-Login signiert. Die User-ID fragt der Server selbst bei Discord ab. Tickets gelten 60 Sekunden und genau einmal. | `packages/session/test`; `shard`: „lehnt gefälschte, abgelaufene und fremd signierte Tickets ab“, „lässt jedes Ticket nur einmal zu“; `apps/api/test`: „nimmt die Identität nur von Discord“ |
 | Außerhalb von Discord oder in einer fremden Party anmelden | Der API-Server prüft über die Discord-API (Bot-Token), dass die genannte Activity-Instanz existiert und der Spieler darin sitzt. In Produktion lässt sich das nicht abschalten. | `apps/api/test`: „lehnt ab, wenn es die Instanz nicht gibt“, „lehnt ab, wenn der Spieler nicht in der Instanz sitzt“ |
 | Mehrfach-Login mit einem Konto | Ein Konto, eine Figur. Eine neue Anmeldung ersetzt die alte. | `shard`: „ersetzt die alte Verbindung“ |
-| Daten über andere Spieler auslesen | Andere Clients bekommen nur eine Shard-interne ID und einen Spielnamen, nie die Discord-ID und nie den Discord-Namen. Welche Figuren ein Client überhaupt bekommt, entscheidet eine austauschbare Regel (in M1: alle, ab M3: Fog-of-War). | `shard`: „zeigt andere Spieler mit Namen, aber ohne Konto-ID“, „überträgt nur, was die Interest-Regel erlaubt“ |
+| Daten über andere Spieler auslesen | Andere Clients bekommen nur eine Shard-interne ID, einen Spielnamen, die Seite und das, was man einer Figur ansieht (Position, Blickrichtung, Status, Waffen-Slot). Nie die Discord-ID, nie den Discord-Namen, nie Leben, Munition oder Heat. Welche Figuren ein Client überhaupt bekommt, entscheidet eine austauschbare Regel (in M1: alle, ab M3: Fog-of-War). | `shard`: „zeigt andere Spieler mit Namen, aber ohne Konto-ID“, „überträgt nur, was die Interest-Regel erlaubt“ |
 | Server-Code oder Grenzwerte aus dem Client lesen (Dumper) | Server-Pakete dürfen nicht im Client landen: ESLint-Regel, Vite-Plugin und `pnpm check:bundle`. Source-Maps werden nicht ausgeliefert. | `tools/check-client-bundle.mjs` |
 
 ## Fehlalarme vermeiden

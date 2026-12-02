@@ -1,13 +1,21 @@
-import type { KickReason } from '@heatrush/protocol';
 import {
+  InputDevice,
   LEAD_UNKNOWN,
   PROTOCOL_VERSION,
+  PlayerStatus,
   ProtocolError,
   TICK_MS,
   TICK_RATE,
+  VIEW_DELAY_UNITS_PER_TICK,
   decodeServerMessage,
   encodeClientMessage,
+  type ActionCode,
+  type ActionKind,
   type CharacterState,
+  type Faction,
+  type KickReason,
+  type SelfState,
+  type ServerEvent,
   type SnapshotMessage,
   type WelcomeMessage,
 } from '@heatrush/protocol';
@@ -32,7 +40,18 @@ export interface InputSample {
   moveZ: number;
   yaw: number;
   pitch: number;
+  /** Bitmaske aus Button (16 Bit). Tasten sind Zustände, Flanken erkennt der Server. */
   buttons: number;
+  /** Gewählter Waffen-Slot, 0 bis WEAPON_SLOTS - 1. */
+  slot: number;
+  /** Entität für "interagieren" (0 = keine). */
+  target: number;
+}
+
+/** Stammdaten eines anderen Spielers, wie der Server sie mitgeteilt hat. */
+export interface PlayerInfo {
+  name: string;
+  faction: Faction;
 }
 
 export type ClientStatus = 'connecting' | 'authenticating' | 'playing' | 'closed';
@@ -71,8 +90,17 @@ export interface GameClientOptions {
   ticket: string;
   /** Simulationswelt für die Vorhersage. Muss dasselbe Level wie der Server nutzen. */
   world: SimWorld;
+  /** Eingabegerät, das beim Anmelden genannt wird. Standard: Maus und Tastatur. */
+  device?: InputDevice;
   onStatus?: (status: ClientStatus) => void;
   onClose?: (cause: CloseCause) => void;
+  /**
+   * Wird für jedes Ereignis des Servers aufgerufen (Schuss, Treffer, Schaden, ...), in der
+   * Reihenfolge des Servers. tick ist der Server-Tick, in dem es passiert ist.
+   */
+  onEvent?: (event: ServerEvent, tick: number) => void;
+  /** Antwort des Servers auf eine Aktion aus sendAction(). */
+  onActionResult?: (requestId: number, code: ActionCode) => void;
   /** Uhr in Millisekunden. Muss dieselbe Zeitbasis sein wie nowMs in update(). Standard: performance.now(). */
   now?: () => number;
 }
@@ -87,6 +115,10 @@ export interface LocalRenderState {
 interface PendingInput {
   /** Server-Tick, für den diese Eingabe gilt. */
   tick: number;
+  /**
+   * Die Eingabe, wie sie beim Server ankommt. Was davon in die Bewegung eingeht, hängt vom
+   * Status der Figur ab (siehe effectiveInput).
+   */
   input: SimInput;
   /** Vorhergesagter Zustand nach diesem Tick. */
   after: CharacterState;
@@ -124,6 +156,11 @@ const HARD_RESYNC_TICKS = 6;
 /** So viele Snapshots in Folge muss die Abweichung bestehen (einzelne Ausreißer zählen nicht). */
 const HARD_RESYNC_SNAPSHOTS = 3;
 
+/** Gemeldete Darstellungsverzögerung, solange die Interpolation noch nichts weiß: 3 Ticks. */
+export const VIEW_DELAY_UNKNOWN = 3 * VIEW_DELAY_UNITS_PER_TICK;
+const VIEW_DELAY_MAX = 255;
+const REQUEST_ID_MAX = 0xffff;
+
 function statesMatch(a: CharacterState, b: CharacterState): boolean {
   return (
     a.flags === b.flags &&
@@ -152,11 +189,13 @@ export class GameClient {
   private readonly options: GameClientOptions;
   private readonly now: () => number;
   private readonly interpolator = new SnapshotInterpolator();
-  private readonly names = new Map<number, string>();
+  private readonly infos = new Map<number, PlayerInfo>();
 
   private currentStatus: ClientStatus = 'connecting';
   private closeCause: CloseCause | null = null;
   private welcome: WelcomeMessage | null = null;
+  private selfState: SelfState | null = null;
+  private lastRequestId = 0;
 
   /** Tick-Nummer der letzten erzeugten Eingabe. */
   private clientTick = 0;
@@ -224,9 +263,27 @@ export class GameClient {
     return this.welcome?.playerId ?? null;
   }
 
-  /** Blickrichtung am Spawn (Protokoll-Yaw). */
+  /** Blickrichtung der Figur beim Betreten der Welt (Protokoll-Yaw). */
   get spawnYaw(): number {
     return this.welcome?.yaw ?? 0;
+  }
+
+  /** Eigene Seite, wie der Server sie aus dem Ticket übernommen hat. null vor der Anmeldung. */
+  get faction(): Faction | null {
+    return this.welcome?.faction ?? null;
+  }
+
+  /** true: Diese Verbindung hat eine Figur übernommen, die schon in der Welt stand (Reconnect). */
+  get resumed(): boolean {
+    return this.welcome?.resumed ?? false;
+  }
+
+  /**
+   * Eigener Zustand aus dem letzten Snapshot: Leben, Status, Heat, Munition. Diese Werte werden
+   * nie vorhergesagt, sie kommen immer vom Server. null, solange noch kein Snapshot da ist.
+   */
+  get self(): Readonly<SelfState> | null {
+    return this.selfState;
   }
 
   get cause(): CloseCause | null {
@@ -239,7 +296,12 @@ export class GameClient {
   }
 
   getName(id: number): string | undefined {
-    return this.names.get(id);
+    return this.infos.get(id)?.name;
+  }
+
+  /** Name und Seite eines anderen Spielers, solange er übertragen wird. */
+  getPlayerInfo(id: number): Readonly<PlayerInfo> | undefined {
+    return this.infos.get(id);
   }
 
   // -------------------------------------------------------------------------
@@ -260,9 +322,23 @@ export class GameClient {
       encodeClientMessage({
         type: 'hello',
         protocolVersion: PROTOCOL_VERSION,
+        device: this.options.device ?? InputDevice.MouseKeyboard,
         ticket: this.options.ticket,
       }),
     );
+  }
+
+  /**
+   * Schickt einen Wunsch außerhalb der Eingabe-Frames (z. B. Wiedereinstieg). Liefert die
+   * requestId, unter der onActionResult die Antwort meldet, oder null, wenn gerade keine
+   * Verbindung zum Spiel besteht. Ob die Aktion wirkt, entscheidet allein der Server.
+   */
+  sendAction(kind: ActionKind, a = 0, b = 0): number | null {
+    if (this.currentStatus !== 'playing') return null;
+    this.lastRequestId = this.lastRequestId >= REQUEST_ID_MAX ? 1 : this.lastRequestId + 1;
+    const requestId = this.lastRequestId;
+    this.socket.send(encodeClientMessage({ type: 'action', requestId, kind, a, b }));
+    return requestId;
   }
 
   private finish(cause: CloseCause): void {
@@ -313,10 +389,23 @@ export class GameClient {
         if (this.currentStatus === 'playing') this.handleSnapshot(message);
         break;
       case 'playerInfo':
-        this.names.set(message.id, message.name);
+        this.infos.set(message.id, { name: message.name, faction: message.faction });
         break;
       case 'kick':
         this.finish({ kind: 'kicked', reason: message.reason });
+        break;
+      case 'events':
+        if (this.currentStatus !== 'playing') break;
+        for (const event of message.events) {
+          this.options.onEvent?.(event, message.tick);
+          // Ein Callback darf die Verbindung schließen. Danach wird nichts mehr gemeldet.
+          if (this.currentStatus !== 'playing') break;
+        }
+        break;
+      case 'actionResult':
+        if (this.currentStatus === 'playing') {
+          this.options.onActionResult?.(message.requestId, message.code);
+        }
         break;
     }
   }
@@ -398,11 +487,14 @@ export class GameClient {
         type: 'input',
         tick: this.clientTick,
         ackTick: this.stats.lastSnapshotTick,
+        viewDelay: this.viewDelay(nowMs),
         moveX: sample.moveX,
         moveZ: sample.moveZ,
         yaw: sample.yaw,
         pitch: sample.pitch,
         buttons: sample.buttons,
+        slot: sample.slot,
+        target: sample.target,
       }),
     );
     this.stats.inputsSent++;
@@ -411,10 +503,34 @@ export class GameClient {
     this.advance(input, nowMs, false);
   }
 
+  /**
+   * Wie weit hinter dem bestätigten Snapshot die anderen Spieler gerade dargestellt werden, in
+   * 1/16 Tick. Der Server spult damit bei einem Schuss die Ziele dorthin zurück, wo dieser
+   * Client sie gesehen hat. Er glaubt dem Wert nur in engen Grenzen.
+   */
+  private viewDelay(nowMs: number): number {
+    const renderTick = this.interpolator.renderTick(nowMs);
+    if (renderTick === null) return VIEW_DELAY_UNKNOWN;
+    const delay = Math.round(
+      (this.stats.lastSnapshotTick - renderTick) * VIEW_DELAY_UNITS_PER_TICK,
+    );
+    return Math.max(0, Math.min(VIEW_DELAY_MAX, delay));
+  }
+
+  /**
+   * Was von einer Eingabe in die Bewegung eingeht. Lebt die Figur nicht (tot, betäubt, ergeben,
+   * gefesselt, in der Zelle), rechnet der Server ohne Tasten weiter. Die Vorhersage tut dasselbe.
+   * Gesendet wird trotzdem die echte Eingabe.
+   */
+  private effectiveInput(input: SimInput): SimInput {
+    if (this.selfState === null || this.selfState.status === PlayerStatus.Alive) return input;
+    return { moveX: 0, moveZ: 0, yaw: input.yaw, buttons: 0 };
+  }
+
   /** Simuliert einen Tick der eigenen Figur und merkt ihn für den späteren Abgleich. */
   private advance(input: SimInput, nowMs: number, synthetic: boolean): void {
     this.previous = this.predicted;
-    this.predicted = this.world.step(this.predicted, input);
+    this.predicted = this.world.step(this.predicted, this.effectiveInput(input));
     this.pending.push({
       tick: this.clientTick,
       input,
@@ -498,12 +614,16 @@ export class GameClient {
     this.stats.snapshotsReceived++;
 
     this.interpolator.push(snapshot.tick, snapshot.entities, nowMs);
-    if (this.names.size > snapshot.entities.length) {
+    if (this.infos.size > snapshot.entities.length) {
       const present = new Set(snapshot.entities.map((entity) => entity.id));
-      for (const id of this.names.keys()) {
-        if (!present.has(id)) this.names.delete(id);
+      for (const id of this.infos.keys()) {
+        if (!present.has(id)) this.infos.delete(id);
       }
     }
+
+    const wasAlive = this.selfState === null || this.selfState.status === PlayerStatus.Alive;
+    this.selfState = snapshot.self;
+    const isAlive = snapshot.self.status === PlayerStatus.Alive;
 
     // --- Abgleich der eigenen Figur
     // Der Snapshot enthält den Zustand nach Server-Tick T. Alle eigenen Einträge bis T sind
@@ -525,8 +645,13 @@ export class GameClient {
     if (dropCount > 0) this.pending.splice(0, dropCount);
     this.stats.pendingInputs = this.pending.length;
 
-    if (!(expected && statesMatch(expected, snapshot.state))) {
+    if (!(expected && statesMatch(expected, snapshot.self.state))) {
       this.rebase(snapshot, expected !== null);
+    } else if (wasAlive !== isAlive && this.pending.length > 0) {
+      // Der Status hat gewechselt: Die offenen Ticks wurden mit der falschen Annahme
+      // vorhergesagt (mit Tasten statt ohne oder umgekehrt). Das ist keine Korrektur der
+      // Bewegung, der bestätigte Tick stimmte ja.
+      this.rebase(snapshot, false);
     }
     this.steer(snapshot, nowMs);
   }
@@ -534,7 +659,7 @@ export class GameClient {
   /** Vorhersage war falsch oder nicht prüfbar: vom Server-Zustand aus neu vorhersagen. */
   private rebase(snapshot: SnapshotMessage, countAsCorrection: boolean): void {
     const before = this.predicted;
-    let state = snapshot.state;
+    let state = snapshot.self.state;
 
     // Ticks zwischen dem Snapshot und der ersten eigenen Eingabe (direkt nach dem Verbinden):
     // Der Server rechnet dort ohne Tasten. Die Vorhersage tut dasselbe.
@@ -545,7 +670,8 @@ export class GameClient {
     for (let i = 0; i < gap; i++) state = this.world.step(state, idle);
 
     for (const entry of this.pending) {
-      state = this.world.step(state, entry.input);
+      // Mit dem Status aus diesem Snapshot: Er gilt für die offenen Ticks als beste Annahme.
+      state = this.world.step(state, this.effectiveInput(entry.input));
       entry.after = state;
     }
     this.predicted = state;

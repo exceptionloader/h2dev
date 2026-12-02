@@ -120,6 +120,44 @@ describe('POST /api/token', () => {
     expect(test.discord.tokens).toEqual([ACCESS_TOKEN]);
   });
 
+  it('übernimmt die gewünschte Seite ins Ticket, ohne Angabe crew', async () => {
+    const test = startApp();
+    const sideOf = async (payload: object): Promise<unknown> => {
+      const response = await postToken(test, payload);
+      expect(response.statusCode).toBe(200);
+      // Die Antwort selbst nennt die Seite nicht. Maßgeblich ist allein das signierte Ticket.
+      expect(Object.keys(response.json()).sort()).toEqual(['access_token', 'name', 'ticket']);
+      const result = verifyTicket(response.json<{ ticket: string }>().ticket, SECRET);
+      return result.ok ? result.claims.side : null;
+    };
+    expect(await sideOf({ code: CODE })).toBe('crew');
+    expect(await sideOf({ code: CODE, side: 'crew' })).toBe('crew');
+    expect(await sideOf({ code: CODE, side: 'police' })).toBe('police');
+  });
+
+  it('lehnt jede andere Seite mit 400 ab, bevor Discord gefragt wird', async () => {
+    const test = startApp();
+    for (const side of ['admin', '', 'Police', 'CREW', 'crew ', 1, true, null, ['police'], {}]) {
+      const response = await postToken(test, { code: CODE, side });
+      expect(response.statusCode, JSON.stringify(side)).toBe(400);
+      expect(response.json()).toEqual({ error: 'bad_request' });
+    }
+    expect(test.discord.codes).toEqual([]);
+  });
+
+  it('trägt Seite und geprüfte Instanz zusammen im Ticket', async () => {
+    const test = startApp({ instanceCheck: true, discordBotToken: 'bot-token-GEHEIM' });
+    const response = await postToken(test, {
+      code: CODE,
+      instance_id: INSTANCE_ID,
+      side: 'police',
+    });
+    expect(response.statusCode).toBe(200);
+    const result = verifyTicket(response.json<{ ticket: string }>().ticket, SECRET);
+    expect(result.ok && result.claims.side).toBe('police');
+    expect(result.ok && result.claims.iid).toBe(INSTANCE_ID);
+  });
+
   it('nimmt die Identität nur von Discord: Ein mitgeschicktes uid-Feld wird abgelehnt', async () => {
     const test = startApp();
     for (const extra of [{ uid: '1' }, { id: '1' }, { name: 'Boss' }, { access_token: 'x' }]) {
@@ -250,6 +288,31 @@ describe('POST /api/dev-login', () => {
     const a = verifyTicket(first.ticket, SECRET);
     const b = verifyTicket(second.ticket, SECRET);
     expect(a.ok && b.ok && a.claims.uid !== b.claims.uid).toBe(true);
+  });
+
+  it('übernimmt die gewünschte Seite ins Ticket, ohne Angabe crew', async () => {
+    const test = startApp({ authMode: 'dev' });
+    const sideOf = async (payload: object): Promise<unknown> => {
+      const response = await devLogin(test, payload);
+      expect(response.statusCode).toBe(200);
+      expect(Object.keys(response.json()).sort()).toEqual(['name', 'ticket']);
+      const result = verifyTicket(response.json<{ ticket: string }>().ticket, SECRET);
+      return result.ok ? result.claims.side : null;
+    };
+    expect(await sideOf({})).toBe('crew');
+    expect(await sideOf({ name: 'Anna' })).toBe('crew');
+    expect(await sideOf({ name: 'Anna', side: 'crew' })).toBe('crew');
+    expect(await sideOf({ name: 'Ben', side: 'police' })).toBe('police');
+    expect(await sideOf({ side: 'police' })).toBe('police');
+  });
+
+  it('lehnt jede andere Seite mit 400 ab', async () => {
+    const test = startApp({ authMode: 'dev' });
+    for (const side of ['admin', '', 'Police', 'CREW', 'crew ', 1, true, null, ['police'], {}]) {
+      const response = await devLogin(test, { name: 'Anna', side });
+      expect(response.statusCode, JSON.stringify(side)).toBe(400);
+      expect(response.json()).toEqual({ error: 'bad_request' });
+    }
   });
 
   it('lehnt zu lange Namen, falsche Typen und zusätzliche Felder ab', async () => {

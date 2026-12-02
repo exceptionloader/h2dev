@@ -1,6 +1,6 @@
 import { GameClient, type InputSample, type SocketLike } from '@heatrush/client-core';
 import { GRAYBOX_LEVEL } from '@heatrush/content';
-import { Button, TICK_MS } from '@heatrush/protocol';
+import { Button, PITCH_LIMIT, PlayerStatus, TICK_MS } from '@heatrush/protocol';
 import { issueTicket } from '@heatrush/session';
 import { SimWorld } from '@heatrush/sim';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
@@ -31,6 +31,16 @@ interface Queued {
   bytes: Uint8Array;
 }
 
+const NEUTRAL: InputSample = {
+  moveX: 0,
+  moveZ: 0,
+  yaw: 0,
+  pitch: 0,
+  buttons: 0,
+  slot: 0,
+  target: 0,
+};
+
 function rng(seedInit: number): () => number {
   let seed = seedInit;
   return () => {
@@ -56,7 +66,7 @@ class Simulation {
   private lastToClientAt = 0;
   private nextTickAt = TICK_MS;
   private nextFrameAt = 0;
-  input: InputSample = { moveX: 0, moveZ: 0, yaw: 0, pitch: 0, buttons: 0 };
+  input: InputSample = { ...NEUTRAL };
 
   constructor(
     serverWorld: SimWorld,
@@ -168,12 +178,25 @@ function wander(sim: Simulation): (elapsedMs: number) => void {
   return (elapsedMs) => {
     if (elapsedMs < nextChangeAt) return;
     nextChangeAt = elapsedMs + 2000;
+    const moveX = Math.floor(random() * 255) - 127;
+    const yaw = Math.floor(random() * 65536);
+    const movement = (random() < 0.5 ? Button.Sprint : 0) | (random() < 0.3 ? Button.Jump : 0);
+    // Die Felder für den Kampf wechseln mit, aus dem Yaw abgeleitet statt neu gewürfelt: So
+    // bleibt die Folge der Bewegungen dieselbe wie vor Protokoll Version 2. Die Bewegung darf
+    // sich durch diese Felder nicht ändern.
+    const combat =
+      ((yaw & 4) !== 0 ? Button.Fire : 0) |
+      ((yaw & 8) !== 0 ? Button.Aim : 0) |
+      ((yaw & 16) !== 0 ? Button.Reload : 0) |
+      ((yaw & 32) !== 0 ? Button.Interact : 0);
     sim.input = {
-      moveX: Math.floor(random() * 255) - 127,
+      moveX,
       moveZ: 127,
-      yaw: Math.floor(random() * 65536),
-      pitch: 0,
-      buttons: (random() < 0.5 ? Button.Sprint : 0) | (random() < 0.3 ? Button.Jump : 0),
+      yaw,
+      pitch: (yaw % (2 * PITCH_LIMIT + 1)) - PITCH_LIMIT,
+      buttons: movement | combat,
+      slot: yaw & 3,
+      target: yaw >> 6,
     };
   };
 }
@@ -193,13 +216,27 @@ describe('Netcode im Zeitraffer', () => {
   });
 
   const settleAndCompare = (sim: Simulation): void => {
-    sim.input = { moveX: 0, moveZ: 0, yaw: 0, pitch: 0, buttons: 0 };
+    sim.input = { ...NEUTRAL, pitch: -1234, buttons: Button.Aim, slot: 2, target: 77 };
     sim.run(3000);
     const server = sim.serverState.state;
     const predicted = sim.client.predictedState;
     expect(predicted.x).toBeCloseTo(server.x, 3);
     expect(predicted.y).toBeCloseTo(server.y, 3);
     expect(predicted.z).toBeCloseTo(server.z, 3);
+    // Auch die übrigen Felder der Eingabe sind beim Server angekommen, und der eigene Zustand
+    // aus dem Snapshot nennt den Slot, den der Server führt.
+    expect(sim.serverState).toMatchObject({
+      pitch: -1234,
+      buttons: Button.Aim,
+      slot: 2,
+      target: 77,
+    });
+    expect(sim.client.self).toMatchObject({ slot: 2, health: 100, status: PlayerStatus.Alive });
+    // Der letzte Snapshot ist ein paar Ticks alt (Laufzeit). Die Figur steht längst still.
+    const confirmed = sim.client.self!.state;
+    expect(confirmed.x).toBeCloseTo(server.x, 3);
+    expect(confirmed.y).toBeCloseTo(server.y, 3);
+    expect(confirmed.z).toBeCloseTo(server.z, 3);
   };
 
   it('5 Minuten bei 100 ms Umlaufzeit: höchstens eine Korrektur pro Minute, kein Verstoß', () => {

@@ -11,7 +11,9 @@ export class ProtocolError extends Error {
 }
 
 const textEncoder = new TextEncoder();
-const strictUtf8 = new TextDecoder('utf-8', { fatal: true });
+// ignoreBOM: Ein führendes BOM bleibt als Zeichen erhalten, statt still zu verschwinden. So
+// gehört zu jeder gültigen Bytefolge genau ein String und umgekehrt.
+const strictUtf8 = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
 
 export class ByteWriter {
   private buffer: Uint8Array;
