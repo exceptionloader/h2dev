@@ -34,6 +34,26 @@ const PATHS = {
   shot: 'M12 2 14 9 21 6 17 12 22 16 15 15.5 12 22 9 15.5 2 16 7 12 3 6 10 9Z',
   taser: 'M13 2 5 13.5h5L8.5 22 19 9.5h-5.5Z',
   team: 'M12 3a4 4 0 1 0 0 8 4 4 0 0 0 0-8Z M4 21c0-4.4 3.6-8 8-8s8 3.6 8 8Z',
+  // M4: Delikt-Ziele, Beute, Extraction, Einsatz, Runde und Menü. Wieder jede Art mit eigener Form.
+  alarm:
+    'M12 2a1.6 1.6 0 0 1 1.6 1.6v.6A6 6 0 0 1 18 10v5l2 3H4l2-3v-5a6 6 0 0 1 4.4-5.8v-.6A1.6 1.6 0 0 1 12 2Z M9.5 19.5h5a2.5 2.5 0 0 1-5 0Z',
+  helicopter:
+    'M2 3.5h20v1.8H2Z M11 5.3h2V8h-2Z M5 8h10a5 5 0 0 1 0 10H8a3 3 0 0 1-3-3Z M15 11h4l3-2.5v3.5l-3 2h-4Z M6 19.5h13V21H6Z',
+  register:
+    'M3 11h18v10H3Z M5 13v6h14v-6Z M6 3h8v6H6Z M8 5v2h4V5Z M15.5 6h3.5v5h-3.5Z M8 15h8v2H8Z',
+  atm: 'M4 2h16v20H4Z M6 4v6h12V4Z M7 12.5h10v2H7Z M9 17h6v3H9Z',
+  bag: 'M5 7h14l1.5 14h-17Z M9 7a3 3 0 0 1 6 0h-1.8a1.2 1.2 0 0 0-2.4 0Z',
+  heat: 'M12 2c1 3.5 5.5 5.5 5.5 11a5.5 5.5 0 0 1-11 0c0-2.6 1.3-4.2 2.6-5.4.2 1.8.9 2.8 2 3.3C10.6 8.5 10.8 5.4 12 2Z',
+  extract: 'M12 2 19 9h-4.5v6h-5V9H5Z M3 17h18v5H3Z M5 19v1h14v-1Z',
+  camera: 'M2 7h13v8H2Z M15 9.5l6-3v9l-6-3Z M5 17h3v5H5Z',
+  clock:
+    'M12 2a10 10 0 1 0 0 20 10 10 0 0 0 0-20Z M12 4.5a7.5 7.5 0 1 1 0 15 7.5 7.5 0 0 1 0-15Z M11 6.5h2v5.1l3.6 2.1-1 1.7L11 12.8Z',
+  outfit: 'M8 2 2.5 5.2l2.2 5 2.3-1.1V22h10V9.1l2.3 1.1 2.2-5L16 2a4 4 0 0 1-8 0Z',
+  drop: 'M11 2h2v9.2l3-3 1.4 1.4-5.4 5.4-5.4-5.4L8 8.2l3 3Z M3 17h18v5H3Z',
+  incident: 'M12 2 23 21H1Z M12 6.5 4.5 19h15Z M11 10h2v5h-2Z M11 16h2v2h-2Z',
+  locker: 'M4 2h16v20H4Z M6 4v16h12V4Z M8 6h8v1.6H8Z M8 9.5h8v1.6H8Z M14 14h2v3h-2Z',
+  cash: 'M2 6h20v12H2Z M4 8v8h16V8Z M12 9.2a2.8 2.8 0 1 0 0 5.6 2.8 2.8 0 0 0 0-5.6Z',
+  shop: 'M3 3h18l-1.5 6.5h-15Z M5 11h14v10H5Z M7 13v6h4v-6Z M13 13h4v3h-4Z',
 } as const;
 
 export type IconName = keyof typeof PATHS;

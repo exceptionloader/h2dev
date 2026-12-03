@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * Rauchtest im echten Browser: startet API, Game-Server und Client und prüft in zwei Phasen.
+ * Rauchtest im echten Browser: startet API, Game-Server und Client und prüft in vier Phasen.
  *
  * Phase 1 (Entwickler-Login): zwei Browserfenster, eins als Crew, eins als Polizei. Bewegung,
  * gegenseitige Sicht und die Seiten. Danach Kampf (M2): Anna (Crew) schießt, Ben (Polizei)
@@ -25,6 +25,14 @@
  * auf dem Geräusch-Ring. Hinter einer Sichtschutzwand kommt Cara weiter nicht an, erst mit
  * freier Sicht erscheint sie unter einem Handle. Zum Schluss ein Fenster mit Touch-Emulation.
  * Orte und Wege gehören zum Blockviertel (packages/content/src/fogtest.ts).
+ *
+ * Phase 4 (Crime-Loop, M4): ein Wegwerf-PostgreSQL aus tools/pgtest (Temp-Verzeichnis, Port über
+ * 3200), migriert mit dem Skript hinter `pnpm db:migrate`. Game-Server (Kioskviertel, LEVEL_ID=3)
+ * und API buchen dort mit LEDGER=pg und den Rollen hr_shard und hr_api. Anna (Crew) läuft über das
+ * Wegnetz der öffentlichen Level-Daten zu Kiosk A, bricht die Kasse auf und nimmt die Beute. Sie
+ * ist gesucht, Ben (Polizei) wird dem Einsatz zugeteilt. Anna extrahiert am nächsten bekannten
+ * Punkt, das Menü zeigt die Stücke im Schließfach, und der Verkauf hebt ihr Cash um genau den
+ * Hehler-Preis. Zum Schluss prüft verifyLedger die Bücher. `--only-loop` startet nur Phase 4.
  *
  * Braucht Playwright mit Chromium (nicht Teil der Projekt-Abhängigkeiten):
  *   pnpm add -Dw playwright && pnpm exec playwright install chromium
@@ -71,6 +79,8 @@ try {
 
 const screenshotIndex = process.argv.indexOf('--screenshot');
 const screenshotPath = screenshotIndex > 0 ? process.argv[screenshotIndex + 1] : null;
+/** --only-loop: nur Phase 4 (zur Fehlersuche, die Abnahme läuft immer ganz). */
+const onlyLoop = process.argv.includes('--only-loop');
 
 const API_PORT = 3101;
 const GAME_PORT = 3102;
@@ -319,6 +329,17 @@ async function combatPhase(anna, ben, read) {
   await tap(anna, 'fire');
   await waitFor(async () => ((await selfOf(anna))?.heat ?? 0) >= 3, 'Anna hat Heat 3', 5000);
   check(true, 'Anna hat geschossen und ist gesucht (Heat 3)');
+
+  // Seit M4 macht aus einer Schutzzone heraus niemand Schaden (Prompt Kapitel 6). Ben verlässt
+  // die Zone um den Spawn der Polizei (30/-30, halbe Kante 4 m), bevor Anna zu ihm kommt.
+  await ben.bringToFront();
+  await walkToPoint(ben, 24, -24, 0.5, false);
+  const benAt = await positionOf(ben);
+  check(
+    Math.abs(benAt.x - 30) > 4.5 || Math.abs(benAt.z + 30) > 4.5,
+    `Ben steht außerhalb der Schutzzone (${benAt.x.toFixed(1)}/${benAt.z.toFixed(1)})`,
+  );
+  await anna.bringToFront();
 
   // Anna geht bis auf rund 1,7 m an Ben heran (Handschellen reichen 2 m). So bleibt nach dem
   // Taser ohne Laufweg genug von den 5 Sekunden Betäubung für 2 Sekunden Handschellen.
@@ -754,7 +775,368 @@ async function fogPhase(browser) {
   for (const context of contexts) await context.close();
 }
 
+// --- Phase 4: Crime-Loop (M4) ------------------------------------------------------------------
+
+/** Wegwerf-PostgreSQL der Phase 4. Wird auch bei einem Fehler wieder gestoppt. */
+let pgServer = null;
+
+/**
+ * TypeScript-Module des Projekts (Wegnetz, Level, Wegwerf-PostgreSQL, Ledger-Prüfung) über die
+ * Lade-Schnittstelle von tsx. Der Rauchtest selbst bleibt reines JavaScript.
+ */
+async function loadTs(path) {
+  const { tsImport } = await import('tsx/esm/api');
+  return tsImport(pathToFileURL(join(root, path)).href, import.meta.url);
+}
+
+/** Startet node --import tsx mit einem Skript und wartet auf das Ende. Liefert den Exit-Code. */
+function runScript(script, extraEnv) {
+  const child = start('script', process.execPath, ['--import', 'tsx', script], root, extraEnv);
+  return child.exited;
+}
+
+const isCrimeTargetId = (id) => id >= 0xf000 && id < 0xf400;
+const CRIME_PHASE_OPEN = 2;
+const STATUS_EXTRACTED = 7;
+const EXTRACT_RUNNING = 1;
+/** Der Punkt auf dem Dach (Prompt Kapitel 5): Das Wegnetz am Boden kommt dort nicht hin. */
+const ROOF_POINT = 5;
+
+/**
+ * Läuft über das Wegnetz (tools/redteam NavGrid, nur aus den öffentlichen Level-Daten) zum Ziel,
+ * wie ein Spieler mit Maus und Tasten: zielen, vorwärts, an Türen stehen bleiben und öffnen.
+ */
+async function walkPath(page, nav, doors, goal, stopAt = 0.3) {
+  const start = await positionOf(page);
+  const from = nav.nearestFree(start.x, start.z);
+  const to = nav.nearestFree(goal.x, goal.z);
+  const nodes = from < 0 || to < 0 ? null : nav.path(from, to);
+  if (!nodes)
+    throw new Error(
+      `Kein Weg von ${start.x.toFixed(1)}/${start.z.toFixed(1)} nach ${goal.x}/${goal.z}`,
+    );
+  const points = nodes.map((node) => ({
+    x: nav.nodeX(node),
+    z: nav.nodeZ(node),
+    door: nav.doorOf(node),
+  }));
+  const deadline = Date.now() + 90_000;
+  let index = 0;
+  let sprinting = true;
+  await hold(page, 'sprint', true);
+  await hold(page, 'moveForward', true);
+  try {
+    while (index < points.length) {
+      const at = await positionOf(page);
+      if (Date.now() > deadline) {
+        const next = points[index];
+        throw new Error(
+          `Zeitüberschreitung auf dem Weg nach ${goal.x}/${goal.z}: Figur bei ` +
+            `${at.x.toFixed(1)}/${at.z.toFixed(1)}, Knoten ${index + 1} von ${points.length} ` +
+            `bei ${next.x}/${next.z}`,
+        );
+      }
+      // Auf den nächstliegenden der kommenden Knoten vorrücken: Unter Last kommt die Position
+      // seltener an, die Figur schneidet Ecken und verpasst einzelne Knoten. Ohne das kreist sie um
+      // den folgenden Knoten, weil der verpasste nie als erreicht gilt.
+      let nearest = index;
+      let nearestGap = Infinity;
+      for (let ahead = index; ahead < Math.min(points.length, index + 6); ahead++) {
+        const gap = Math.hypot(points[ahead].x - at.x, points[ahead].z - at.z);
+        if (gap < nearestGap) {
+          nearest = ahead;
+          nearestGap = gap;
+        }
+      }
+      index = nearest;
+      // Weiter zum nächsten Knoten, sobald der aktuelle erreicht ist (Knoten liegen 1 m auseinander).
+      while (
+        index < points.length - 1 &&
+        Math.hypot(points[index].x - at.x, points[index].z - at.z) < 1.2
+      ) {
+        index++;
+      }
+      // Eine geschlossene Tür in den nächsten 2 m: stehen bleiben, zielen, öffnen.
+      const ahead = points.slice(index, index + 3).find((point) => point.door !== 0);
+      if (ahead) {
+        const open = await page.evaluate(
+          (id) => window.__heatrush.client.getObjects().get(id)?.state === 1,
+          ahead.door,
+        );
+        if (!open) {
+          await hold(page, 'moveForward', false);
+          await hold(page, 'sprint', false);
+          await page.waitForTimeout(400);
+          const door = doors.get(ahead.door);
+          // Auf 1,5 m an die Tür heran (Reichweite der Interaktion 2 m), dann zielen.
+          const [doorX, , doorZ] = door.center;
+          let here = await positionOf(page);
+          if (Math.hypot(doorX - here.x, doorZ - here.z) > 1.6) {
+            const dz = here.z < doorZ ? -1.5 : 1.5;
+            await walkToPoint(page, doorX, doorZ + dz, 0.3, false);
+            here = await positionOf(page);
+          }
+          await aim(page, Math.atan2(doorX - here.x, doorZ - here.z), -0.1);
+          const state = await page.evaluate(
+            (id) => JSON.stringify(window.__heatrush.client.getObjects().get(id) ?? null),
+            ahead.door,
+          );
+          await targetOf(
+            page,
+            (id) => id === ahead.door,
+            `die Tür ${ahead.door} (${doorX}/${doorZ}) auf dem Weg ist das Ziel, ` +
+              `Figur bei ${here.x.toFixed(1)}/${here.z.toFixed(1)}, Stand ${state}`,
+          );
+          await tap(page, 'interact');
+          await waitFor(
+            () =>
+              page.evaluate(
+                (id) => window.__heatrush.client.getObjects().get(id)?.state === 1,
+                ahead.door,
+              ),
+            'die Tür auf dem Weg ist offen',
+            5000,
+          );
+          sprinting = points.length - index >= 5;
+          await hold(page, 'sprint', sprinting);
+          await hold(page, 'moveForward', true);
+          continue;
+        }
+      }
+      const last = index === points.length - 1;
+      const target = points[Math.min(index + 1, points.length - 1)];
+      const gap = Math.hypot(goal.x - at.x, goal.z - at.z);
+      if (last && gap <= Math.max(stopAt, 1)) break;
+      // Die letzten Meter ohne Rennen, sonst schießt die Figur unter Last über das Ziel hinaus.
+      if (sprinting && points.length - index < 5) {
+        sprinting = false;
+        await hold(page, 'sprint', false);
+      }
+      await aim(page, Math.atan2(target.x - at.x, target.z - at.z));
+      await page.waitForTimeout(40);
+    }
+  } finally {
+    await hold(page, 'moveForward', false);
+    await hold(page, 'sprint', false);
+  }
+  // Das letzte Stück genau, ohne Rennen.
+  await walkToPoint(page, goal.x, goal.z, stopAt, false);
+}
+
+/**
+ * Der Loop aus Entwurf 1.3 im Browser: Anna (Crew) bricht die Kasse von Kiosk A auf, nimmt die
+ * Beute, ist gesucht, Ben (Polizei) wird zugeteilt, Anna extrahiert, das Schließfach zeigt die
+ * Stücke, der Verkauf hebt das Cash um genau den Hehler-Preis. Game-Server und API buchen in einem
+ * Wegwerf-PostgreSQL mit den Rollen hr_shard und hr_api, migriert mit pnpm db:migrate.
+ */
+async function loopPhase(browser) {
+  const [{ NavGrid }, content, pgtest, ledger] = await Promise.all([
+    loadTs('tools/redteam/src/bots.ts'),
+    loadTs('packages/content/src/index.ts'),
+    loadTs('tools/pgtest/src/index.ts'),
+    loadTs('packages/ledger/src/index.ts'),
+  ]);
+  pgServer = await pgtest.startPostgres();
+  const url = pgServer.url;
+  const migrated = await runScript('packages/ledger/src/migrate-cli.ts', {
+    MIGRATE_DATABASE_URL: url,
+  });
+  check(migrated === 0, 'pnpm db:migrate legt das Ledger in einer leeren Datenbank an');
+
+  const ledgerEnv = { LEDGER: 'pg', DATABASE_URL: url, API_DATABASE_URL: url, SHARD_ID: 'smoke' };
+  const game = startServer('game-kioskviertel', 'game-server', [], { ...ledgerEnv, LEVEL_ID: '3' });
+  const api = startServer('api-loop', 'api', [], ledgerEnv);
+  await Promise.all([waitForPort(API_PORT), waitForPort(GAME_PORT, true, 60_000)]);
+
+  const errors = [];
+  const contexts = [];
+  const open = async (name, side) => {
+    const context = await browser.newContext({
+      viewport: { width: 640, height: 360 },
+      deviceScaleFactor: 1,
+    });
+    contexts.push(context);
+    const page = await context.newPage();
+    page.on('pageerror', (error) => errors.push(`${name}: ${error.message}`));
+    page.on('console', (message) => {
+      if (message.type() === 'error') errors.push(`${name}: ${message.text()}`);
+    });
+    await page.goto(`http://127.0.0.1:${CLIENT_PORT}/?name=${name}&side=${side}&level=3`);
+    await page.waitForFunction(() => window.__heatrush?.client?.status === 'playing', null, {
+      timeout: 60_000,
+    });
+    await page.waitForFunction(() => window.__heatrush.client.stats.snapshotsReceived > 10);
+    return page;
+  };
+  const anna = await open('Anna', 'crew');
+  const ben = await open('Ben', 'police');
+  check(true, 'Anna (Crew) und Ben (Polizei) spielen im Kioskviertel, Buchungen in PostgreSQL');
+  const loopOf = (page) => page.evaluate(() => window.__heatrush.getLoop());
+
+  // --- Kiosk A: Kasse aufbrechen. Die Theke steht im Haus 1/1, man steht dahinter (Norden).
+  const nav = new NavGrid(content.LOOP_LEVEL);
+  const doors = new Map((content.LOOP_LEVEL.doors ?? []).map((door) => [door.id, door]));
+  const [kioskX, , kioskZ] = content.LOOP_MARKS.kiosks[0];
+  await anna.bringToFront();
+  await walkPath(anna, nav, doors, { x: kioskX, z: kioskZ + 1 }, 0.2);
+  await aim(anna, Math.PI, -0.35);
+  const kiosk = await targetOf(anna, isCrimeTargetId, 'die Kasse ist das Ziel im Blick');
+  const phaseOf = () =>
+    anna.evaluate((id) => (window.__heatrush.client.getObjects().get(id)?.state ?? 0) & 3, kiosk);
+  await hold(anna, 'interact', true);
+  try {
+    await waitFor(
+      async () => (await phaseOf()) === CRIME_PHASE_OPEN,
+      'die Kasse ist offen',
+      20_000,
+    );
+  } finally {
+    await hold(anna, 'interact', false);
+  }
+  check(true, 'Anna hat die Kasse aufgebrochen (Interact halten, 8 Sekunden)');
+  await waitFor(
+    async () => ((await senseOf(anna)).container?.length ?? 0) > 0,
+    'Anna sieht den Inhalt der Kasse',
+    5000,
+  );
+
+  // --- Beute nehmen: Stück für Stück, jedes ist ein Wunsch an den Server.
+  const contents = await anna.evaluate(
+    (id) => [...(window.__heatrush.client.getContents(id) ?? [])],
+    kiosk,
+  );
+  for (let slot = 0; slot < contents.length; slot++) {
+    if (contents[slot] === 0) continue;
+    const before = (await selfOf(anna)).carry.items;
+    await anna.evaluate((s) => window.__heatrush.take(s), slot);
+    await waitFor(
+      async () => (await selfOf(anna)).carry.items > before,
+      `Anna trägt das Stück aus Platz ${slot}`,
+      5000,
+    );
+  }
+  const carry = (await selfOf(anna)).carry;
+  check(carry.items >= 2, `Anna trägt ${carry.items} Stücke im Wert von ${carry.value} Cash`);
+  await waitFor(async () => (await selfOf(anna)).heat >= 1, 'Anna ist gesucht', 10_000);
+  check(true, `Anna ist gesucht (Heat ${(await selfOf(anna)).heat})`);
+  await waitFor(async () => (await loopOf(ben)).incident !== null, 'Ben ist zugeteilt', 15_000);
+  check(true, `Ben ist dem Einsatz zugeteilt (${(await loopOf(ben)).incident})`);
+
+  // --- Extraction am nächsten bekannten Punkt (nur wer Beute trägt, kennt sie).
+  const points = (await selfOf(anna)).extract.points.filter((point) => point.id !== ROOF_POINT);
+  check(points.length >= 3, `Anna kennt ${points.length} aktive Punkte am Boden`);
+  const here = await positionOf(anna);
+  const from = nav.nearestFree(here.x, here.z);
+  let best = null;
+  for (const point of points) {
+    const goal = { x: point.x / 2, z: point.z / 2 };
+    const path = nav.path(from, nav.nearestFree(goal.x, goal.z));
+    if (path && (!best || path.length < best.length)) best = { point, goal, length: path.length };
+  }
+  check(best !== null, `Weg zu Punkt ${best?.point.id} (${best?.length} m)`);
+  await walkPath(anna, nav, doors, best.goal, 1);
+  const extractId = await anna.evaluate((id) => window.__heatrush.extract(id), best.point.id);
+  check(extractId !== null, `Anna wünscht die Extraction an Punkt ${best.point.id}`);
+  await waitFor(
+    async () => (await selfOf(anna)).extract.phase === EXTRACT_RUNNING,
+    'die Extraction läuft',
+    5000,
+  );
+  const left = (await selfOf(anna)).extract.left;
+  check(true, `Die Extraction läuft (${Math.ceil(left / 30)} s)`);
+  await waitFor(
+    async () => (await selfOf(anna)).status === STATUS_EXTRACTED,
+    'Anna ist extrahiert',
+    left * (1000 / 30) + 15_000,
+  );
+  check(true, 'Anna ist extrahiert (Buchung im Ledger, Status Extracted)');
+
+  // --- Schließfach und Hehler im Menü.
+  const menuOf = async () => (await loopOf(anna)).menu;
+  await waitFor(
+    async () => {
+      const menu = await menuOf();
+      return (
+        menu.visible &&
+        menu.mode === 'extracted' &&
+        menu.locker === carry.items &&
+        menu.inCity === false
+      );
+    },
+    'das Menü zeigt die Stücke im Schließfach',
+    15_000,
+  );
+  const stocked = await menuOf();
+  check(true, `Schließfach: ${stocked.locker} Stücke, Hehler zahlt ${stocked.lockerValue} Cash`);
+  await anna.evaluate(() => window.__heatrush.sellAll());
+  await waitFor(
+    async () => {
+      const menu = await menuOf();
+      return menu.locker === 0 && menu.cash === stocked.cash + stocked.lockerValue;
+    },
+    'der Verkauf hebt das Cash um den Hehler-Preis',
+    10_000,
+  );
+  const sold = await menuOf();
+  check(
+    sold.cash - stocked.cash === stocked.lockerValue,
+    `Verkauf hebt das Cash um genau den Hehler-Preis (${stocked.cash} -> ${sold.cash})`,
+  );
+
+  // --- Bücher: Jede Buchung stimmt, jedes Stück ist verkauft.
+  const pool = ledger.createLedgerPool(url, { max: 1, applicationName: 'hr-smoke' });
+  try {
+    const report = await ledger.verifyLedger(pool);
+    check(
+      report.problems.length === 0,
+      `verifyLedger findet nichts (${report.problems.join('; ')})`,
+    );
+    const states = await pool.query('SELECT state, count(*)::int AS n FROM items GROUP BY state');
+    check(
+      states.rows.length === 1 &&
+        states.rows[0].state === 'sold' &&
+        states.rows[0].n === carry.items,
+      `alle ${carry.items} Stücke sind verkauft (${JSON.stringify(states.rows)})`,
+    );
+  } finally {
+    await pool.end();
+  }
+
+  for (const [name, page] of [
+    ['Anna', anna],
+    ['Ben', ben],
+  ]) {
+    const status = await page.evaluate(() => window.__heatrush.client.status);
+    check(status === 'playing', `${name} ist bis zum Ende verbunden (kein Rauswurf)`);
+  }
+  check(
+    errors.length === 0,
+    `keine Fehler in der Browser-Konsole${errors.length ? `: ${errors.join(' | ')}` : ''}`,
+  );
+  for (const context of contexts) await context.close();
+  await stop(api);
+  await stop(game);
+  await pgServer.stop();
+  pgServer = null;
+}
+
 async function main() {
+  if (onlyLoop) {
+    start(
+      'client',
+      'pnpm',
+      ['exec', 'vite', '--port', String(CLIENT_PORT), '--strictPort', '--host', '127.0.0.1'],
+      join(root, 'apps', 'client'),
+    );
+    await waitForPort(CLIENT_PORT);
+    const browser = await chromium.launch({
+      args: ['--use-angle=swiftshader', '--enable-unsafe-swiftshader'],
+    });
+    console.log('Phase 4: Crime-Loop im Kioskviertel (PostgreSQL)');
+    await loopPhase(browser);
+    await browser.close();
+    return;
+  }
   let api = startServer('api', 'api');
   let game = startServer('game', 'game-server');
   start(
@@ -969,17 +1351,37 @@ async function main() {
   game = startServer('game-blockviertel', 'game-server', [], { LEVEL_ID: '2', VIS_WORKER: 'on' });
   await Promise.all([waitForPort(API_PORT), waitForPort(GAME_PORT, true, 60_000)]);
   await fogPhase(browser);
+
+  console.log('Phase 4: Crime-Loop im Kioskviertel (PostgreSQL)');
+  await stop(api);
+  await stop(game);
+  await Promise.all([waitForPort(API_PORT, false), waitForPort(GAME_PORT, false)]);
+  await loopPhase(browser);
   await browser.close();
 }
 
+/** Beendet alle Kindprozesse und das Wegwerf-PostgreSQL, auch nach einem Fehler. */
+async function cleanup() {
+  stopAll();
+  const pg = pgServer;
+  pgServer = null;
+  await pg?.stop().catch(() => undefined);
+}
+
+for (const name of ['SIGINT', 'SIGTERM']) {
+  process.once(name, () => {
+    void cleanup().finally(() => process.exit(130));
+  });
+}
+
 main()
-  .then(() => {
-    stopAll();
+  .then(async () => {
+    await cleanup();
     console.log('Rauchtest bestanden.');
     process.exit(0);
   })
-  .catch((error) => {
-    stopAll();
+  .catch(async (error) => {
+    await cleanup();
     console.error(error.message);
     process.exit(1);
   });

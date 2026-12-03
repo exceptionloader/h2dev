@@ -29,9 +29,12 @@ import {
   type TeamMarker,
   type WelcomeMessage,
 } from '@heatrush/protocol';
+import type { MemoryLedger } from '@heatrush/ledger';
 import { issueTicket, type TicketSide } from '@heatrush/session';
+import { createMemoryLedgerQueue } from '../src/ledger/memory';
 // Nur für den Typ von player.comp.interest (Zuordnung von Handles in Tests).
 import type {} from '../src/systems/interest';
+import { serverContentFor } from '../src/content/loop.server';
 import { SimWorld } from '@heatrush/sim';
 import {
   MemoryTelemetry,
@@ -43,7 +46,6 @@ import {
   VisFlag,
   emptyVisStats,
   recordObjectIds,
-  serverLevelFor,
   type Connection,
   type InterestSystem,
   type Player,
@@ -379,7 +381,7 @@ function pairKey(viewerSlot: number, targetSlot: number): number {
 
 /** Tabelle "alles möglich" für ein Level: Sie schließt nichts aus, die Sichtbarkeit entscheidet allein. */
 export function openPvs(level: LevelDef): Pvs {
-  return new OpenPvs(level, recordObjectIds(level, serverLevelFor(level.id, level.killY)));
+  return new OpenPvs(level, recordObjectIds(level, serverContentFor(level.id, level.killY)));
 }
 
 export interface JoinOptions {
@@ -399,6 +401,13 @@ export interface HarnessOptions extends Partial<ShardOptions> {
    * target sehen (Potential und Los). Nicht zusammen mit visibility.
    */
   visible?: (viewer: Player, target: Player) => boolean;
+  /**
+   * Ein vorhandenes MemoryLedger (zwei Shards gegen dasselbe Ledger). Ohne ledger eröffnet der
+   * Harness darin eine eigene Runde unter shardId.
+   */
+  sharedLedger?: MemoryLedger;
+  /** Kennung des Shards für openRound. Standard: shard-test. */
+  shardId?: string;
 }
 
 export interface Harness {
@@ -411,6 +420,13 @@ export interface Harness {
   /** Die Sichtbarkeit nach Drehbuch, wenn der Harness sie selbst angelegt hat (visible), sonst null. */
   visibility: ScriptedVisibility | null;
   clock: { now: number };
+  /**
+   * Das Ledger, in dem der Shard bucht (MemoryLedger mit derselben Warteschlange wie in
+   * Produktion). null, wenn der Test mit ShardOptions.ledger eine eigene Warteschlange übergab.
+   */
+  ledger: MemoryLedger | null;
+  /** ID der Runde im Ledger. */
+  roundId: string;
   /** Ein System des Shards, z. B. h.system<LifecycleSystem>('lifecycle'). */
   system<T extends System>(name: string): T;
   /** Die Figur eines Kontos. Wirft, wenn es keine gibt. */
@@ -449,11 +465,28 @@ export interface Harness {
  * (SeededRandom), damit jeder Lauf gleich ausgeht.
  */
 export async function createHarness(options: HarnessOptions = {}): Promise<Harness> {
-  const { level = GRAYBOX_LEVEL, visible, ...shardOptions } = options;
+  const {
+    level = GRAYBOX_LEVEL,
+    visible,
+    sharedLedger,
+    shardId = 'shard-test',
+    ...shardOptions
+  } = options;
   const sim = await SimWorld.create(level);
   const telemetry = new MemoryTelemetry();
   const clock = { now: 1_000_000 };
   const scripted = visible ? new ScriptedVisibility() : null;
+  // Ohne eigene Warteschlange bucht der Shard in einem MemoryLedger mit der Uhr des Harness:
+  // dieselben Regeln wie PostgreSQL, synchron zwischen zwei Ticks.
+  const memory = shardOptions.ledger
+    ? null
+    : createMemoryLedgerQueue({
+        clock: () => clock.now,
+        now: () => clock.now,
+        shardId,
+        ...(sharedLedger ? { ledger: sharedLedger } : {}),
+        ...(shardOptions.limits?.ledger ? { limits: shardOptions.limits.ledger } : {}),
+      });
   const shard = new Shard({
     sim,
     sessionSecret: SECRET,
@@ -462,6 +495,7 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
     now: () => clock.now,
     random: new SeededRandom(0x5eed),
     ...(scripted ? { visibility: scripted } : {}),
+    ...(memory ? { ledger: memory.queue } : {}),
     ...shardOptions,
   });
   if (scripted && visible) {
@@ -488,6 +522,8 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
     telemetry,
     visibility: scripted,
     clock,
+    ledger: memory?.ledger ?? null,
+    roundId: shard.roundId,
     system<T extends System>(name: string): T {
       return shard.world.system<T>(name);
     },
@@ -590,6 +626,9 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
         perTick?.(i);
         clock.now += 1000 / 30;
         shard.tick();
+        // Wie server.ts: Buchungen zwischen zwei Ticks weitergeben. Die Antworten kommen im
+        // nächsten Tick in Schritt 0 an.
+        shard.pumpLedger();
       }
     },
     dispose() {

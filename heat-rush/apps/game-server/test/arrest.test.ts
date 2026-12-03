@@ -2,6 +2,7 @@ import { GRAYBOX_LEVEL, type Side } from '@heatrush/content';
 import {
   Activity,
   ArrestKind,
+  BAG_ID_BASE,
   Button,
   EventType,
   FeedKind,
@@ -21,7 +22,7 @@ import {
   MAX_HEALTH,
   type LifecycleSystem,
   type Player,
-  type WantedSystem,
+  type HeatSystem,
 } from '../src/index';
 import { DRAW_TICKS } from '../src/systems/combat';
 import {
@@ -42,12 +43,12 @@ interface Actor {
 
 let h: Harness;
 let life: LifecycleSystem;
-let wanted: WantedSystem;
+let wanted: HeatSystem;
 
 async function setup(options: HarnessOptions = {}): Promise<void> {
   h = await createHarness(options);
   life = h.system<LifecycleSystem>('lifecycle');
-  wanted = h.system<WantedSystem>('wanted');
+  wanted = h.system<HeatSystem>('heat');
 }
 
 afterEach(() => h.dispose());
@@ -551,8 +552,17 @@ describe('Handschellen (Prompt Kapitel 6 und 8.5)', () => {
     const handle = h.handleOf(cop.conn, robber.player);
     expect(isHandle(handle)).toBe(true);
     // Nichts, eine Objekt-ID, die Shard-IDs beider Figuren (sie sehen aus wie Team-Plätze, aber
-    // die beiden sind kein Team) und geratene Handles knapp neben dem echten.
-    const guesses = [0, 0xffff, cop.player.id, robber.player.id, handle + 1, handle - 1, 300];
+    // die beiden sind kein Team) und geratene Handles knapp neben dem echten. Seit Protokoll 4
+    // ist 0xFFFF reserviert (Protokollfehler): Die geratene Objekt-ID ist die letzte Taschen-ID.
+    const guesses = [
+      0,
+      BAG_ID_BASE + 1023,
+      cop.player.id,
+      robber.player.id,
+      handle + 1,
+      handle - 1,
+      300,
+    ];
     for (const target of guesses) {
       // Jeder Versuch mit neuem Tastendruck, sonst zählte nur der erste.
       run(1, [robber, IDLE], [cop, IDLE]);

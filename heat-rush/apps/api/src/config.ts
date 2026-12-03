@@ -2,6 +2,12 @@ import { MIN_SECRET_LENGTH } from '@heatrush/session';
 
 export type AuthMode = 'discord' | 'dev';
 
+/**
+ * Wo die API Konten, Schließfach, Hehler und Laden bucht. "memory" nur in der Entwicklung: Dieses
+ * Ledger teilt die API mit niemandem, das Schließfach bleibt dort also leer.
+ */
+export type LedgerMode = 'memory' | 'pg';
+
 export interface ApiConfig {
   host: string;
   port: number;
@@ -20,6 +26,15 @@ export interface ApiConfig {
   discordBotToken: string | null;
   /** Erlaubte Origin-Header für POST-Anfragen. null = keine Prüfung (nur Entwicklung). */
   allowedOrigins: string[] | null;
+  /** Ledger der API (seit M4). In Produktion immer "pg". */
+  ledger: LedgerMode;
+  /** Verbindung zu PostgreSQL bei ledger "pg" (Rolle hr_api), sonst null. Geheim: nie loggen. */
+  databaseUrl: string | null;
+  /**
+   * Kennung des Shards, dessen Runde `/api/join` und `/api/me` beschreiben (wie SHARD_ID im
+   * Game-Server). null: die neueste laufende Runde, solange es nur einen Shard gibt (bis M6).
+   */
+  shardId: string | null;
 }
 
 function intFromEnv(
@@ -98,6 +113,47 @@ export function readNodeEnv(env: NodeJS.ProcessEnv): string {
   return value;
 }
 
+function isPostgresUrl(value: string): boolean {
+  if (!URL.canParse(value)) return false;
+  const url = new URL(value);
+  return (url.protocol === 'postgres:' || url.protocol === 'postgresql:') && url.hostname !== '';
+}
+
+/**
+ * Liest LEDGER und die Datenbank-Adresse. In Produktion bucht die API immer in PostgreSQL: Ein
+ * Ledger im Speicher verlöre jeden Kauf und Verkauf beim Neustart. Die API nimmt zuerst
+ * API_DATABASE_URL, damit sie in Produktion mit einem eigenen Benutzer (Rolle hr_api) anmeldet,
+ * auch wenn API und Game-Server dieselbe .env lesen. Ohne sie gilt DATABASE_URL.
+ */
+function ledgerFromEnv(
+  env: NodeJS.ProcessEnv,
+  production: boolean,
+): { ledger: LedgerMode; databaseUrl: string | null } {
+  const raw = (env.LEDGER ?? '').trim().toLowerCase();
+  const ledger = raw === '' ? (production ? 'pg' : 'memory') : raw;
+  if (ledger !== 'memory' && ledger !== 'pg') throw new Error('LEDGER muss memory oder pg sein');
+  if (ledger === 'memory') {
+    if (production) throw new Error('LEDGER=memory ist in Produktion nicht erlaubt');
+    return { ledger, databaseUrl: null };
+  }
+  const own = (env.API_DATABASE_URL ?? '').trim();
+  const databaseUrl = own.length > 0 ? own : (env.DATABASE_URL ?? '').trim();
+  if (!isPostgresUrl(databaseUrl)) {
+    // Die Adresse nicht zitieren: Sie kann ein Passwort enthalten.
+    throw new Error(
+      'API_DATABASE_URL oder DATABASE_URL fehlt oder ist keine PostgreSQL-Adresse (postgres://benutzer@host:5432/datenbank)',
+    );
+  }
+  return { ledger, databaseUrl };
+}
+
+function shardIdFromEnv(env: NodeJS.ProcessEnv): string | null {
+  const value = (env.SHARD_ID ?? '').trim();
+  if (value.length === 0) return null;
+  if (value.length > 64) throw new Error('SHARD_ID darf höchstens 64 Zeichen lang sein');
+  return value;
+}
+
 /** Liest die Konfiguration aus Umgebungsvariablen und bricht bei unsicheren Werten ab. */
 export function loadConfig(env: NodeJS.ProcessEnv = process.env): ApiConfig {
   const production = readNodeEnv(env) === 'production';
@@ -169,5 +225,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): ApiConfig {
     instanceCheck,
     discordBotToken,
     allowedOrigins: originsFromEnv(env, production),
+    ...ledgerFromEnv(env, production),
+    shardId: shardIdFromEnv(env),
   };
 }

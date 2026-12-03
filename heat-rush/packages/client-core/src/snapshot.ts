@@ -29,7 +29,7 @@ export interface EntityUpdate {
 
 /** Was ein Snapshot am Stand geändert hat. */
 export interface SnapshotChanges {
-  /** Handles und Team-Plätze, die der Server entfernt hat. */
+  /** Vom Server entfernte Handles und Team-Plätze, seit M4 auch Taschen und Hubschrauber. */
   removed: readonly number[];
   updated: readonly EntityUpdate[];
   /** Türen und Container mit neuem Zustand. */
@@ -50,7 +50,7 @@ export class SnapshotState {
   tick = 0;
   /** Stand jeder übertragenen Entität nach Handle oder Team-Platz. */
   readonly entities = new Map<number, EntityState>();
-  /** Zuletzt gemeldeter Zustand von Türen und Containern nach Objekt-ID. */
+  /** Zuletzt gemeldeter Zustand der Welt-Objekte nach Objekt-ID (seit M4 auch Taschen). */
   readonly objects = new Map<number, ObjectRecord>();
   /** Teammitglieder ohne Sichtkontakt nach Team-Platz. */
   readonly team = new Map<number, TeamMarker>();
@@ -84,6 +84,10 @@ export class SnapshotState {
 
     for (const handle of snapshot.removed) {
       this.entities.delete(handle);
+      // Seit M4 stehen hier auch Taschen und der Hubschrauber (isRemovableId). Ihre IDs
+      // überschneiden sich nicht mit Handles: Eine sichergestellte Tasche darf weder gezeichnet
+      // noch anvisiert werden. Kommt sie im selben Snapshot neu, setzt "objects" sie unten wieder.
+      this.objects.delete(handle);
       // Ein Teammitglied, das die Welt verlassen hat, verschwindet auch als Marker.
       if (isTeamSlot(handle)) this.team.delete(handle);
     }

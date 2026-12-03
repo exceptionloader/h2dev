@@ -22,6 +22,7 @@ import {
   type VisStats,
   type VisibilityBackend,
 } from './types';
+import type { WorldTargetHost, WorldTargetWriter } from './world-targets';
 
 export interface WorkerVisibilityOptions {
   /** Level, aus dem sich der Worker seine eigene SimWorld baut. */
@@ -78,7 +79,7 @@ function defaultEntry(): Entry {
  * erkennt interest den Ausfall und überträgt großzügig. Diese Klasse startet den Worker neu und
  * zählt das (VisStats.workerRestarts).
  */
-export class WorkerVisibility implements VisibilityBackend {
+export class WorkerVisibility implements VisibilityBackend, WorldTargetHost {
   private readonly options: WorkerVisibilityOptions;
   private readonly entry: Entry;
   private readonly transfer: PvsTransfer | null;
@@ -96,6 +97,7 @@ export class WorkerVisibility implements VisibilityBackend {
     invalidPairs: 0,
   };
   private readonly sink: ResultSink;
+  private worldTargets: WorldTargetWriter | null = null;
 
   private worker: Worker | null = null;
   private shared = new SharedFrame();
@@ -152,8 +154,14 @@ export class WorkerVisibility implements VisibilityBackend {
     return this.lastError;
   }
 
+  setWorldTargetWriter(writer: WorldTargetWriter | null): void {
+    this.worldTargets = writer;
+  }
+
   submit(frame: VisFrame): void {
     if (this.disposed) return;
+    // Die Welt-Ziele (Slots ab 80) kommen erst hier in den Frame: fillVisFrame kennt nur Figuren.
+    this.worldTargets?.writeWorldTargets(frame);
     // Gezählt werden die Aufrufe, nicht frame.tick: Es gibt genau einen pro Tick, und die
     // Überwachung des Workers soll an nichts hängen, was im Frame steht.
     const now = ++this.submits;

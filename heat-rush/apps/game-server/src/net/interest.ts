@@ -42,6 +42,8 @@ export interface InterestTeamEntry {
 export interface InterestView {
   readonly entities: readonly InterestEntry[];
   readonly objects: readonly WorldObject[];
+  /** IDs der Welt-Ziele (Taschen, Hubschrauber), die der Betrachter in diesem Tick bekommt. */
+  readonly worldTargets: readonly number[];
   readonly team: readonly InterestTeamEntry[];
 }
 
@@ -63,5 +65,6 @@ export interface CaptureSink {
 export const EMPTY_INTEREST_VIEW: InterestView = Object.freeze({
   entities: Object.freeze([]),
   objects: Object.freeze([]),
+  worldTargets: Object.freeze([]),
   team: Object.freeze([]),
 });

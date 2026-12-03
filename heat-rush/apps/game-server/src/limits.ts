@@ -2,6 +2,8 @@
  * Serverseitige Grenzwerte für Anti-Cheat und Missbrauchsschutz.
  * Diese Datei liegt bewusst nur im Server. Sie darf nie in ein Paket wandern, das der Client lädt.
  */
+import { OTHER_ACTIONS_PER_SECOND, TAKE_ACTIONS_PER_SECOND } from '@heatrush/protocol';
+
 /**
  * Grenzwerte des Fog-of-War (docs/design/M3.md 4.2 bis 4.5, Startwerte aus 10.3). Sie werden in
  * M3 gemessen und dann nachgestellt. Der Schutz wird dabei nie gelockert: Reicht das Budget
@@ -99,6 +101,13 @@ export interface SoundLimits {
   midRange: number;
   /** Höchstens so viele Geräusche pro Hörer und Tick, nahe zuerst. */
   maxPerTick: number;
+  /** Hörweite des Alarms eines Delikt-Ziels in Metern (seit M4, docs/design/M4.md 4.6). */
+  alarmRange: number;
+  /**
+   * Hörweite des Hubschraubers in Metern (seit M4, ENTSCHEIDUNGEN M4-11). Er fliegt 80 m hoch:
+   * Die Weite gilt im Raum, nicht am Boden.
+   */
+  helicopterRange: number;
 }
 
 export interface Limits {
@@ -208,16 +217,198 @@ export interface Limits {
   fog: FogLimits;
   interact: InteractLimits;
   sound: SoundLimits;
+  // Seit M4
+  round: RoundLimits;
+  ledger: LedgerLimits;
+  heat: HeatLimits;
+  dispatch: DispatchLimits;
+  crime: CrimeLimits;
+  loot: LootLimits;
+  extract: ExtractLimits;
+  bounty: BountyLimits;
+  actionRates: ActionRateLimits;
+}
+
+/** Gruppen der Grenzwerte, die einzeln und teilweise überschrieben werden. */
+type LimitGroup =
+  | 'violationWeights'
+  | 'fog'
+  | 'interact'
+  | 'sound'
+  | 'round'
+  | 'ledger'
+  | 'heat'
+  | 'dispatch'
+  | 'crime'
+  | 'loot'
+  | 'extract'
+  | 'bounty'
+  | 'actionRates';
+
+/** Runde und Beitritt (docs/design/M4.md 4.1 und 4.2). Den Ablauf in Ticks nennt ROUND in packages/sim. */
+export interface RoundLimits {
+  /** Höchstens so viele aktive Figuren hält die Teilnehmerliste (dazu alle Ausgeschiedenen). */
+  maxActive: number;
+  /** Die Punktetafel in Round wird höchstens so oft erneuert. */
+  scoreboardTicks: number;
+  /** Steht enter länger aus, endet der Beitritt mit Kick ServerError. */
+  enterTimeoutTicks: number;
+  /** Nach Ende der Runde und Commit von closeRound folgt nach so vielen Ticks Kick RoundOver. */
+  endKickTicks: number;
+  /** Kommt der Commit von closeRound so lange nicht, endet der Prozess mit Code 1. */
+  closeTimeoutMs: number;
+  /** So oft geht außerhalb des Ticks ein Lebenszeichen an die Datenbank. */
+  heartbeatMs: number;
+}
+
+/** Ledger-Warteschlange (docs/design/M4.md 4.1, Startwerte aus 10.3). */
+export interface LedgerLimits {
+  /** Verbindungen zum LedgerClient. */
+  connections: number;
+  /** Rückstau ab so vielen offenen Buchungen. */
+  maxOpen: number;
+  /** Rückstau, wenn die älteste Buchung so viele Ticks wartet. */
+  staleTicks: number;
+  /** Zeitüberschreitung einer Buchung. Danach wird sie mit demselben Schlüssel wiederholt. */
+  timeoutMs: number;
+  /** Wiederholung nach 100, 200, 400 bis höchstens retryMaxMs. */
+  retryBaseMs: number;
+  retryMaxMs: number;
+  /** Höchstens so viele neue Buchungen pro pumpLedger. */
+  maxNewPerPump: number;
+  /** Alarm, wenn eine Buchung länger aussteht. */
+  alarmMs: number;
+}
+
+/** Heat und Kameras (docs/design/M4.md 4.3 und 4.4). */
+export interface HeatLimits {
+  /** Prüfung zum Absinken alle checkTicks ± checkJitterTicks. */
+  checkTicks: number;
+  checkJitterTicks: number;
+  /** Sichtkontakt der Polizei wird pro Spieler alle so viele Ticks geprüft. */
+  observeTicks: number;
+  /** Durch Kameras höchstens bis zu dieser Stufe, je Kamera einmal pro cameraCooldownTicks. */
+  cameraMaxHeat: number;
+  cameraCooldownTicks: number;
+  /** Kameras: Reichweite (m), halber Öffnungswinkel (Grad), Strahlen pro Sekunde. */
+  cameraRange: number;
+  cameraHalfAngleDeg: number;
+  cameraRaysPerSecond: number;
+  /** Kleidungswechsel: Dauer und Abklingzeit in Ticks. */
+  outfitTicks: number;
+  outfitCooldownTicks: number;
+  /** Nach so vielen Ticks ohne Verbindung gilt ein Gesuchter als verhaftet (Kapitel 9). */
+  disconnectArrestTicks: number;
+}
+
+/** Einsatzzuteilung und Hubschrauber (docs/design/M4.md 4.5). */
+export interface DispatchLimits {
+  maxIncidents: number;
+  /** Neu gerechnet wird spätestens alle so viele Ticks. */
+  reassignTicks: number;
+  /** Ein freier Polizist mit so vielen Ticks Sichtkontakt rückt nach. */
+  joinSightTicks: number;
+  /** Die letzte Sichtung wird höchstens so oft erneuert. */
+  lastSeenTicks: number;
+  /** Nach so vielen Ticks ohne Sichtung ruht der Einsatz. */
+  quietTicks: number;
+  /** Rastergröße für Entfernungen und den Ort von Schüssen (m). */
+  cellSize: number;
+  helicopterRadius: number;
+  helicopterHeight: number;
+  helicopterSpeed: number;
+  helicopterConeRadius: number;
+  helicopterCheckTicks: number;
+  helicopterLingerTicks: number;
+  helicopterMaxRays: number;
+}
+
+/** Delikte (docs/design/M4.md 4.6). Dauer, Inhalt und Nachfüllzeit je Ziel stehen in loop.server.ts. */
+export interface CrimeLimits {
+  /** Reichweite (m) für Aufbrechen und Nehmen. */
+  range: number;
+  /** So lange bleibt ein offenes Ziel offen. */
+  openTicks: number;
+  /** So lange laufen Alarm-Bit und Alarm-Ton. */
+  alarmTicks: number;
+  /** Höchstens so viele Stücke pro Delikt (wie die Datenbank). */
+  maxItems: number;
+  /** Höchster Wert eines Stücks (wie die Datenbank). */
+  maxItemValue: number;
+}
+
+/** Beute und Taschen (docs/design/M4.md 4.7). */
+export interface LootLimits {
+  /** Heiße Ware ab einem getragenen Wert über diesem (Kapitel 3, Startwert). */
+  hotValue: number;
+  /** DropLoot höchstens einmal pro so vielen Ticks. */
+  dropCooldownTicks: number;
+  /** Eine Tasche verfällt nach so vielen Ticks (3 Minuten, Kapitel 6). */
+  bagTicks: number;
+  /** Aufheben dauert die Summe der takeTicks, höchstens so lange. */
+  pickupMaxTicks: number;
+  /** Sicherstellen einer Tasche durch die Polizei. */
+  seizeTicks: number;
+  /** Höchstens so viele Taschen mit Sichtprüfung. */
+  maxBags: number;
+  /** Ohne Sichtprüfung gilt für eine Tasche PVS bis zu dieser Entfernung (m). */
+  bagPvsRange: number;
+  /** Eine Taschen-ID wird so lange nach dem Verschwinden nicht neu vergeben. */
+  bagIdReuseTicks: number;
+}
+
+/** Extraction (docs/design/M4.md 4.8). Dauer in ROUND/EXTRACT (packages/sim). */
+export interface ExtractLimits {
+  /** Senkrechter Abstand zur Zone (m). */
+  heightRange: number;
+  /** Punkt 6: höchstens so viel Gewicht (0,1 kg) und Volumen (0,1 l). */
+  smallMaxWeight: number;
+  smallMaxVolume: number;
+  /** Meldung an dispatch pro Spieler und Punkt höchstens so oft. */
+  reportCooldownTicks: number;
+  /** Fertig frühestens so viele Ticks nach der letzten eigenen Wirkung (8.4 Regel 1). */
+  effectDelayTicks: number;
+}
+
+/** Einsatzregeln, Prämien und Gehalt (docs/design/M4.md 4.9 und 4.10). */
+export interface BountyLimits {
+  /** Grundprämie pro Heat-Stufe. */
+  baseCash: number;
+  /** Belagerung: Umkreis (m) um einen Extraction-Punkt und Ticks bis zum Verlust der Prämie. */
+  siegeRange: number;
+  siegeTicks: number;
+  /** Nach Ergeben Prämie nur mit so vielen Ticks Sichtkontakt des Paars (oder Heat ≥ 2). */
+  surrenderSightTicks: number;
+  /** Gehalt pro aktiver Minute und höchstens so viele Minuten pro Runde. */
+  salaryPerMinute: number;
+  salaryMaxMinutes: number;
+  /** Eine Minute ist aktiv mit so vielen neuen Rasterzellen (in den letzten cellMemoryMinutes). */
+  activeCells: number;
+  cellMemoryMinutes: number;
+  /** Spawn-Schutz und Vergeltung unter Räubern (4.9). */
+  spawnProtectTicks: number;
+  retaliationTicks: number;
+  /** Ein Schuss, der näher als nearMissRange (m) am Träger vorbeigeht, zählt als Beschuss. */
+  nearMissRange: number;
+  /** Im Umkreis (m) um die 6 Extraction-Punkte kein Schaden unter Räubern. */
+  extractSafeRange: number;
+  /** Entschädigung nach einem Absturz (5.5) und wie oft in 24 Stunden. */
+  compensationCash: number;
+  compensationPerDay: number;
+}
+
+/**
+ * Zeitbudget für die Aktionen aus M4 (docs/design/M4.md 2.2): Take so oft pro Sekunde, jede
+ * andere neue Aktion einmal pro Sekunde. Darüber: rate_limit.
+ */
+export interface ActionRateLimits {
+  takePerSecond: number;
+  otherPerSecond: number;
 }
 
 /** Überschreibungen der Grenzwerte: Jede Gruppe darf einzeln und teilweise angegeben werden. */
-export type LimitOverrides = Partial<
-  Omit<Limits, 'violationWeights' | 'fog' | 'interact' | 'sound'>
-> & {
-  violationWeights?: Partial<Limits['violationWeights']>;
-  fog?: Partial<FogLimits>;
-  interact?: Partial<InteractLimits>;
-  sound?: Partial<SoundLimits>;
+export type LimitOverrides = Partial<Omit<Limits, LimitGroup>> & {
+  [Group in LimitGroup]?: Partial<Limits[Group]>;
 };
 
 /** Standardwerte mit den Überschreibungen, Gruppe für Gruppe zusammengeführt. */
@@ -229,6 +420,15 @@ export function resolveLimits(overrides: LimitOverrides = {}): Limits {
     fog: { ...DEFAULT_LIMITS.fog, ...overrides.fog },
     interact: { ...DEFAULT_LIMITS.interact, ...overrides.interact },
     sound: { ...DEFAULT_LIMITS.sound, ...overrides.sound },
+    round: { ...DEFAULT_LIMITS.round, ...overrides.round },
+    ledger: { ...DEFAULT_LIMITS.ledger, ...overrides.ledger },
+    heat: { ...DEFAULT_LIMITS.heat, ...overrides.heat },
+    dispatch: { ...DEFAULT_LIMITS.dispatch, ...overrides.dispatch },
+    crime: { ...DEFAULT_LIMITS.crime, ...overrides.crime },
+    loot: { ...DEFAULT_LIMITS.loot, ...overrides.loot },
+    extract: { ...DEFAULT_LIMITS.extract, ...overrides.extract },
+    bounty: { ...DEFAULT_LIMITS.bounty, ...overrides.bounty },
+    actionRates: { ...DEFAULT_LIMITS.actionRates, ...overrides.actionRates },
   };
 }
 
@@ -308,5 +508,98 @@ export const DEFAULT_LIMITS: Limits = {
     nearRange: 15,
     midRange: 50,
     maxPerTick: 6,
+    alarmRange: 120,
+    helicopterRange: 250,
+  },
+  // Startwerte aus docs/design/M4.md 10.3 und den Tabellen in Abschnitt 4.
+  round: {
+    maxActive: 80,
+    scoreboardTicks: 300,
+    enterTimeoutTicks: 300,
+    endKickTicks: 150,
+    closeTimeoutMs: 5 * 60 * 1000,
+    heartbeatMs: 10_000,
+  },
+  ledger: {
+    connections: 4,
+    maxOpen: 256,
+    staleTicks: 150,
+    timeoutMs: 2000,
+    retryBaseMs: 100,
+    retryMaxMs: 3200,
+    maxNewPerPump: 16,
+    alarmMs: 2000,
+  },
+  heat: {
+    checkTicks: 600,
+    checkJitterTicks: 150,
+    observeTicks: 6,
+    cameraMaxHeat: 3,
+    cameraCooldownTicks: 1800,
+    cameraRange: 25,
+    cameraHalfAngleDeg: 35,
+    cameraRaysPerSecond: 200,
+    outfitTicks: 120,
+    outfitCooldownTicks: 3600,
+    disconnectArrestTicks: 1800,
+  },
+  dispatch: {
+    maxIncidents: 32,
+    reassignTicks: 150,
+    joinSightTicks: 90,
+    lastSeenTicks: 60,
+    quietTicks: 2700,
+    cellSize: 32,
+    helicopterRadius: 40,
+    helicopterHeight: 80,
+    helicopterSpeed: 20,
+    helicopterConeRadius: 60,
+    helicopterCheckTicks: 15,
+    helicopterLingerTicks: 1800,
+    helicopterMaxRays: 8,
+  },
+  crime: {
+    range: 2,
+    openTicks: 1800,
+    alarmTicks: 900,
+    maxItems: 12,
+    maxItemValue: 50_000,
+  },
+  loot: {
+    hotValue: 20_000,
+    dropCooldownTicks: 150,
+    bagTicks: 5400,
+    pickupMaxTicks: 180,
+    seizeTicks: 90,
+    maxBags: 48,
+    bagPvsRange: 30,
+    bagIdReuseTicks: 1800,
+  },
+  extract: {
+    heightRange: 3,
+    smallMaxWeight: 100,
+    smallMaxVolume: 300,
+    reportCooldownTicks: 1800,
+    effectDelayTicks: 90,
+  },
+  bounty: {
+    baseCash: 300,
+    siegeRange: 80,
+    siegeTicks: 1800,
+    surrenderSightTicks: 600,
+    salaryPerMinute: 60,
+    salaryMaxMinutes: 40,
+    activeCells: 3,
+    cellMemoryMinutes: 5,
+    spawnProtectTicks: 240,
+    retaliationTicks: 1800,
+    nearMissRange: 1.5,
+    extractSafeRange: 80,
+    compensationCash: 500,
+    compensationPerDay: 3,
+  },
+  actionRates: {
+    takePerSecond: TAKE_ACTIONS_PER_SECOND,
+    otherPerSecond: OTHER_ACTIONS_PER_SECOND,
   },
 };

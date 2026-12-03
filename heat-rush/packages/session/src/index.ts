@@ -235,3 +235,6 @@ export class TicketReplayGuard {
     return this.used.size;
   }
 }
+
+// Sitzungs-Token der API (seit M4). Am Ende, weil es die Prüfungen oben mitbenutzt.
+export * from './session-token';

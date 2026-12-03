@@ -11,6 +11,8 @@ import {
   PlayerStatus,
   SelfFlag,
   ShotImpact,
+  emptyCarry,
+  emptyExtract,
   packLook,
   type SelfState,
   type ShotEvent,
@@ -64,6 +66,10 @@ function self(overrides: Partial<SelfState> = {}): SelfState {
     activityTarget: 0,
     hideSpot: 0,
     hidePhase: 0,
+    // Seit Protokoll 4 (M4): Beute, Extraction und Ladungen.
+    carry: emptyCarry(),
+    extract: emptyExtract(),
+    charges: 0,
     ...overrides,
   };
 }

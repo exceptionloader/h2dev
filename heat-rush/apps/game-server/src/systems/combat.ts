@@ -35,13 +35,21 @@ import {
   type WeaponDef,
 } from '@heatrush/sim';
 import type { OutgoingEvent } from '../net/events';
-import type { EntityView, InteractSystem, InterestSystem, SoundSystem } from './api';
-import type { Player } from '../world/player';
+import type {
+  BountyApi,
+  DamageRule,
+  EntityView,
+  InteractSystem,
+  InterestSystem,
+  SoundSystem,
+} from './api';
+import { sameTeam, type Player } from '../world/player';
 import type { World } from '../world/world';
+import type { EngagementSystem } from './engagement';
 import { PoseHistory, type Pose } from './history';
 import type { LifecycleSystem } from './lifecycle';
 import type { LeaveReason, System } from './system';
-import type { WantedSystem } from './wanted';
+import type { HeatSystem } from './heat';
 
 /** Interpolationsverzögerung der Clients: 100 ms (Prompt 9). */
 export const VIEW_INTERPOLATION_TICKS = 3;
@@ -131,13 +139,6 @@ export interface CombatState {
    * gezählt, damit es das Signal oben nicht füllt.
    */
   viewTickAhead: number;
-  /**
-   * Heat und "hat kürzlich geschossen" zu Beginn dieses Kampf-Ticks. Ob ein Polizeischuss durch
-   * diese Figur fliegt, hängt für alle Schützen des Ticks an demselben Stand. Sonst entschiede
-   * die Reihenfolge der Spieler, sobald die Figur im selben Tick selbst schießt.
-   */
-  heatAtTickStart: number;
-  shotRecentlyAtTickStart: boolean;
 }
 
 /**
@@ -166,37 +167,22 @@ declare module '../world/player' {
 }
 
 /**
- * Was ein Treffer nach den Regeln aus Prompt Kapitel 6 bewirken darf (vom Server erzwungen).
- * - none: kein Schaden, keine Betäubung (eigene Seite, Polizei gegen Heat 0, ...)
+ * Was ein Treffer nach den Einsatzregeln bewirken darf (vom Server erzwungen).
+ * - none: kein Schaden, keine Betäubung (eigenes Team, Polizei gegen Heat 0, Schutzzone, ...)
  * - damage: Lebenspunkte abziehen
  * - stun: betäuben (Taser)
  */
 export type HitEffect = 'none' | 'damage' | 'stun';
 
 /**
- * Regeln für Treffer zwischen Seiten. Ob das Ziel gerade Schaden nehmen kann (Spawn-Schutz,
- * ergeben, gefesselt, tot), prüft danach lifecycle.
- *
- * @param targetHeat Heat des Ziels
- * @param targetShotRecently Ziel hat in den letzten 30 Sekunden selbst geschossen
+ * Wirkung einer Waffe unter der Regel aus engagement.mayDamage (docs/design/M4.md 4.9):
+ * "nonlethal" lässt nur den Taser wirken. Ob das Ziel gerade Schaden nehmen kann, prüft danach
+ * zusätzlich lifecycle.
  */
-export function hitEffect(
-  weapon: WeaponDef,
-  shooter: Faction,
-  target: Faction,
-  targetHeat: number,
-  targetShotRecently: boolean,
-): HitEffect {
-  // Keine Wirkung auf die eigene Seite. Für Räuber untereinander gilt das in M2 immer: Angreifbar
-  // wären nur Träger heißer Ware (Prompt Kapitel 3), und Beute gibt es erst ab M4.
-  if (shooter === target) return 'none';
-  const effect: HitEffect = weapon.stunTicks > 0 ? 'stun' : 'damage';
-  if (shooter !== Faction.Police) return effect;
-  // Polizei wirkt nur auf Gesuchte (Heat ab 1). Tödlich erst ab Heat 3 oder gegen jemanden, der
-  // in den letzten 30 Sekunden selbst geschossen hat. Darunter wirkt nur der Taser.
-  if (targetHeat < 1) return 'none';
-  if (weapon.lethal && targetHeat < 3 && !targetShotRecently) return 'none';
-  return effect;
+export function hitEffect(weapon: WeaponDef, rule: DamageRule): HitEffect {
+  if (rule === 'none') return 'none';
+  if (weapon.lethal && rule !== 'full') return 'none';
+  return weapon.stunTicks > 0 ? 'stun' : 'damage';
 }
 
 /** Eine Figur, zurückgespult auf den Sicht-Tick des Schützen. */
@@ -280,10 +266,12 @@ export class CombatSystem implements System {
   viewTickAhead = 0;
   private world!: World;
   private lifecycle!: LifecycleSystem;
-  private wanted!: WantedSystem;
+  private wanted!: HeatSystem;
   private interact!: InteractSystem;
   private interest!: InterestSystem;
+  private engagement!: EngagementSystem;
   private sound: SoundSystem | undefined;
+  private bounty: BountyApi | undefined;
   private shotSink: ShotSink;
   /**
    * Munition und Stand der Waffe von Figuren, die wegen eines Verstoßes entfernt wurden, nach
@@ -298,6 +286,7 @@ export class CombatSystem implements System {
   private bodyCount = 0;
   private readonly rayOrigin = { x: 0, y: 0, z: 0 };
   private readonly rayDir = { x: 0, y: 0, z: 0 };
+  private readonly carrierPose: Pose = { x: 0, y: 0, z: 0, yaw: 0 };
 
   constructor(options: CombatOptions = {}) {
     this.shotSink = options.shots ?? DISCARD_SHOTS;
@@ -311,10 +300,12 @@ export class CombatSystem implements System {
   init(world: World): void {
     this.world = world;
     this.lifecycle = world.system<LifecycleSystem>('lifecycle');
-    this.wanted = world.system<WantedSystem>('wanted');
+    this.wanted = world.system<HeatSystem>('heat');
     this.interact = world.system<InteractSystem>('interact');
     this.interest = world.system<InterestSystem>('interest');
+    this.engagement = world.system<EngagementSystem>('engagement');
     this.sound = world.findSystem<SoundSystem>('sound');
+    this.bounty = world.findSystem<BountyApi>('bounty');
   }
 
   onJoin(player: Player, resumed: boolean): void {
@@ -334,8 +325,6 @@ export class CombatSystem implements System {
       shotsFired: 0,
       viewTickBacktracks: 0,
       viewTickAhead: 0,
-      heatAtTickStart: 0,
-      shotRecentlyAtTickStart: false,
     };
     const carried = this.carried.get(player.uid);
     if (!carried) return;
@@ -392,16 +381,13 @@ export class CombatSystem implements System {
 
   tick(tick: number): void {
     const world = this.world;
-    // 1. Historie: die Posen dieses Ticks, wie sie gleich im Snapshot stehen. Dazu der Stand der
-    // Fahndung vor allen Schüssen dieses Ticks (siehe CombatState.heatAtTickStart).
+    // 1. Historie: die Posen dieses Ticks, wie sie gleich im Snapshot stehen. Den Stand der
+    // Einsatzregeln vor allen Schüssen dieses Ticks hält engagement (läuft direkt davor).
     for (const player of world.players.values()) {
       // Wer nicht Teil der Welt ist (Versteck, Zelle), hat keinen Körper: Auch ein
       // zurückgespulter Schuss trifft ihn für diese Ticks nicht.
       const present = !player.detached && !NO_BODY.has(player.comp.life.status);
       this.history.record(tick, player.id, player.state, player.yaw, present);
-      const combat = player.comp.combat;
-      combat.heatAtTickStart = this.wanted.heatOf(player);
-      combat.shotRecentlyAtTickStart = this.wanted.shotRecently(player);
     }
     // 2. Waffen und Schüsse, noch ohne Wirkung.
     const plans = this.plans;
@@ -734,29 +720,23 @@ export class CombatSystem implements System {
   /**
    * Alle anderen Figuren, die diesem Schuss im Weg stehen können, zurückgespult auf viewTick.
    *
-   * Ein Polizeischuss fliegt durch Räuber, denen er nach den Einsatzregeln nichts tun darf
-   * (Heat 0, tödliche Waffe unter Heat 3 ohne eigenen Schuss). Sonst wäre ein solcher Räuber ein
-   * unverwundbarer Schild für einen Gesuchten (Prompt Kapitel 6: "damit Heat 0 kein Schutzschild
-   * wird"). Figuren der eigenen Seite fangen Kugeln weiter ab.
+   * Ein Schuss fliegt durch Räuber anderer Teams, denen er nach den Einsatzregeln nichts tun
+   * darf (Polizei gegen Heat 0, Räuber gegen Räuber ohne heiße Ware, Spawn-Schutz, Buchung der
+   * Extraction). Sonst wäre ein solcher Räuber ein unverwundbarer Schild für einen Gesuchten oder
+   * einen Träger (Prompt Kapitel 6: "damit Heat 0 kein Schutzschild wird"). Das eigene Team und
+   * Polizisten fangen Kugeln weiter ab. Die Regel gilt mit dem Stand vom Beginn des Ticks
+   * (engagement), so hängt sie nicht an der Reihenfolge der Schützen.
    */
   private collectBodies(shooter: Player, weapon: WeaponDef, viewTick: number): void {
-    const police = shooter.faction === Faction.Police;
     let count = 0;
     for (const other of this.world.players.values()) {
       if (other === shooter) continue;
       // Wer jetzt nicht Teil der Welt ist (Versteck, Zelle, tot), ist nicht treffbar, auch nicht
       // an der Stelle, an der ihn der Schütze vor ein paar Ticks noch sah.
       if (other.detached) continue;
-      if (police && other.faction === Faction.Crew) {
-        const state = other.comp.combat;
-        const effect = hitEffect(
-          weapon,
-          Faction.Police,
-          Faction.Crew,
-          state.heatAtTickStart,
-          state.shotRecentlyAtTickStart,
-        );
-        if (effect === 'none') continue;
+      if (other.faction === Faction.Crew && !sameTeam(shooter, other)) {
+        const rule = this.engagement.mayDamage(shooter, other, weapon.id);
+        if (hitEffect(weapon, rule) === 'none') continue;
       }
       let body = this.bodies[count];
       if (!body) {
@@ -848,18 +828,21 @@ export class CombatSystem implements System {
       }
     }
 
+    // Beschuss eines Trägers heißer Ware: Ab dem nächsten Tick darf sein Team zurückschießen.
+    if (shooter.faction === Faction.Crew) this.reportNearMisses(plan);
+
     for (const hit of hits) {
       const target = hit.target;
       // Wer einen Polizisten trifft, ist gesucht, auch wenn der Treffer nichts bewirkt.
       this.wanted.onHit(shooter, target);
-      const effect = hitEffect(
-        weapon,
-        shooter.faction,
-        target.faction,
-        this.wanted.heatOf(target),
-        this.wanted.shotRecently(target),
-      );
-      if (effect === 'none') continue;
+      const rule = this.engagement.mayDamage(shooter, target, weapon.id);
+      const effect = hitEffect(weapon, rule);
+      if (effect === 'none') {
+        if (shooter.faction === Faction.Police && target.faction === Faction.Police) {
+          world.stats.add('friendly_fire');
+        }
+        continue;
+      }
       const fromYaw = yawFrom(hit.pellet);
       if (effect === 'stun') {
         if (!this.lifecycle.canTakeDamage(target)) continue;
@@ -872,6 +855,8 @@ export class CombatSystem implements System {
       if (result.applied <= 0) continue;
       this.reveal(shooter, target);
       this.confirm(shooter, target, hit.zone, result.killed, result.applied, fromYaw);
+      // Kopfgeld für den K. o. eines Räubers durch die Polizei (bounty prüft den Anspruch).
+      if (result.killed) this.bounty?.onPoliceKo(shooter, target);
     }
 
     const record: ShotRecord = {
@@ -894,6 +879,42 @@ export class CombatSystem implements System {
       device: shooter.device,
     };
     this.shotSink.record(record);
+  }
+
+  /**
+   * Meldet engagement jeden Träger heißer Ware eines anderen Teams, an dem eine Kugel dieses
+   * Schusses näher als nearMissRange vorbeiging oder den sie traf (docs/design/M4.md 4.9). Der
+   * Träger steht dabei dort, wo der Schütze ihn sah (zurückgespult auf den Sicht-Tick).
+   */
+  private reportNearMisses(plan: ShotPlan): void {
+    const carriers = this.engagement.hotCarriers();
+    if (carriers.length === 0) return;
+    const { shooter, muzzle } = plan;
+    const range = this.world.limits.bounty.nearMissRange;
+    const rangeSq = range * range;
+    const pose = this.carrierPose;
+    for (const carrier of carriers) {
+      if (carrier === shooter || sameTeam(shooter, carrier)) continue;
+      if (!this.history.sample(carrier.id, plan.viewTick, pose)) continue;
+      const cy = pose.y + BODY_CENTER_Y;
+      for (const pellet of plan.pellets) {
+        const distSq = segmentPointDistanceSq(
+          muzzle.x,
+          muzzle.y,
+          muzzle.z,
+          pellet.ex,
+          pellet.ey,
+          pellet.ez,
+          pose.x,
+          cy,
+          pose.z,
+        );
+        if (distSq <= rangeSq) {
+          this.engagement.recordShotAt(shooter, carrier);
+          break;
+        }
+      }
+    }
   }
 
   /**
@@ -929,6 +950,33 @@ export class CombatSystem implements System {
       to: { kind: 'player', id: target.id },
     });
   }
+}
+
+/** Quadrat des Abstands von Punkt p zur Strecke a-b. */
+function segmentPointDistanceSq(
+  ax: number,
+  ay: number,
+  az: number,
+  bx: number,
+  by: number,
+  bz: number,
+  px: number,
+  py: number,
+  pz: number,
+): number {
+  const dx = bx - ax;
+  const dy = by - ay;
+  const dz = bz - az;
+  const lengthSq = dx * dx + dy * dy + dz * dz;
+  let t = 0;
+  if (lengthSq > 0) {
+    t = ((px - ax) * dx + (py - ay) * dy + (pz - az) * dz) / lengthSq;
+    t = Math.max(0, Math.min(1, t));
+  }
+  const qx = ax + dx * t - px;
+  const qy = ay + dy * t - py;
+  const qz = az + dz * t - pz;
+  return qx * qx + qy * qy + qz * qz;
 }
 
 function fullAmmo(player: Player): SlotAmmo[] {

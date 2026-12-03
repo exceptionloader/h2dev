@@ -29,7 +29,7 @@ import {
   canTransition,
   type LifecycleSystem,
   type Player,
-  type WantedSystem,
+  type HeatSystem,
 } from '../src/index';
 import { createHarness, type FakeConnection, type Harness } from './helpers';
 
@@ -42,7 +42,10 @@ const NAMES: Record<PlayerStatus, string> = {
   [PlayerStatus.Surrendered]: 'Surrendered',
   [PlayerStatus.Cuffed]: 'Cuffed',
   [PlayerStatus.Jailed]: 'Jailed',
+  [PlayerStatus.Extracted]: 'Extracted',
 };
+/** Seit M4 erreicht jede Figur jeden Status über erlaubte Übergänge (Extracted direkt aus Alive). */
+const REACHABLE: readonly PlayerStatus[] = ALL_STATUSES;
 
 /**
  * Restzeit des eigenen Status, wie der Client sie kennt: Seit Protokoll 3 sendet der Server sie
@@ -79,6 +82,7 @@ function bringTo(life: LifecycleSystem, player: Player, status: PlayerStatus): v
       [PlayerStatus.Cuffed, 0],
       [PlayerStatus.Jailed, 600],
     ],
+    [PlayerStatus.Extracted]: [[PlayerStatus.Extracted, 1800]],
   };
   for (const [next, ticks] of steps[status]) {
     expect(life.setStatus(player, next, ticks, ArrestKind.Taser)).toBe(true);
@@ -114,6 +118,8 @@ describe('Übergänge (M2.md 3.2)', () => {
     [PlayerStatus.Surrendering, PlayerStatus.Dead],
     [PlayerStatus.Surrendered, PlayerStatus.Cuffed],
     [PlayerStatus.Cuffed, PlayerStatus.Jailed],
+    // M4: Die Extraction nimmt eine lebende Figur aus der Welt (extraction.ts).
+    [PlayerStatus.Alive, PlayerStatus.Extracted],
   ];
   const isValid = (from: PlayerStatus, to: PlayerStatus): boolean =>
     valid.some(([a, b]) => a === from && b === to);
@@ -121,13 +127,13 @@ describe('Übergänge (M2.md 3.2)', () => {
     ALL_STATUSES.filter((to) => !isValid(from, to)).map((to) => [from, to] as const),
   );
 
-  it('kennt genau die Übergänge aus M2.md, dazu den Tod aus Stunned und Surrendering', () => {
+  it('kennt genau die Übergänge aus M2.md, dazu den Tod aus Stunned und Surrendering und die Extraction', () => {
     for (const from of ALL_STATUSES) {
       for (const to of ALL_STATUSES) {
         expect(canTransition(from, to), `${NAMES[from]} -> ${NAMES[to]}`).toBe(isValid(from, to));
       }
     }
-    expect(invalid).toHaveLength(49 - valid.length);
+    expect(invalid).toHaveLength(ALL_STATUSES.length ** 2 - valid.length);
   });
 
   it.each(valid.map(([from, to]) => [NAMES[from], NAMES[to], from, to] as const))(
@@ -141,20 +147,21 @@ describe('Übergänge (M2.md 3.2)', () => {
     },
   );
 
-  it.each(invalid.map(([from, to]) => [NAMES[from], NAMES[to], from, to] as const))(
-    'lehnt %s -> %s ab und ändert nichts',
-    (_a, _b, from, to) => {
-      const player = fresh();
-      bringTo(life, player, from);
-      const before = { ...player.comp.life };
-      const frozen = player.frozen;
-      const state = { ...player.state };
-      expect(life.setStatus(player, to, 90, ArrestKind.Surrender)).toBe(false);
-      expect(player.comp.life).toEqual(before);
-      expect(player.frozen).toBe(frozen);
-      expect(player.state).toEqual(state);
-    },
-  );
+  it.each(
+    invalid
+      .filter(([from]) => REACHABLE.includes(from))
+      .map(([from, to]) => [NAMES[from], NAMES[to], from, to] as const),
+  )('lehnt %s -> %s ab und ändert nichts', (_a, _b, from, to) => {
+    const player = fresh();
+    bringTo(life, player, from);
+    const before = { ...player.comp.life };
+    const frozen = player.frozen;
+    const state = { ...player.state };
+    expect(life.setStatus(player, to, 90, ArrestKind.Surrender)).toBe(false);
+    expect(player.comp.life).toEqual(before);
+    expect(player.frozen).toBe(frozen);
+    expect(player.state).toEqual(state);
+  });
 
   it('lehnt Betäubung und Zelle ohne Dauer und unsinnige Dauern ab', () => {
     const player = fresh();
@@ -386,7 +393,7 @@ describe('Leben, Tod und Respawn', () => {
     const robber = h.join('r');
     const cop = h.player('p');
     const crew = h.player('r');
-    const wanted = h.system<WantedSystem>('wanted');
+    const wanted = h.system<HeatSystem>('heat');
     wanted.setHeat(crew, 4);
     for (const player of [cop, crew]) {
       life.breakProtection(player);
@@ -527,7 +534,7 @@ describe('Kein Ausweg über einen absichtlichen Rauswurf', () => {
   });
 
   it('wertet den Rauswurf eines gesuchten Räubers als Verhaftung (Prompt Kapitel 9)', () => {
-    const wanted = h.system<WantedSystem>('wanted');
+    const wanted = h.system<HeatSystem>('heat');
     const conn = h.join('1');
     wanted.setHeat(h.player('1'), 3);
     provokeKick(conn);
@@ -544,7 +551,7 @@ describe('Kein Ausweg über einen absichtlichen Rauswurf', () => {
     // Angriff: Ein gesuchter Räuber mit 20 Lebenspunkten schickt ein Byte Müll, bevor die
     // nächste Kugel ihn tötet. Die Figur ist sofort weg. Wäre die Strafe dafür nur die Zelle
     // nach Taser (45 s), käme er 15 s früher zurück als nach dem sicheren Tod (60 s).
-    const wanted = h.system<WantedSystem>('wanted');
+    const wanted = h.system<HeatSystem>('heat');
     h.join('cop', 'Cop', { side: 'police' });
     const atLeast = Math.max(JAIL_TICKS[ArrestKind.Taser], RESPAWN_WAIT_TICKS);
     expect(atLeast).toBeGreaterThan(JAIL_TICKS[ArrestKind.Taser]);
@@ -595,7 +602,7 @@ describe('Kein Ausweg über einen absichtlichen Rauswurf', () => {
     // Betäubte nehmen Schaden. Ein Byte Müll vor der letzten Kugel brächte sonst nur die Zelle
     // nach Taser (45 s) statt der Wartezeit nach dem Tod (60 s), und die Polizei hätte keinen
     // Abschuss.
-    const wanted = h.system<WantedSystem>('wanted');
+    const wanted = h.system<HeatSystem>('heat');
     h.join('cop', 'Cop', { side: 'police' });
     const atLeast = Math.max(JAIL_TICKS[ArrestKind.Taser], RESPAWN_WAIT_TICKS);
 
@@ -662,7 +669,7 @@ describe('Kein Ausweg über einen absichtlichen Rauswurf', () => {
   it('lässt einen getaserten Räuber dem Abschuss nicht per Rauswurf entgehen (über Eingaben)', () => {
     // Derselbe Angriff über echte Eingaben: Der Polizist tasert, zieht die Pistole und schießt
     // auf den Betäubten. Der Räuber hat nie geschossen, sein Gefecht besteht nur aus Treffern.
-    const wanted = h.system<WantedSystem>('wanted');
+    const wanted = h.system<HeatSystem>('heat');
     const robberConn = h.join('robber');
     const copConn = h.join('cop', 'Cop', { side: 'police' });
     const robber = h.player('robber');
@@ -725,7 +732,7 @@ describe('Kein Ausweg über einen absichtlichen Rauswurf', () => {
   it('lässt einen ehrlichen Spieler nichts absitzen, dessen Verbindung betäubt unter Beschuss abbricht', () => {
     // Die strengere Regel greift nur, wenn die Figur die Welt verlässt. Nach einem Abbruch ohne
     // Verstoß bleibt sie stehen, und wer zurückkommt, übernimmt sie, wie sie ist.
-    const wanted = h.system<WantedSystem>('wanted');
+    const wanted = h.system<HeatSystem>('heat');
     h.join('cop', 'Cop', { side: 'police' });
     const conn = h.join('1');
     const robber = h.player('1');

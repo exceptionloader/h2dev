@@ -110,7 +110,9 @@ function contentsOf(actor: Actor): ContentsEvent[] {
 
 /** Zustand eines Objekts, wie der Client der Figur ihn zuletzt gemeldet bekam. */
 function reported(actor: Actor, id: number): ObjectState | undefined {
-  return actor.conn.lastSnapshot()!.objects.find((record) => record.id === id)?.state;
+  // Türen und Container tragen ObjectState. Seit Protokoll 4 ist state je Art ein anderes Feld.
+  return actor.conn.lastSnapshot()!.objects.find((record) => record.id === id)?.state as
+    ObjectState | undefined;
 }
 
 // ---------------------------------------------------------------------------

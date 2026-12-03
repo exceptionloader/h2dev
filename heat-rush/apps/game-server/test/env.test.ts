@@ -7,7 +7,7 @@ import {
   Shard,
   type EnvSystem as EnvApi,
   type Player,
-  type WantedSystem,
+  type HeatSystem,
 } from '../src/index';
 import { EnvSystem } from '../src/systems/env';
 import {
@@ -207,7 +207,7 @@ describe('viewRange: Wetter, Nacht, Licht (Prompt 8.2 Punkt 1)', () => {
 
   it('Mündungsfeuer: Ein Schuss hellt die Figur für 30 Ticks auf, vom Tick des Schusses an', async () => {
     await setup(CLEAR_NIGHT);
-    const wanted = h.system<WantedSystem>('wanted');
+    const wanted = h.system<HeatSystem>('heat');
     const a = join('a');
     const b = join('b');
     place(a, 0);

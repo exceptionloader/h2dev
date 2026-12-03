@@ -1,3 +1,4 @@
+import type { HttpResponseLike, HttpSend } from './account';
 import { msg, type Message, type TextKey, type TextParams } from './i18n';
 
 /**
@@ -60,4 +61,25 @@ export async function postJson(path: string, body: unknown): Promise<unknown> {
   } catch {
     throw new UserError('error.unexpectedResponse');
   }
+}
+
+/**
+ * Transport für die Routen mit Sitzung (account.ts): dieselbe Adresse und dieselbe Frist wie die
+ * Anmeldung. Wirft bei Netzfehlern, damit eine Schreibanfrage mit demselben Schlüssel wiederholt
+ * werden kann. Der Sitzungs-Token steht nur im Header, nie in der Adresse oder in einem Log.
+ */
+export const browserSend: HttpSend = async (method, path, headers, body) => {
+  const response: HttpResponseLike = await fetch(pathPrefix() + path, {
+    method,
+    headers,
+    ...(body === undefined ? {} : { body }),
+    cache: 'no-store',
+    signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+  });
+  return response;
+};
+
+/** Neuer Idempotenz-Schlüssel (UUID in Kleinbuchstaben), aus dem Zufall des Browsers. */
+export function newIdem(): string {
+  return crypto.randomUUID().toLowerCase();
 }

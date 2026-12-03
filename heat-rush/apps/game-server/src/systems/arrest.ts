@@ -4,27 +4,31 @@ import {
   ArrestKind,
   Button,
   EventType,
+  ExtractPhase,
   Faction,
   FeedKind,
   PlayerStatus,
   TICK_RATE,
 } from '@heatrush/protocol';
 import { headPosition, type Vec3 } from '@heatrush/sim';
-import type { Player } from '../world/player';
+import type { Player, PlayerComponents } from '../world/player';
 import type { World } from '../world/world';
 import {
   isPlayerTarget,
+  type BountyApi,
+  type BountyArrestKind,
   type HideSystem,
   type InteractDenied,
   type InteractStart,
   type InteractSystem,
   type InteractTarget,
   type InterestSystem,
+  type LootApi,
   type MovementApi,
 } from './api';
 import { JAIL_TICKS, type LifecycleSystem } from './lifecycle';
 import type { System } from './system';
-import type { WantedSystem } from './wanted';
+import type { HeatSystem } from './heat';
 
 /** Ergeben: so lange muss die Taste gültig gehalten werden (Prompt Kapitel 6: 2 Sekunden). */
 export const SURRENDER_HOLD_TICKS = 2 * TICK_RATE;
@@ -99,22 +103,26 @@ export class ArrestSystem implements System {
   readonly name = 'arrest';
   private world!: World;
   private life!: LifecycleSystem;
-  private wanted!: WantedSystem;
+  private wanted!: HeatSystem;
   private interest!: InterestSystem;
   private interact!: InteractSystem;
   private hide!: HideSystem;
   private movement!: MovementApi;
+  private loot: LootApi | undefined;
+  private bounty: BountyApi | undefined;
   private jailSpawns = 0;
   private nextJailSpawn = 0;
 
   init(world: World): void {
     this.world = world;
     this.life = world.system<LifecycleSystem>('lifecycle');
-    this.wanted = world.system<WantedSystem>('wanted');
+    this.wanted = world.system<HeatSystem>('heat');
     this.interest = world.system<InterestSystem>('interest');
     this.interact = world.system<InteractSystem>('interact');
     this.hide = world.system<HideSystem>('hide');
     this.movement = world.system<MovementApi>('movement');
+    this.loot = world.findSystem<LootApi>('loot');
+    this.bounty = world.findSystem<BountyApi>('bounty');
     this.interact.register('player', {
       begin: (officer, target) => this.mayCuff(officer, target),
       complete: (officer, target) => this.finishCuffs(officer, target),
@@ -276,12 +284,39 @@ export class ArrestSystem implements System {
   // -------------------------------------------------------------------------
 
   /**
-   * Fesselt den Verdächtigen und meldet die Verhaftung den Zeugen. Liefert false, wenn der
-   * Status des Verdächtigen das nicht zulässt.
+   * Verhaftung durch den Server nach Prompt Kapitel 9 (heat ruft das, nachdem es die Beute als
+   * Tasche abgelegt hat): Wer getrennt bleibt und gesucht ist, kommt ohne Prämie in die Zelle,
+   * auch ohne Verbindung. Tote, Gefesselte, Häftlinge und Extrahierte bleiben, wie sie sind, ebenso
+   * eine Figur, deren Buchung extract aussteht (ihre Beute ist gesperrt, das Ledger entscheidet).
    */
-  private arrest(suspect: Player, officer: Player | null): boolean {
+  autoArrest(player: Player): void {
+    const status = this.life.statusOf(player);
+    const comp: Partial<PlayerComponents> = player.comp;
+    if (comp.extract?.phase === ExtractPhase.Booking) return;
+    if (status === PlayerStatus.Alive) this.hide.forceLeave(player, 'disconnect');
+    // Nur über erlaubte Übergänge zu Cuffed: Alive -> Surrendering -> Surrendered -> Cuffed.
+    if (status === PlayerStatus.Alive && !this.life.setStatus(player, PlayerStatus.Surrendering)) {
+      return;
+    }
+    if (this.life.statusOf(player) === PlayerStatus.Surrendering) {
+      this.life.setStatus(player, PlayerStatus.Surrendered, AUTO_ARREST_TICKS);
+    }
+    const now = this.life.statusOf(player);
+    if (now !== PlayerStatus.Surrendered && now !== PlayerStatus.Stunned) return;
+    this.arrest(player, null, true);
+    // Ohne Verbindung wartet niemand auf das Ereignis am Tatort: sofort in die Zelle.
+    if (!player.connected) this.jail(player);
+  }
+
+  /**
+   * Fesselt den Verdächtigen und meldet die Verhaftung den Zeugen. Liefert false, wenn der
+   * Status des Verdächtigen das nicht zulässt. Sperrt die Beute und lässt bounty die Verhaftung
+   * buchen (Sicherstellung und Prämie) mit dem Heat dieses Ticks.
+   */
+  private arrest(suspect: Player, officer: Player | null, auto = false): boolean {
+    // Kapitel 9: Die Verhaftung durch den Server nach einem Abbruch zählt wie ein Taser-Treffer.
     const kind =
-      this.life.statusOf(suspect) === PlayerStatus.Surrendered
+      !auto && this.life.statusOf(suspect) === PlayerStatus.Surrendered
         ? ArrestKind.Surrender
         : ArrestKind.Taser;
     // Eine Verhaftung beendet jedes Versteck (Prompt 8.2).
@@ -292,8 +327,14 @@ export class ArrestSystem implements System {
     const state = suspect.comp.arrest;
     state.arrestKind = kind;
     state.arrestedBy = officer?.id ?? 0;
-    // TODO(HR) M4: Beute sperren und sicherstellen (loot.lock), Prämie buchen
-    // (bounty.onArrest(officer, suspect, kind)) mit dem Heat zum Zeitpunkt der Verhaftung.
+    // Die Beute ist gesperrt, bis bounty die Sicherstellung gebucht hat (docs/design/M4.md 4.7).
+    this.loot?.lock(suspect);
+    const claim: BountyArrestKind = auto
+      ? 'auto'
+      : kind === ArrestKind.Surrender
+        ? 'surrender'
+        : 'arrest';
+    this.bounty?.onArrest(officer ?? undefined, suspect, claim);
     this.world.telemetry.emit({
       type: 'arrest',
       tick: this.world.tick,

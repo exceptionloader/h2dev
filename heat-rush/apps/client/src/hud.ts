@@ -1,6 +1,8 @@
 import type { ClientStatus, GameClient } from '@heatrush/client-core';
 import type { Side } from '@heatrush/content';
 import { sideNameKey } from '@heatrush/content';
+import type { LoopDebug } from './loop-hud';
+import type { MenuDebug } from './menu';
 import {
   MAX_HEAT,
   PlayerStatus,
@@ -125,6 +127,22 @@ declare global {
       respawn(): void;
       /** Sinne und Interaktion (M3): was Ring, Marker, Hinweis und Liste gerade zeigen. */
       getSense(): SenseDebug;
+      /** Crime-Loop (M4): was Uhr, Beute, Extraction, Einsatz-Karte und Menü gerade zeigen. */
+      getLoop(): LoopDebug & { menu: MenuDebug };
+      /** Wunsch "Nehmen" für einen Platz der offenen Liste, wie über den Knopf. */
+      take(slot: number): void;
+      /** Wunsch "Beute ablegen", wie über G. */
+      dropLoot(): void;
+      /** Wunsch "Extraction" an einem Punkt (1 bis 6). Liefert die requestId oder null. */
+      extract(point: number): number | null;
+      /** Wunsch "Kleidung wechseln", wie über T. */
+      changeOutfit(): void;
+      /** Einstieg auf einer Seite, wie über die Knöpfe im Menü. */
+      play(side: Side): Promise<void>;
+      /** Wiedereinstieg nach der Extraction, wie über den Knopf im Menü. */
+      reenter(): void;
+      /** Alles im Schließfach auswählen und verkaufen, wie per Klick. */
+      sellAll(): Promise<void>;
     };
   }
 }
@@ -202,6 +220,9 @@ export function collectStats(client: GameClient | null, fps: number, extra: Stat
           activityTarget: self.activityTarget,
           hideSpot: self.hideSpot,
           hidePhase: self.hidePhase,
+          carry: self.carry,
+          extract: self.extract,
+          charges: self.charges,
         }
       : null,
     side: sideOf(client?.faction ?? null),
@@ -374,7 +395,10 @@ export class Hud {
     }
     const heatNumber = el('span', 'hud-number');
     this.heatNumber = new TextCell(heatNumber);
-    this.heat.append(heatLabel, pipRow, heatNumber);
+    // Symbol, Zahl und Segmente: Die Stufe ist nie nur an der Farbe zu erkennen (6a).
+    const heatIcon = icon('heat');
+    heatIcon.classList.add('hud-heat-icon');
+    this.heat.append(heatIcon, heatLabel, pipRow, heatNumber);
 
     const weapon = el('div', 'hud-weapon');
     const weaponName = el('div', 'hud-weapon-name');

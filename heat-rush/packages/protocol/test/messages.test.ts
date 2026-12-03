@@ -7,10 +7,18 @@ import {
   ArrestKind,
   BUTTON_MASK,
   Button,
+  BAG_ID_BASE,
+  BookingCode,
+  BookingOp,
+  CAMERA_ID_BASE,
   CONTAINER_ID_BASE,
+  CRIME_TARGET_ID_BASE,
   ClientOp,
+  CrimeKind,
   DOOR_ID_BASE,
   EVENTS_HEADER_BYTES,
+  EXTRACTION_POINTS,
+  HELICOPTER_ID,
   EntityFlag,
   EventType,
   Faction,
@@ -21,8 +29,10 @@ import {
   HitZone,
   ID_SELF,
   INPUT_MESSAGE_BYTES,
+  IncidentState,
   InputDevice,
   KickReason,
+  LootLostReason,
   LootTier,
   MAX_CLIENT_MESSAGE_BYTES,
   MAX_CONTENTS_ITEMS,
@@ -34,7 +44,12 @@ import {
   PITCH_LIMIT,
   POS_UNIT,
   PROTOCOL_VERSION,
+  PayoutFlag,
+  PayoutReason,
   ProtocolError,
+  ROUND_MESSAGE_BYTES,
+  RoundPhase,
+  SEEN_AGE_NONE,
   SNAPSHOT_RATE,
   SOUND_SECTORS,
   ServerOp,
@@ -52,15 +67,21 @@ import {
   encodeClientMessage,
   encodeServerMessage,
   eventSize,
+  isBagId,
+  isCameraId,
   isContainerId,
+  isCrimeTargetId,
   isDoorId,
   isEntityId,
   isHandle,
+  isHelicopterId,
   isHideSpotId,
   isObjectId,
+  isRemovableId,
   isPoliceOutfit,
   isTargetId,
   isTeamSlot,
+  isValidActionParams,
   isValidEnv,
   isValidLook,
   packActivityLeft,
@@ -81,6 +102,7 @@ import {
   type EventsMessage,
   type HelloMessage,
   type InputMessage,
+  type RoundMessage,
   type ServerEvent,
   type ServerMessage,
   type WelcomeMessage,
@@ -104,15 +126,16 @@ const input: InputMessage = {
   pitch: -PITCH_LIMIT,
   buttons: BUTTON_MASK,
   slot: WEAPON_SLOTS - 1,
-  target: 65535,
+  // Größtes gültiges Ziel seit Protokoll 4: die letzte Tasche.
+  target: BAG_ID_BASE + 1023,
 };
 
 const action: ActionMessage = {
   type: 'action',
   requestId: 65535,
-  kind: ActionKind.Respawn,
-  a: 0xffffffff,
-  b: 7,
+  kind: ActionKind.Take,
+  a: CRIME_TARGET_ID_BASE + 1023,
+  b: 11,
 };
 
 /** Kodiert eine Nachricht und verändert danach gezielt einzelne Bytes. */
@@ -251,8 +274,65 @@ describe('Client-Nachrichten', () => {
     expect(ACTION_MESSAGE_BYTES).toBe(12);
     expect(bytes.byteLength).toBe(ACTION_MESSAGE_BYTES);
     expect(decodeClientMessage(bytes)).toEqual(action);
-    const plain: ActionMessage = { ...action, requestId: 0, a: 0, b: 0 };
+    const plain: ActionMessage = { ...action, requestId: 0, kind: ActionKind.Respawn, a: 0, b: 0 };
     expect(decodeClientMessage(encodeClientMessage(plain))).toEqual(plain);
+  });
+
+  it('kodiert jede Aktion aus Protokoll 4 mit den äußersten gültigen Parametern', () => {
+    const valid: [number, number, number][] = [
+      [ActionKind.Respawn, 0, 0],
+      [ActionKind.Take, CONTAINER_ID_BASE, 0],
+      [ActionKind.Take, CONTAINER_ID_BASE + 4095, MAX_CONTENTS_ITEMS - 1],
+      [ActionKind.Take, CRIME_TARGET_ID_BASE, 11],
+      [ActionKind.DropLoot, 0, 0],
+      [ActionKind.Extract, 1, 0],
+      [ActionKind.Extract, EXTRACTION_POINTS, 0],
+      [ActionKind.ChangeOutfit, 0, 0],
+      [ActionKind.ChangeOutfit, 31, 0],
+    ];
+    for (const [kind, a, b] of valid) {
+      const message = { ...action, kind, a, b } as ActionMessage;
+      expect(decodeClientMessage(encodeClientMessage(message)), `${kind} ${a} ${b}`).toEqual(
+        message,
+      );
+    }
+  });
+
+  it('lehnt jeden Parameter außerhalb des Bereichs seiner Aktion ab (kein Feld schmuggelt Werte)', () => {
+    // Keine Aktion nennt Betrag, Ergebnis, Position oder Spieler: unbenutzte Felder sind 0.
+    const invalid: [number, number, number][] = [
+      [ActionKind.Respawn, 1, 0],
+      [ActionKind.Respawn, 0, 1],
+      [ActionKind.Respawn, 0xffffffff, 7],
+      [ActionKind.Take, 0, 0],
+      [ActionKind.Take, DOOR_ID_BASE, 0],
+      [ActionKind.Take, HIDE_SPOT_ID_BASE, 0],
+      [ActionKind.Take, BAG_ID_BASE, 0],
+      [ActionKind.Take, CAMERA_ID_BASE, 0],
+      [ActionKind.Take, HANDLE_MIN, 0],
+      [ActionKind.Take, CONTAINER_ID_BASE, MAX_CONTENTS_ITEMS],
+      [ActionKind.Take, CRIME_TARGET_ID_BASE, 0xffffffff],
+      [ActionKind.Take, 0x1f000, 0],
+      [ActionKind.DropLoot, 0, 1],
+      [ActionKind.DropLoot, 5000, 0],
+      [ActionKind.Extract, 0, 0],
+      [ActionKind.Extract, EXTRACTION_POINTS + 1, 0],
+      [ActionKind.Extract, 1, 1],
+      [ActionKind.ChangeOutfit, 32, 0],
+      [ActionKind.ChangeOutfit, 63, 0],
+      [ActionKind.ChangeOutfit, 0, 1],
+    ];
+    for (const [kind, a, b] of invalid) {
+      const bytes = tamperClient(action, (v) => {
+        v.setUint8(3, kind);
+        v.setUint32(4, a, true);
+        v.setUint32(8, b, true);
+      });
+      expect(() => decodeClientMessage(bytes), `${kind} ${a} ${b}`).toThrow(/Parameter/);
+    }
+    // Ein Ergebnis zu behaupten, geht schon im Encoder nicht durch den Decoder.
+    expect(isValidActionParams(ActionKind.Extract, 3, 0)).toBe(true);
+    expect(isValidActionParams(ActionKind.Extract, 3.5, 0)).toBe(false);
   });
 
   it('lehnt leere und zu große Nachrichten ab', () => {
@@ -349,10 +429,26 @@ describe('Client-Nachrichten', () => {
       for (const target of [16, 17, 100, 255]) {
         rejects((v) => v.setUint16(19, target, true), /Ziel im reservierten Bereich/);
       }
-      // Nichts, Team-Plätze, Handles und Objekt-IDs sind der Form nach gültig.
-      for (const target of [0, 1, 15, HANDLE_MIN, HANDLE_MAX, DOOR_ID_BASE, 0xffff]) {
+      // Nichts, Team-Plätze, Handles und Objekt-IDs sind der Form nach gültig, seit Protokoll 4
+      // auch Delikt-Ziele und Taschen.
+      for (const target of [
+        0,
+        1,
+        15,
+        HANDLE_MIN,
+        HANDLE_MAX,
+        DOOR_ID_BASE,
+        CRIME_TARGET_ID_BASE,
+        BAG_ID_BASE + 1023,
+      ]) {
         const message = { ...input, target };
         expect(decodeClientMessage(encodeClientMessage(message))).toEqual(message);
+      }
+    });
+
+    it('Ziel ist eine Kamera, der Hubschrauber oder liegt im reservierten Bereich ab 0xFC01', () => {
+      for (const target of [CAMERA_ID_BASE, CAMERA_ID_BASE + 1023, HELICOPTER_ID, 0xfc01, 0xffff]) {
+        rejects((v) => v.setUint16(19, target, true), /Ziel im reservierten Bereich/);
       }
     });
 
@@ -412,7 +508,7 @@ describe('Client-Nachrichten', () => {
   });
 
   it('lehnt eine Action mit unbekannter Art ab', () => {
-    for (const kind of [0, 2, 3, 127, 255]) {
+    for (const kind of [0, 6, 7, 127, 255]) {
       const bytes = tamperClient(action, (v) => v.setUint8(3, kind));
       expect(() => decodeClientMessage(bytes), String(kind)).toThrow(/Unbekannte Aktion/);
     }
@@ -431,6 +527,8 @@ describe('Client-Nachrichten', () => {
       encodeClientMessage(input),
       encodeClientMessage({ ...input, buttons: Button.Fire | Button.Aim, slot: 1, pitch: 100 }),
       encodeClientMessage(action),
+      encodeClientMessage({ ...action, kind: ActionKind.Extract, a: 4, b: 0 }),
+      encodeClientMessage({ ...action, kind: ActionKind.ChangeOutfit, a: 17, b: 0 }),
     ];
     const result = fuzz(
       0x12345678,
@@ -489,8 +587,40 @@ describe('Server-Nachrichten', () => {
     },
     { type: EventType.Contents, object: CONTAINER_ID_BASE + 7, items: [1, 2, 65535] },
     { type: EventType.Feed, kind: FeedKind.Arrested, actor: 'Jörg 🚓', subject: 'Anna' },
+    {
+      type: EventType.Incident,
+      state: IncidentState.Changed,
+      crime: CrimeKind.Atm,
+      heat: MAX_HEAT,
+      x: -32768,
+      z: 32767,
+      seenX: 120,
+      seenZ: -44,
+      seenAge: 12,
+      extract: EXTRACTION_POINTS,
+      exX: 300,
+      exZ: -300,
+    },
+    {
+      type: EventType.Payout,
+      reason: PayoutReason.Seizure,
+      cash: 0xffffffff,
+      rep: 65535,
+      rank: 65535,
+      flags: PayoutFlag.Reduced | PayoutFlag.NoBounty,
+    },
+    { type: EventType.LootLost, reason: LootLostReason.BagExpired, items: 12, value: 0xffffffff },
+    { type: EventType.Booking, op: BookingOp.Enter, code: BookingCode.Pending },
   ];
   const events: EventsMessage = { type: 'events', tick: 4242, events: allEvents };
+  const round: RoundMessage = {
+    type: 'round',
+    phase: RoundPhase.Final,
+    endTick: 72_000,
+    joinOpen: false,
+    crew: 31,
+    police: 17,
+  };
 
   /** Ein Events-Paket mit genau einem Ereignis. Das Ereignis beginnt bei Byte 6. */
   const single = (event: ServerEvent): EventsMessage => ({
@@ -520,6 +650,27 @@ describe('Server-Nachrichten', () => {
         expect(decoded.type === 'welcome' && unpackEnv(decoded.env)).toEqual({ weather, night });
       }
     }
+  });
+
+  it('kodiert und dekodiert Round für jede Phase in genau 9 Byte', () => {
+    expect(ServerOp.Round).toBe(0x87);
+    for (const phase of Object.values(RoundPhase)) {
+      for (const joinOpen of [false, true]) {
+        const message: RoundMessage = { ...round, phase, joinOpen, endTick: 0xffffffff };
+        expect(decodeServerMessage(encodeServerMessage(message))).toEqual(message);
+      }
+    }
+    expect(encodeServerMessage(round).byteLength).toBe(ROUND_MESSAGE_BYTES);
+    expect(ROUND_MESSAGE_BYTES).toBe(9);
+    // Von der Gegenseite nur die Anzahl: kein Name, kein Status, keine Position.
+    expect(Object.keys(round).sort()).toEqual([
+      'crew',
+      'endTick',
+      'joinOpen',
+      'phase',
+      'police',
+      'type',
+    ]);
   });
 
   it('kodiert und dekodiert PlayerInfo und Kick', () => {
@@ -560,8 +711,8 @@ describe('Server-Nachrichten', () => {
     }
   });
 
-  it('kodiert und dekodiert jeden der neun Ereignistypen', () => {
-    expect(Object.values(EventType)).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 9]);
+  it('kodiert und dekodiert jeden der dreizehn Ereignistypen', () => {
+    expect(Object.values(EventType)).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13]);
     expect(allEvents.map((event) => event.type)).toEqual(Object.values(EventType));
     for (const event of allEvents) {
       const message = single(event);
@@ -619,6 +770,33 @@ describe('Server-Nachrichten', () => {
       { type: EventType.Sound, kind: SoundKind.Door, sector: 15, range: SoundRange.Far, volume: 1 },
       { type: EventType.Contents, object: CONTAINER_ID_BASE, items: [] },
       { type: EventType.Feed, kind: FeedKind.Knockout, actor: '', subject: '' },
+      { type: EventType.Sound, kind: SoundKind.Alarm, sector: 2, range: SoundRange.Far, volume: 3 },
+      {
+        type: EventType.Sound,
+        kind: SoundKind.Helicopter,
+        sector: 9,
+        range: SoundRange.Mid,
+        volume: 2,
+      },
+      // Seit M4: Inhalt eines Delikt-Ziels, ein genommener Platz ist 0.
+      { type: EventType.Contents, object: CRIME_TARGET_ID_BASE + 1023, items: [0, 5, 0] },
+      {
+        type: EventType.Incident,
+        state: IncidentState.New,
+        crime: CrimeKind.Kiosk,
+        heat: 0,
+        x: 0,
+        z: 0,
+        seenX: 0,
+        seenZ: 0,
+        seenAge: SEEN_AGE_NONE,
+        extract: 0,
+        exX: 0,
+        exZ: 0,
+      },
+      { type: EventType.Payout, reason: PayoutReason.Salary, cash: 0, rep: 0, rank: 0, flags: 0 },
+      { type: EventType.LootLost, reason: LootLostReason.Knockout, items: 0, value: 0 },
+      { type: EventType.Booking, op: BookingOp.Take, code: BookingCode.Booked },
     ];
     const message: EventsMessage = { type: 'events', tick: 0xffffffff, events: variants };
     expect(decodeServerMessage(encodeServerMessage(message))).toEqual(message);
@@ -679,7 +857,7 @@ describe('Server-Nachrichten', () => {
 
   it('kodiert und dekodiert ActionResult für Erfolg und jeden Fehlercode', () => {
     const codes: ActionCode[] = [ACTION_OK, ...Object.values(ActionError)];
-    expect(codes).toEqual([0, 1, 2, 3]);
+    expect(codes).toEqual([0, 1, 2, 3, 4, 5, 6, 7]);
     for (const code of codes) {
       const message = { type: 'actionResult' as const, requestId: 65535, code };
       expect(decodeServerMessage(encodeServerMessage(message))).toEqual(message);
@@ -696,6 +874,7 @@ describe('Server-Nachrichten', () => {
       { type: 'kick', reason: KickReason.Timeout },
       events,
       { type: 'actionResult', requestId: 9, code: ActionError.Unsupported },
+      round,
     ];
     for (const message of messages) {
       const bytes = encodeServerMessage(message);
@@ -711,7 +890,7 @@ describe('Server-Nachrichten', () => {
   });
 
   it('lehnt unbekannte Nachrichtentypen ab', () => {
-    expect(() => decodeServerMessage(new Uint8Array([0x87, 0, 0, 0]))).toThrow(
+    expect(() => decodeServerMessage(new Uint8Array([0x88, 0, 0, 0]))).toThrow(
       /Unbekannter Nachrichtentyp/,
     );
     // Client-Opcodes sind vom Server aus ebenfalls ungültig.
@@ -756,11 +935,11 @@ describe('Server-Nachrichten', () => {
 
     it('Kick: unbekannter Grund', () => {
       const kick: ServerMessage = { type: 'kick', reason: KickReason.Timeout };
-      for (const reason of [0, 9, 255]) rejects(kick, (v) => v.setUint8(1, reason), /Kick-Grund/);
+      for (const reason of [0, 13, 255]) rejects(kick, (v) => v.setUint8(1, reason), /Kick-Grund/);
     });
 
     it('Events: unbekannter Ereignistyp', () => {
-      for (const type of [0, 10, 255]) {
+      for (const type of [0, 14, 255]) {
         rejects(single(allEvents[3]!), (v) => v.setUint8(EVENT_AT, type), /Ereignistyp/);
       }
     });
@@ -818,7 +997,7 @@ describe('Server-Nachrichten', () => {
 
     it('Sound: unbekannte Art, Sektor ab 16, Entfernung und Lautstärke außerhalb von 1 bis 3', () => {
       const sound = single(allEvents[6]!);
-      for (const kind of [0, 6, 255]) rejects(sound, (v) => v.setUint8(EVENT_AT + 1, kind), /Art/);
+      for (const kind of [0, 8, 255]) rejects(sound, (v) => v.setUint8(EVENT_AT + 1, kind), /Art/);
       for (const sector of [16, 17, 255]) {
         rejects(sound, (v) => v.setUint8(EVENT_AT + 2, sector), /Sektor/);
       }
@@ -842,13 +1021,89 @@ describe('Server-Nachrichten', () => {
       ]);
     });
 
-    it('Contents: kein Container, zu viele Einträge, Gegenstand 0', () => {
+    it('Contents: kein Behälter, zu viele Einträge', () => {
       const contents = single(allEvents[7]!);
-      for (const object of [0, 1, HANDLE_MIN, DOOR_ID_BASE, HIDE_SPOT_ID_BASE, 0xf000]) {
-        rejects(contents, (v) => v.setUint16(EVENT_AT + 1, object, true), /Container/);
+      for (const object of [
+        0,
+        1,
+        HANDLE_MIN,
+        DOOR_ID_BASE,
+        HIDE_SPOT_ID_BASE,
+        CAMERA_ID_BASE,
+        BAG_ID_BASE,
+        HELICOPTER_ID,
+        0xffff,
+      ]) {
+        rejects(contents, (v) => v.setUint16(EVENT_AT + 1, object, true), /Behälter/);
       }
       rejects(contents, (v) => v.setUint8(EVENT_AT + 3, MAX_CONTENTS_ITEMS + 1), /Zu viele/);
-      rejects(contents, (v) => v.setUint16(EVENT_AT + 4, 0, true), /Gegenstand/);
+      // Seit M4 ist 0 ein genommener Platz und gültig.
+      const taken = decodeServerMessage(
+        tamperServer(contents, (v) => v.setUint16(EVENT_AT + 4, 0, true)),
+      );
+      expect(taken.type === 'events' && taken.events[0]).toMatchObject({ items: [0, 2, 65535] });
+    });
+
+    it('Incident: unbekannter Zustand, Delikt, Heat über 5, Punkt über 6, Orte ohne Sichtung', () => {
+      const incident = single(allEvents[9]!);
+      for (const state of [0, 4, 255]) {
+        rejects(incident, (v) => v.setUint8(EVENT_AT + 1, state), /Zustand eines Einsatzes/);
+      }
+      for (const crime of [0, 6, 255]) {
+        rejects(incident, (v) => v.setUint8(EVENT_AT + 2, crime), /Art eines Delikts/);
+      }
+      for (const heat of [6, 255]) rejects(incident, (v) => v.setUint8(EVENT_AT + 3, heat), /Heat/);
+      for (const point of [7, 255]) {
+        rejects(incident, (v) => v.setUint8(EVENT_AT + 13, point), /Extraction-Punkt/);
+      }
+      rejects(incident, (v) => v.setUint8(EVENT_AT + 12, SEEN_AGE_NONE), /ohne Sichtung/);
+      rejects(incident, (v) => v.setUint8(EVENT_AT + 13, 0), /ohne Punkt/);
+    });
+
+    it('Incident nennt nie Zahl oder Position der Täter: genau 17 Byte nach dem Typ', () => {
+      expect(encodeServerMessage(single(allEvents[9]!)).byteLength).toBe(EVENT_AT + 18);
+      expect(Object.keys(allEvents[9]!).sort()).toEqual([
+        'crime',
+        'exX',
+        'exZ',
+        'extract',
+        'heat',
+        'seenAge',
+        'seenX',
+        'seenZ',
+        'state',
+        'type',
+        'x',
+        'z',
+      ]);
+    });
+
+    it('Payout, LootLost, Booking: unbekannte Gründe, Flags und Arten', () => {
+      const payout = single(allEvents[10]!);
+      for (const reason of [0, 6, 255]) {
+        rejects(payout, (v) => v.setUint8(EVENT_AT + 1, reason), /Grund einer Zahlung/);
+      }
+      for (const flags of [4, 0x80, 0xff]) {
+        rejects(payout, (v) => v.setUint8(EVENT_AT + 10, flags), /Flags einer Zahlung/);
+      }
+      const lost = single(allEvents[11]!);
+      for (const reason of [0, 6, 255]) {
+        rejects(lost, (v) => v.setUint8(EVENT_AT + 1, reason), /Grund/);
+      }
+      for (const items of [13, 255])
+        rejects(lost, (v) => v.setUint8(EVENT_AT + 2, items), /Stücke/);
+      const booking = single(allEvents[12]!);
+      for (const op of [0, 5, 255])
+        rejects(booking, (v) => v.setUint8(EVENT_AT + 1, op), /Buchung/);
+      for (const code of [3, 255]) {
+        rejects(booking, (v) => v.setUint8(EVENT_AT + 2, code), /Stand einer Buchung/);
+      }
+    });
+
+    it('Round: unbekannte Phase, joinOpen weder 0 noch 1', () => {
+      for (const phase of [0, 5, 255]) rejects(round, (v) => v.setUint8(1, phase), /Phase/);
+      for (const value of [2, 255]) rejects(round, (v) => v.setUint8(6, value), /joinOpen/);
+      expect(() => encodeServerMessage({ ...round, crew: 256 })).toThrow(/Zahl der Spieler/);
     });
 
     it('Feed: unbekannte Art, kaputtes UTF-8, zu lange Namen', () => {
@@ -893,6 +1148,7 @@ describe('Server-Nachrichten', () => {
       encodeServerMessage(events),
       ...allEvents.map((event) => encodeServerMessage(single(event))),
       encodeServerMessage({ type: 'actionResult', requestId: 9, code: ActionError.TooEarly }),
+      encodeServerMessage(round),
     ];
     // Ohne den Snapshot: Der hat sein eigenes Fuzzing in snapshot.test.ts.
     const opcodes = Object.values(ServerOp).filter((op) => op !== ServerOp.Snapshot);
@@ -923,12 +1179,27 @@ describe('Hilfsfunktionen', () => {
     expect(isDoorId(HIDE_SPOT_ID_BASE) || isHideSpotId(CONTAINER_ID_BASE)).toBe(false);
     expect(isContainerId(0xf000)).toBe(false);
     expect([DOOR_ID_BASE, HIDE_SPOT_ID_BASE, CONTAINER_ID_BASE].every(isObjectId)).toBe(true);
-    expect([0, 1, 256, 0xf000, 0xffff].some(isObjectId)).toBe(false);
-    // Form eines Ziels: alles außer dem reservierten Bereich.
+    expect([0, 1, 256, 0xfc01, 0xffff].some(isObjectId)).toBe(false);
+    // Seit Protokoll 4: Delikt-Ziele, Kameras, Taschen je 1.024, dazu der Hubschrauber.
+    expect(CRIME_TARGET_ID_BASE).toBe(CONTAINER_ID_BASE + 4096);
+    expect([0xf000, 0xf3ff].every(isCrimeTargetId)).toBe(true);
+    expect([0xf400, 0xf7ff].every(isCameraId)).toBe(true);
+    expect([0xf800, 0xfbff].every(isBagId)).toBe(true);
+    expect(isHelicopterId(0xfc00) && !isHelicopterId(0xfc01)).toBe(true);
+    expect(isCrimeTargetId(0xf400) || isCameraId(0xf800) || isBagId(0xfc00)).toBe(false);
+    expect([0xf000, 0xf400, 0xf800, 0xfc00].every(isObjectId)).toBe(true);
+    // Form eines Ziels: nichts, Entitäten und Objekte, mit denen man etwas tun kann. Kameras,
+    // der Hubschrauber und alles Reservierte sind ein Fehler.
     for (let id = 0; id <= 0xffff; id++) {
-      expect(isTargetId(id), String(id)).toBe(id <= 15 || id >= 256);
+      const expected = (id <= 15 || id >= 256) && id < CAMERA_ID_BASE ? true : isBagId(id);
+      expect(isTargetId(id), String(id)).toBe(expected);
     }
     expect(isTargetId(-1) || isTargetId(0x10000) || isTargetId(1.5)).toBe(false);
+    // Verschwinden können nur Entitäten, Taschen und der Hubschrauber.
+    expect([1, HANDLE_MIN, BAG_ID_BASE, HELICOPTER_ID].every(isRemovableId)).toBe(true);
+    expect([0, DOOR_ID_BASE, CONTAINER_ID_BASE, 0xf000, 0xf400, 0xfc01].some(isRemovableId)).toBe(
+      false,
+    );
   });
 
   it('rechnet Positionen in 1/64 m um und begrenzt sie auf 3 Byte', () => {

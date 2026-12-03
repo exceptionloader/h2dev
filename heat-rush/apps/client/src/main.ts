@@ -1,6 +1,7 @@
 import './style.css';
 import type { DiscordSDK } from '@discord/embedded-app-sdk';
 import {
+  EventQueue,
   GameClient,
   pitchToRadians,
   quantizePitch,
@@ -12,18 +13,26 @@ import {
 } from '@heatrush/client-core';
 import {
   CONTAINER_KINDS,
+  CRIME_TARGET_TYPES,
   GRAYBOX_LEVEL,
   getLevel,
   type LevelDef,
   type Side,
 } from '@heatrush/content';
 import {
+  ACTION_OK,
+  ActionError,
+  ActionKind,
   Activity,
+  BookingCode,
+  BookingOp,
   EntityFlag,
+  EventType,
   Faction,
   HidePhase,
   ID_SELF,
   KickReason,
+  LootLostReason,
   ObjectKind,
   ObjectState,
   PlayerStatus,
@@ -32,6 +41,8 @@ import {
   dequantizeMarker,
   isDoorId,
   isTeamSlot,
+  type ActionCode,
+  type ServerEvent,
 } from '@heatrush/protocol';
 import {
   BODY,
@@ -45,8 +56,9 @@ import {
   weaponInSlot,
   type Vec3,
 } from '@heatrush/sim';
+import { AccountApi } from './account';
 import { AudioOut } from './audio';
-import { devSideFromUrl, login } from './auth';
+import { devSideFromUrl, signIn } from './auth';
 import { codeLabel } from './bindings';
 import { CameraRig, HIDE_SELF_DISTANCE, type CameraPose } from './camera';
 import { CombatController, type WorldEventSink } from './combat';
@@ -63,13 +75,14 @@ import {
   type SenseFrame,
   type TeamMark,
 } from './hud';
-import { sideOf } from './hud-model';
+import { sideOf, statusSeconds } from './hud-model';
 import {
   getLocale,
   msg,
   onLocaleChange,
   pickLocale,
   setLocale,
+  t,
   tm,
   type Message,
   type TextKey,
@@ -87,7 +100,23 @@ import {
   type InteractHint,
   type TargetProbe,
 } from './interact-model';
-import { UserError, inDiscord, webSocketUrl } from './net';
+import { LoopHud, type LoopFrame } from './loop-hud';
+import {
+  IncidentBoard,
+  OutfitTracker,
+  RoundSummary,
+  apiErrorKey,
+  bookingMessage,
+  canDropLoot,
+  extractCandidate,
+  extractMarks,
+  lootLostMessages,
+  payoutMessages,
+  takeableSlots,
+  type ExtractMark,
+} from './loop-model';
+import { Menu } from './menu';
+import { UserError, browserSend, inDiscord, newIdem, webSocketUrl } from './net';
 import { GameView, type WorldObjectsView } from './scene';
 import {
   SoundMarks,
@@ -105,7 +134,7 @@ import { SettingsPanel } from './settings-panel';
 import { browserStore } from './storage';
 import { TARGET_RANGE, findTarget, seesObject, type ObjectTarget, type Target } from './targeting';
 import { TouchControls, type TouchInteract } from './touch';
-import { ContainerList, askSide, hideOverlay, overlayVisible, showError, showStatus } from './ui';
+import { ContainerList, hideOverlay, overlayVisible, showError, showStatus } from './ui';
 
 const KICK_TEXT: Record<KickReason, TextKey> = {
   [KickReason.ProtocolError]: 'kick.protocolError',
@@ -116,6 +145,10 @@ const KICK_TEXT: Record<KickReason, TextKey> = {
   [KickReason.Timeout]: 'kick.timeout',
   [KickReason.Violation]: 'kick.violation',
   [KickReason.Shutdown]: 'kick.shutdown',
+  [KickReason.RoundOver]: 'round.kickOver',
+  [KickReason.RoundClosed]: 'round.kickClosed',
+  [KickReason.SideLocked]: 'round.kickSideLocked',
+  [KickReason.ServerError]: 'round.kickServerError',
 };
 
 const BACKGROUND_TICK_MS = 250;
@@ -137,6 +170,22 @@ const AUDIBLE = { stepWalk: 12, stepSprint: 22, shot: 160, taser: 30 } as const;
 const TEAM_MARKER_HEIGHT = BODY.halfHeight * 2 + 0.45;
 const LEAVE_HINT = msg('interact.hintLeave');
 const TOUCH_USE = msg('touch.interact');
+/** So lange gilt ein Wunsch "Nehmen" ohne Antwort als laufend (Ring am Knopf). */
+const TAKE_PENDING_MS = 8000;
+/** Kicks, nach denen das Menü zwischen den Einsätzen kommt statt "Neu verbinden". */
+const ROUND_KICKS: ReadonlySet<KickReason> = new Set([
+  KickReason.RoundOver,
+  KickReason.RoundClosed,
+  KickReason.SideLocked,
+  KickReason.ServerError,
+]);
+/** Ereignisse des Crime-Loops (M4). Alle übrigen gehen an den Kampf (combat.ts). */
+const LOOP_EVENTS: ReadonlySet<number> = new Set([
+  EventType.Incident,
+  EventType.Payout,
+  EventType.LootLost,
+  EventType.Booking,
+]);
 
 /**
  * Level dieses Builds. Der Client muss dasselbe Level laden wie der Server (er sagt die eigene
@@ -208,6 +257,28 @@ async function boot(): Promise<void> {
     return;
   }
   showStatus(msg('ui.loading'));
+
+  // Konto und Menü zwischen den Einsätzen (M4). Die Sitzung kommt aus signIn und steht in jeder
+  // Anfrage an die API. Läuft sie ab, meldet sich AccountApi einmal neu an.
+  let ownName = '';
+  /** Brecheisen im Schließfach (für den Hinweis am Geldautomaten), null: noch unbekannt. */
+  let prybar: boolean | null = null;
+  const freshSession = async (): Promise<string> => {
+    const result = await signIn();
+    // Nicht abwarten: Die Antwort ändert nur Sprache und Ausrichtung.
+    if (result.discord) void useDiscord(result.discord);
+    ownName = result.name;
+    return result.session;
+  };
+  const api = new AccountApi(browserSend, freshSession, newIdem);
+  const menu = new Menu(api, {
+    onPlay: (side) => void play(side),
+    onReenter: () => reenter(),
+    onPrybar: (owned) => {
+      prybar = owned;
+    },
+  });
+
   const canvas = byId<HTMLCanvasElement>('game');
   const hint = byId('hint');
 
@@ -229,7 +300,7 @@ async function boot(): Promise<void> {
     settings,
     tracker,
     touch,
-    isBlocked: () => panel.open || overlayVisible(),
+    isBlocked: () => panel.open || overlayVisible() || menu.visible,
   });
   input = controls;
   const hud = new Hud();
@@ -243,7 +314,7 @@ async function boot(): Promise<void> {
   const sounds = new SoundMarks();
   const steps = new StepCadence();
   const sense = new SenseHud();
-  const containerList = new ContainerList();
+  const containerList = new ContainerList((objectId, slot) => requestTake(objectId, slot));
   const clock = new ActivityClock();
   const feedback = new InteractFeedback();
   /** Wann welche Figur (Handle oder Team-Platz) zuletzt geschossen hat, für das Mündungsfeuer. */
@@ -257,6 +328,120 @@ async function boot(): Promise<void> {
   let opened: { id: number; untilMs: number; x: number; y: number; z: number } | null = null;
   /** Tür, auf die zuletzt gedrückt wurde, mit ihrem Zustand davor (für den eigenen Tür-Ton). */
   let pressedDoor: { id: number; wasOpen: boolean; untilMs: number } | null = null;
+
+  // Crime-Loop (M4): Anzeige, Ereignisse und Wünsche. Jeder Wunsch geht als Aktion an den
+  // Server. Ob er wirkt (Reichweite, Zustand, Buchung), entscheidet allein der Server.
+  const loopHud = new LoopHud({ onExtract: () => startExtract(), onDrop: () => requestDrop() });
+  const loopEvents = new EventQueue(64);
+  const incidents = new IncidentBoard();
+  const summary = new RoundSummary();
+  const outfits = new OutfitTracker();
+  let pendingTake: { object: number; slot: number; untilMs: number } | null = null;
+  let outfitRequest: number | null = null;
+  let outfitRetried = false;
+  let lastActivity: { activity: Activity; left: number } = { activity: Activity.None, left: 0 };
+  let extractAt: ExtractMark | null = null;
+  let wasInteractHeld = false;
+  let scoreboard = false;
+  let listedObject = 0;
+  let listedItems: readonly number[] | undefined;
+
+  const requestTake = (objectId: number, slot: number): void => {
+    const active = client;
+    if (!active || objectId === 0) return;
+    if (active.take(objectId, slot) !== null) {
+      pendingTake = { object: objectId, slot, untilMs: performance.now() + TAKE_PENDING_MS };
+    }
+  };
+  const requestDrop = (): void => {
+    const active = client;
+    if (active && canDropLoot(active.self)) active.dropLoot();
+  };
+  const startExtract = (): void => {
+    const active = client;
+    if (active && extractAt) active.extract(extractAt.id);
+  };
+  const requestOutfit = (): void => {
+    const active = client;
+    if (!active || active.self?.status !== PlayerStatus.Alive) return;
+    outfitRequest = active.changeOutfit(outfits.next());
+    outfitRetried = false;
+  };
+  /** Wiedereinstieg nach der Extraction: nur der Wunsch, die Wartezeit prüft der Server. */
+  const reenter = (): void => {
+    const self = client?.self;
+    if (self?.status !== PlayerStatus.Extracted || self.statusTicks > 0) return;
+    client?.sendAction(ActionKind.Respawn);
+  };
+  const onActionResult = (requestId: number, code: ActionCode): void => {
+    if (requestId === outfitRequest && code !== ACTION_OK) {
+      outfitRequest = null;
+      if (code === ActionError.InvalidState && !outfitRetried) {
+        // Dieselbe Kleidung wie getragen: Der Client lag falsch. Einmal mit der nächsten.
+        outfits.rejected();
+        outfitRetried = true;
+        outfitRequest = client?.changeOutfit(outfits.next()) ?? null;
+        return;
+      }
+      outfits.cancelled();
+    }
+    combat.onActionResult(code, performance.now());
+  };
+  const onEvent = (event: ServerEvent, tick: number): void => {
+    if (LOOP_EVENTS.has(event.type)) loopEvents.push(event, tick);
+    else combat.events.push(event, tick);
+  };
+  const handleLoopEvent = (event: ServerEvent, nowMs: number): void => {
+    switch (event.type) {
+      case EventType.Incident: {
+        const line = incidents.apply(event, nowMs, (key) => t(key));
+        if (line) loopHud.notice([line], nowMs, 'info');
+        return;
+      }
+      case EventType.Payout:
+        summary.addPayout(event);
+        loopHud.notice(payoutMessages(event), nowMs, 'good');
+        // Nach der Extraction steht das Menü: Der Kontostand dort soll stimmen.
+        if (menu.visible) void menu.refresh();
+        return;
+      case EventType.LootLost:
+        summary.addLoss(event);
+        loopHud.notice(
+          lootLostMessages(event),
+          nowMs,
+          event.reason === LootLostReason.Dropped ? 'info' : 'bad',
+        );
+        return;
+      case EventType.Booking: {
+        if (event.op === BookingOp.Take && event.code !== BookingCode.Pending) pendingTake = null;
+        const line = bookingMessage(event);
+        if (!line) return;
+        const tone =
+          event.code === BookingCode.Rejected
+            ? 'bad'
+            : event.code === BookingCode.Booked
+              ? 'good'
+              : 'info';
+        loopHud.notice([line], nowMs, tone);
+        return;
+      }
+      default:
+        return;
+    }
+  };
+
+  // Punktetafel: Tab halten. Fest auf Tab, wie in den meisten Spielen (nicht in den Belegungen).
+  window.addEventListener('keydown', (event) => {
+    if (event.code !== 'Tab' || client?.status !== 'playing' || panel.open || menu.visible) return;
+    event.preventDefault();
+    scoreboard = true;
+  });
+  window.addEventListener('keyup', (event) => {
+    if (event.code === 'Tab') scoreboard = false;
+  });
+  window.addEventListener('blur', () => {
+    scoreboard = false;
+  });
 
   const sink: WorldEventSink = {
     sound: (event, nowMs) => {
@@ -408,27 +593,18 @@ async function boot(): Promise<void> {
     });
 
   let busy = false;
-  const connect = async (side: Side): Promise<void> => {
-    if (busy) return;
-    busy = true;
-    client?.close();
-    client = null;
-    showStatus(msg('ui.loggingIn'));
+  const connect = (ticket: string, side: Side): void => {
+    showStatus(msg('ui.connecting'));
+    let reachedGame = false;
     try {
-      // Tickets gelten nur einmal und nur kurz: vor jedem Verbindungsaufbau ein frisches holen.
-      const { ticket, discord } = await login(side);
-      // Nicht abwarten: Das Ticket läuft, und die Antwort ändert nur Sprache und Ausrichtung.
-      if (discord) void useDiscord(discord);
-      showStatus(msg('ui.connecting'));
-      let reachedGame = false;
       const created: GameClient = new GameClient({
         socket: new WebSocket(webSocketUrl()),
         ticket,
         world,
         // Ab hier steht das Gerät für diese Sitzung fest, auch nach einem Neuverbinden.
         device: tracker.decide(),
-        onEvent: combat.events.push,
-        onActionResult: (_requestId, code) => combat.onActionResult(code, performance.now()),
+        onEvent,
+        onActionResult,
         onStatus: (status) => {
           if (status !== 'playing') return;
           reachedGame = true;
@@ -446,25 +622,68 @@ async function boot(): Promise<void> {
           steps.clear();
           firedAt.clear();
           containerList.hide();
+          loopEvents.clear();
+          loopHud.reset();
+          incidents.reset();
+          outfits.reset();
+          pendingTake = null;
+          outfitRequest = null;
+          lastActivity = { activity: Activity.None, left: 0 };
           view.setEnv(created.env);
           controls.reset(yawToRadians(created.spawnYaw));
           const ownSide = sideOf(created.faction);
           if (ownSide) controls.state.setSlotCount(LOADOUTS[ownSide].length);
           rig.reset();
+          menu.hide();
           hideOverlay();
         },
         onClose: (cause) => {
           const message = closeMessage(cause, reachedGame);
           if (message === null) return;
-          // Maus freigeben, sonst lässt sich "Neu verbinden" nicht anklicken.
+          // Maus freigeben, sonst lässt sich im Menü oder auf "Neu verbinden" nichts anklicken.
           if (document.pointerLockElement) document.exitPointerLock();
-          showError(message, () => void connect(side));
+          if (cause.kind === 'kicked' && ROUND_KICKS.has(cause.reason)) {
+            // Ende der Runde (oder kein Platz darin): Bilanz und Menü zwischen den Einsätzen.
+            const lines = [message];
+            if (!summary.empty) lines.push(msg('round.summary'), ...summary.lines());
+            summary.reset();
+            hideOverlay();
+            menu.show({ kind: 'lobby', lines });
+            return;
+          }
+          showError(message, () => void play(side));
         },
       });
       client = created;
     } catch (error) {
       const message = error instanceof UserError ? error.text : msg('error.connectFailed');
-      showError(message, () => void connect(side));
+      showError(message, () => void play(side));
+    }
+  };
+
+  /**
+   * Einstieg auf einer Seite: frisches Ticket über POST /api/join (es gilt nur einmal und nur
+   * kurz), dann die Verbindung. Ob der Beitritt wirklich klappt, entscheidet der Shard.
+   */
+  const play = async (side: Side): Promise<void> => {
+    if (busy) return;
+    busy = true;
+    client?.close();
+    client = null;
+    showStatus(msg('ui.connecting'));
+    try {
+      const joined = await api.join(side);
+      if (joined.ok) {
+        connect(joined.value, side);
+        return;
+      }
+      if (joined.error === 'network' || joined.error === 'unauthorized') {
+        showError(msg(apiErrorKey(joined.error)), () => void play(side));
+        return;
+      }
+      // Runde geschlossen, andere Seite gesperrt: Das Menü erklärt es und bleibt offen.
+      hideOverlay();
+      menu.show({ kind: 'lobby', lines: [msg(apiErrorKey(joined.error))] });
     } finally {
       busy = false;
     }
@@ -479,6 +698,10 @@ async function boot(): Promise<void> {
     controls.update(now);
     const active = client;
     active?.update(now, sampleInput);
+    // Wünsche aus dem Crime-Loop (Tasten Q, G, T) und Ereignisse: in jedem Frame abholen.
+    const loopRequests = controls.state.takeLoopRequests();
+    for (const { event } of loopEvents.drain()) handleLoopEvent(event, now);
+    let loopFrame: LoopFrame | null = null;
 
     let frame: HudFrame | null = null;
     let senseFrame: SenseFrame | null = null;
@@ -492,6 +715,31 @@ async function boot(): Promise<void> {
       const faction = active.faction ?? Faction.Crew;
       const side = sideOf(faction);
       ownFeet = local;
+
+      // Nach der Extraction: Menü mit Countdown bis zum Wiedereinstieg (dieselbe Verbindung).
+      if (status === PlayerStatus.Extracted) {
+        const seconds = statusSeconds(self?.statusTicks ?? 0);
+        if (!menu.visible) {
+          if (document.pointerLockElement) {
+            releasingForDowned = true;
+            document.exitPointerLock();
+          }
+          menu.show({ kind: 'extracted', seconds });
+        } else {
+          menu.setMode({ kind: 'extracted', seconds });
+        }
+      } else if (menu.visible && menu.kind === 'extracted') {
+        menu.hide();
+      }
+
+      // Kleidungswechsel: Endet die Aktivität ohne Restzeit, ist er durch (der Server nennt die
+      // eigene Kleidung nicht im eigenen Zustand).
+      const activityNow = self?.activity ?? Activity.None;
+      if (lastActivity.activity === Activity.Outfit && activityNow !== Activity.Outfit) {
+        if (lastActivity.left <= 2) outfits.finished();
+        else outfits.cancelled();
+      }
+      lastActivity = { activity: activityNow, left: self?.activityLeft ?? 0 };
 
       // Versteck: Die Phase meldet der Server. Der Client stellt nur seine Kamera darauf ein.
       const phase = self?.hidePhase ?? HidePhase.None;
@@ -565,11 +813,19 @@ async function boot(): Promise<void> {
             records,
             remotes,
             nameOf: (id) => active.getName(id),
+            side,
+            gear: { charges: self?.charges ?? 0, prybar },
           });
         }
       }
       target = found && described ? found.id : 0;
       shownHint = described;
+
+      // Extraction: In der Zone eines gemeldeten Punkts startet "interagieren" ohne Ziel sie.
+      extractAt = alive && phase === HidePhase.None ? extractCandidate(self, local) : null;
+      const interactHeld = controls.state.interactHeld;
+      if (interactHeld && !wasInteractHeld && target === 0 && extractAt) startExtract();
+      wasInteractHeld = interactHeld;
 
       clock.update(self, records, now);
       const activity = clock.view(now);
@@ -646,6 +902,8 @@ async function boot(): Promise<void> {
         doorClosed: (id) => world.isOccluderActive(id),
         records,
         recentlyFired: (id) => now - (firedAt.get(id) ?? -Infinity) < MUZZLE_LIT_MS,
+        nowMs: now,
+        zones: extractMarks(self?.extract),
       };
       view.update(
         {
@@ -674,10 +932,14 @@ async function boot(): Promise<void> {
         worldView,
       );
 
-      // Liste des Inhalts: nur für Container, die dieser Spieler selbst geöffnet hat.
+      // Liste des Inhalts: nur für Container und Delikt-Ziele, die dieser Spieler selbst
+      // geöffnet hat (den Inhalt schickt der Server nur dann).
       let listed = 0;
       if (alive && phase === HidePhase.None) {
-        if (found?.kind === 'container' && active.getContents(found.id)) {
+        if (
+          (found?.kind === 'container' || found?.kind === 'crimeTarget') &&
+          active.getContents(found.id)
+        ) {
           listed = found.id;
         } else if (
           opened &&
@@ -689,13 +951,47 @@ async function boot(): Promise<void> {
         }
       }
       const listedRecord = listed === 0 ? undefined : records.get(listed);
-      const listedItems = listed === 0 ? undefined : active.getContents(listed);
+      listedItems = listed === 0 ? undefined : active.getContents(listed);
+      if (pendingTake && (now > pendingTake.untilMs || listedItems?.[pendingTake.slot] === 0)) {
+        pendingTake = null;
+      }
+      const listState = {
+        canTake: side === 'crew' && alive && phase === HidePhase.None,
+        pendingSlot: pendingTake?.object === listed ? pendingTake.slot : null,
+      };
+      listedObject = 0;
       if (listedRecord?.kind === ObjectKind.Container && listedItems) {
         const type = listedRecord.containerType;
         const kind = Object.hasOwn(CONTAINER_KINDS, type) ? CONTAINER_KINDS[type] : undefined;
-        containerList.show(listed, msg(kind?.nameKey ?? 'container.crate'), listedItems);
+        containerList.show(listed, msg(kind?.nameKey ?? 'container.crate'), listedItems, listState);
+        listedObject = listed;
+      } else if (listedRecord?.kind === ObjectKind.CrimeTarget && listedItems) {
+        const type = listedRecord.targetType;
+        const def = Object.hasOwn(CRIME_TARGET_TYPES, type) ? CRIME_TARGET_TYPES[type] : undefined;
+        containerList.show(
+          listed,
+          msg(def?.nameKey ?? 'crime.targetKiosk'),
+          listedItems,
+          listState,
+        );
+        listedObject = listed;
       } else {
         containerList.hide();
+      }
+
+      // Tasten des Crime-Loops: Q nimmt das nächste Stück der offenen Liste, G legt ab, T wechselt
+      // die Kleidung. Alles nur Wünsche an den Server.
+      for (const request of loopRequests) {
+        if (request === 'take') {
+          const slot = takeableSlots(listedItems)[0];
+          if (listedObject !== 0 && slot !== undefined && listState.canTake) {
+            requestTake(listedObject, slot);
+          }
+        } else if (request === 'dropLoot') {
+          requestDrop();
+        } else {
+          requestOutfit();
+        }
       }
 
       // Teammitglieder: als Marker, wenn sie nicht ohnehin mit Namensschild im Bild stehen.
@@ -775,6 +1071,39 @@ async function boot(): Promise<void> {
         available: leaving || described !== null,
         progress: activity && activity.activity !== Activity.LeaveHide ? activity.progress : null,
       };
+
+      const dropCode = settings.current.bindings.dropLoot[0];
+      const teamNames: string[] = ownName ? [ownName] : [];
+      for (const slot of active.getTeamMarkers().keys()) {
+        const name = active.getName(slot);
+        if (name && !teamNames.includes(name)) teamNames.push(name);
+      }
+      for (const entity of remotes) {
+        if (!isTeamSlot(entity.id)) continue;
+        const name = active.getName(entity.id);
+        if (name && !teamNames.includes(name)) teamNames.push(name);
+      }
+      loopFrame = {
+        nowMs: now,
+        round: active.round,
+        ticksLeft: active.roundTicksLeft,
+        self,
+        side,
+        feet: local,
+        camera: viewCamera,
+        fovY: view.fovY,
+        aspect,
+        extractAt: idle ? extractAt : null,
+        canDrop: canDropLoot(self),
+        keys: {
+          interact: keyLabel,
+          drop: touch.visible || dropCode === undefined ? null : codeLabel(dropCode),
+        },
+        scoreboard,
+        team: teamNames,
+        incident: incidents.view(now),
+        touch: touch.visible,
+      };
     } else {
       pose = null;
       target = 0;
@@ -785,7 +1114,10 @@ async function boot(): Promise<void> {
       view.update(null, null, [], null, null);
       combat.idle();
       containerList.hide();
+      extractAt = null;
+      wasInteractHeld = false;
     }
+    loopHud.update(loopFrame);
     sense.update(senseFrame);
     touch.setInteract(touchInteract);
     view.effects.update(now);
@@ -796,6 +1128,7 @@ async function boot(): Promise<void> {
       !controls.pointerLocked &&
       !touch.visible &&
       !panel.open &&
+      !menu.visible &&
       !downed;
     if (hint.hidden === showHint) hint.hidden = !showHint;
     touch.render();
@@ -841,13 +1174,37 @@ async function boot(): Promise<void> {
         tones: { ...audio.counts },
         ...view.counts,
       }),
+      getLoop: () => ({ ...loopHud.visible, menu: menu.debug }),
+      take: (slot) => requestTake(containerList.objectId, slot),
+      dropLoot: requestDrop,
+      extract: (point) => client?.extract(point) ?? null,
+      changeOutfit: requestOutfit,
+      play: (side) => play(side),
+      reenter,
+      sellAll: () => menu.sellAll(),
     };
   }
 
-  // Seitenwahl vor dem Verbinden. Die Wahl geht in die Anmeldung und von dort ins Ticket. Das
-  // Gelände ist dahinter schon zu sehen.
-  const side: Side = devSideFromUrl() ?? (await askSide());
-  await connect(side);
+  // Anmeldung, dann das Menü mit der Seitenwahl. Die Wahl geht mit /api/join ins Ticket. Das
+  // Gelände ist dahinter schon zu sehen. "?side=" in Entwicklungs-Builds startet sofort.
+  const start = async (): Promise<void> => {
+    showStatus(msg('ui.loggingIn'));
+    try {
+      api.setSession(await freshSession());
+    } catch (error) {
+      const message = error instanceof UserError ? error.text : msg('error.connectFailed');
+      showError(message, () => void start());
+      return;
+    }
+    const devSide = devSideFromUrl();
+    if (devSide) {
+      await play(devSide);
+      return;
+    }
+    hideOverlay();
+    menu.show({ kind: 'lobby', lines: [] });
+  };
+  await start();
 }
 
 void boot();

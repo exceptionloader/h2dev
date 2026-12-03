@@ -20,7 +20,7 @@ import {
   type MovementApi,
   type Player,
   type SoundSystem,
-  type WantedSystem,
+  type HeatSystem,
 } from '../src/index';
 import { createHarness, type FakeConnection, type Harness, type HarnessOptions } from './helpers';
 
@@ -295,7 +295,7 @@ describe('Versteckt und beim Verlassen: keine Wirkung (Prompt 8.2, 8.4 Regel 1)'
     const a = join('a');
     const cop = join('c', 'police');
     place(cop, -4, 20);
-    h.system<WantedSystem>('wanted').setHeat(a.player, 3);
+    h.system<HeatSystem>('heat').setHeat(a.player, 3);
     enter(a, CRATE);
     const interact = h.system<InteractSystem>('interact');
     expect(interact.canAct(a.player)).toBe(false);
@@ -381,7 +381,7 @@ describe('Versteckt und beim Verlassen: keine Wirkung (Prompt 8.2, 8.4 Regel 1)'
     await setup();
     const a = join('a');
     const cop = join('c', 'police');
-    h.system<WantedSystem>('wanted').setHeat(a.player, 5);
+    h.system<HeatSystem>('heat').setHeat(a.player, 5);
     enter(a, CRATE);
     life.breakProtection(a.player);
     // Der Polizist steht vor der Kiste und zielt auf die Brust der Figur darin.

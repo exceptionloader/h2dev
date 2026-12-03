@@ -14,6 +14,7 @@
 import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import type { LevelDef } from '@heatrush/content';
+import { isLoopContent } from '../content/loop.server';
 import type { ServerLevelDef } from '../content/types';
 import { OpenPvs, PVS_CELL_SIZE, levelBounds, type Pvs } from './types';
 
@@ -48,11 +49,15 @@ export class PvsFormatError extends Error {
   }
 }
 
-/** IDs aller Objekte, die einen Datensatz im Snapshot haben können: Türen und Container. */
+/**
+ * IDs aller festen Objekte, die einen Datensatz im Snapshot haben können: Türen, Container und
+ * seit M4 die Delikt-Ziele. Ohne sie löste interest Kasse und Geldautomat mit PVS=off nie auf.
+ */
 export function recordObjectIds(level: LevelDef, content: ServerLevelDef): number[] {
   return [
     ...(level.doors ?? []).map((door) => door.id),
     ...content.containers.map((container) => container.id),
+    ...(isLoopContent(content) ? content.crimeTargets.map((target) => target.id) : []),
   ];
 }
 
@@ -167,6 +172,12 @@ export function pvsLevelHash(level: LevelDef, content: ServerLevelDef): Uint8Arr
       door.rotation ?? null,
     ]),
     containers: content.containers.map((container) => [container.id, container.position]),
+    // Delikt-Ziele stehen in den Objektlisten der Zellen (recordObjectIds). Eine Tabelle, die ohne
+    // sie gebacken wurde, muss beim Laden scheitern, sonst lösen Aufbrechen und Take nie auf. Nur
+    // für Inhalte mit Delikt-Zielen, damit die Tabellen der anderen Level gültig bleiben.
+    ...(isLoopContent(content)
+      ? { crimeTargets: content.crimeTargets.map((target) => [target.id, target.position]) }
+      : {}),
   });
   return new Uint8Array(createHash('sha256').update(canonical, 'utf8').digest());
 }

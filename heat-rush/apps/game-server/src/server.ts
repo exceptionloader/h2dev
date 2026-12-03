@@ -6,12 +6,14 @@ import { MAX_CLIENT_MESSAGE_BYTES, TICK_MS } from '@heatrush/protocol';
 import { SimWorld } from '@heatrush/sim';
 import { WebSocketServer, type RawData, type WebSocket } from 'ws';
 import type { GameServerConfig } from './config';
-import { serverLevelFor } from './content/index';
+import { serverContentFor } from './content/loop.server';
+import type { ShardLedgerQueue } from './ledger/types';
 import { resolveLimits, type LimitOverrides } from './limits';
 import type { Connection } from './net/connection';
 import type { CaptureSink } from './net/interest';
 import { Shard } from './shard';
 import type { CombatSystem } from './systems/combat';
+import type { ShardEnd } from './systems/round';
 import { ConsoleTelemetry, type TelemetrySink } from './telemetry';
 import { WorkerVisibility, createVisibility } from './visibility/backend';
 import { loadPvs } from './visibility/pvs';
@@ -21,7 +23,11 @@ import type { RandomSource } from './world/random';
 /** Senke für Schuss-Datensätze. flush() schreibt Gesammeltes, aufgerufen nach jedem Tick. */
 export type ServerShotSink = ShotSink & { flush?(): void };
 
-export interface GameServerOptions extends GameServerConfig {
+/**
+ * ledger und databaseUrl liest nur main.ts: Es baut daraus die Warteschlange (ledgerQueue). So
+ * brauchen Tests, die den Server direkt starten, keine Angaben zum Ledger.
+ */
+export interface GameServerOptions extends Omit<GameServerConfig, 'ledger' | 'databaseUrl'> {
   telemetry?: TelemetrySink;
   limits?: LimitOverrides;
   /**
@@ -45,11 +51,29 @@ export interface GameServerOptions extends GameServerConfig {
   random?: RandomSource;
   /** false: Der Aufrufer ruft shard.tick() selbst auf (Tests). Standard: true. */
   autoTick?: boolean;
+  /**
+   * Warteschlange zum Ledger (ShardOptions.ledger). main.ts baut sie nach LEDGER. Ohne Angabe
+   * bucht der Shard in einem eigenen MemoryLedger (src/ledger/memory.ts).
+   */
+  ledgerQueue?: ShardLedgerQueue;
+  /**
+   * Lebenszeichen der Runde an die Datenbank (heartbeat aus packages/ledger), alle
+   * limits.round.heartbeatMs, außerhalb der Ticks und nie zwei gleichzeitig. "aborted" bricht die
+   * Runde ab (docs/design/M4.md 4.2). Ein Fehler zählt nicht: Die Datenbank bricht die Runde
+   * selbst ab, wenn das Lebenszeichen zu lange ausbleibt (5.5).
+   */
+  heartbeat?: () => Promise<'ok' | 'aborted'>;
 }
 
 export interface GameServer {
   readonly port: number;
   readonly shard: Shard;
+  /**
+   * Erfüllt, sobald der Shard alle getrennt hat, weil die Runde endete oder abbrach. main.ts
+   * beendet den Prozess dann mit end.code. Nur mit autoTick: Sonst prüft der Aufrufer
+   * shard.finished() selbst.
+   */
+  readonly finished: Promise<ShardEnd>;
   close(): Promise<void>;
 }
 
@@ -216,7 +240,7 @@ export async function startGameServer(options: GameServerOptions): Promise<GameS
   const world = await SimWorld.create(level);
   const telemetry = options.telemetry ?? new ConsoleTelemetry();
   const limits = resolveLimits(options.limits);
-  const content = serverLevelFor(level.id, level.killY);
+  const content = serverContentFor(level.id, level.killY);
   // Wirft, wenn die Datei fehlt oder nicht zum Level passt: Der Server startet dann nicht.
   let pvs: Pvs;
   try {
@@ -263,6 +287,7 @@ export async function startGameServer(options: GameServerOptions): Promise<GameS
     ...(options.capture ? { capture: options.capture } : {}),
     ...(options.env ? { env: options.env } : {}),
     ...(options.random ? { random: options.random } : {}),
+    ...(options.ledgerQueue ? { ledger: options.ledgerQueue } : {}),
   });
   const shots = options.shots;
   if (shots) shard.world.system<CombatSystem>('combat').setShotSink(shots);
@@ -317,15 +342,28 @@ export async function startGameServer(options: GameServerOptions): Promise<GameS
     });
   });
 
+  let resolveFinished: (end: ShardEnd) => void = () => {};
+  const finished = new Promise<ShardEnd>((resolve) => {
+    resolveFinished = resolve;
+  });
+  let finishedReported = false;
+
   if (options.autoTick !== false) {
     tickLoop = startTickLoop({
       tick: () => {
         shard.tick();
-        // Nach dem Tick, nicht darin: Schreiben darf die Simulation nie aufhalten.
+        // Nach dem Tick, nicht darin: Buchungen und Schreiben dürfen die Simulation nie
+        // aufhalten. Die Antworten des Ledgers kommen im nächsten Tick in Schritt 0 an.
+        shard.pumpLedger();
         shots?.flush?.();
         // Zähler des Shards (Sichtbarkeit, Snapshots, Wächter) als eine verdichtete Zeile.
         if (shard.currentTick % limits.statsIntervalTicks === 0) {
           telemetry.emit({ type: 'stats', ...shard.drainStats() });
+        }
+        const end = shard.finished();
+        if (end && !finishedReported) {
+          finishedReported = true;
+          resolveFinished(end);
         }
       },
       onSlowTick: (durationMs) =>
@@ -335,10 +373,34 @@ export async function startGameServer(options: GameServerOptions): Promise<GameS
     });
   }
 
+  // Lebenszeichen außerhalb der Ticks. Die Antwort setzt nur ein Merkmal, die Runde bricht im
+  // nächsten Tick ab (Shard.abortRound).
+  const heartbeat = options.heartbeat;
+  let heartbeatBusy = false;
+  const heartbeatTimer = heartbeat
+    ? setInterval(() => {
+        if (heartbeatBusy) return;
+        heartbeatBusy = true;
+        heartbeat().then(
+          (state) => {
+            heartbeatBusy = false;
+            if (state === 'aborted') shard.abortRound();
+          },
+          () => {
+            // Protokolliert der Aufrufer (main.ts). Beim nächsten Intervall neu versuchen.
+            heartbeatBusy = false;
+          },
+        );
+      }, limits.round.heartbeatMs)
+    : undefined;
+  heartbeatTimer?.unref();
+
   return {
     port: (http.address() as AddressInfo).port,
     shard,
+    finished,
     async close(): Promise<void> {
+      if (heartbeatTimer) clearInterval(heartbeatTimer);
       tickLoop?.stop();
       shard.shutdown();
       shots?.flush?.();

@@ -2,8 +2,8 @@
 /**
  * CI-Prüfung: Im ausgelieferten Client-Bundle darf kein serverseitiger Code stehen.
  * Sucht in apps/client/dist nach Merkmalen, die nur in Server-Paketen vorkommen
- * (Sitzungs-Geheimnis, Anti-Cheat-Grenzwerte, Entwickler-Login, Sichtbarkeits-Tabellen und
- * Server-Daten der Level) und nach Source-Maps.
+ * (Sitzungs-Geheimnis, Anti-Cheat-Grenzwerte, Entwickler-Login, Sichtbarkeits-Tabellen,
+ * Server-Daten der Level, seit M4 Ledger und Crime-Loop) und nach Source-Maps.
  */
 import { Buffer } from 'node:buffer';
 import { readFileSync, readdirSync, statSync } from 'node:fs';
@@ -39,6 +39,14 @@ const FORBIDDEN = [
   // apps/game-server/src/content (Beute-Tabellen und Container der Level)
   'LOOT_TABLES',
   'pvsLayers',
+  // M4: packages/ledger (Tabellen, Rollen und Formeln der Buchführung) und die Server-Daten des
+  // Crime-Loops (src/content/loop.server.ts: Alarm, Nachfüllzeit, Lage der Extraction-Punkte)
+  'factor_bp',
+  'city_round',
+  'hr_shard',
+  'restockTick',
+  'silentAlarmPct',
+  'LOOP_SERVER',
 ];
 
 /** Dateien, die gar nicht im Bundle liegen dürfen: gebackene Sichtbarkeits-Tabellen, Mitschnitte. */

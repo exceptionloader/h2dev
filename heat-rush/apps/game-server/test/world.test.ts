@@ -113,8 +113,13 @@ describe('Welt und Systeme', () => {
     expect(h.system('lifecycle')).toBeInstanceOf(LifecycleSystem);
     expect(h.world.systems.map((system) => system.name)).toEqual([
       'movement',
+      // Seit M4: round vor allen Spielsystemen, damit sie im selben Tick die neue Phase sehen.
+      'round',
       'lifecycle',
-      'wanted',
+      // Seit M4 heißt wanted heat.
+      'heat',
+      'cameras',
+      'engagement',
       'combat',
       'arrest',
       // Seit M3. interest steht am Ende und hat keinen eigenen Tick: net ruft update().
@@ -122,6 +127,12 @@ describe('Welt und Systeme', () => {
       'interact',
       'hide',
       'objects',
+      // Seit M4: der Crime-Loop.
+      'crime',
+      'loot',
+      'extraction',
+      'dispatch',
+      'bounty',
       'sound',
       'interest',
       'probe',

@@ -34,7 +34,7 @@ import {
   type MovementApi,
   type Player,
   type SoundSystem,
-  type WantedSystem,
+  type HeatSystem,
 } from '../src/index';
 import { createHarness, type FakeConnection, type Harness, type HarnessOptions } from './helpers';
 
@@ -48,7 +48,7 @@ interface Actor {
 let h: Harness;
 let actors: Actor[] = [];
 let life: LifecycleSystem;
-let wanted: WantedSystem;
+let wanted: HeatSystem;
 let interact: InteractSystem;
 
 /** Graybox-Gelände. Ohne Angabe sieht jeder jeden, einzelne Tests schreiben die Sicht vor. */
@@ -56,7 +56,7 @@ async function setup(options: HarnessOptions = {}): Promise<void> {
   h = await createHarness({ visible: () => true, ...options });
   actors = [];
   life = h.system<LifecycleSystem>('lifecycle');
-  wanted = h.system<WantedSystem>('wanted');
+  wanted = h.system<HeatSystem>('heat');
   interact = h.system<InteractSystem>('interact');
 }
 
@@ -318,7 +318,7 @@ describe('combat: wer wirkt, muss sichtbar sein (Prompt 8.4 Regel 1)', () => {
     h = await createHarness({ level: FOGTEST_LEVEL, visible: () => true });
     actors = [];
     life = h.system<LifecycleSystem>('lifecycle');
-    wanted = h.system<WantedSystem>('wanted');
+    wanted = h.system<HeatSystem>('heat');
     const cop = join('c', 'police');
     const robber = join('r', 'crew');
     const axis = FOGTEST_MARKS.axis;

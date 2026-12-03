@@ -18,6 +18,7 @@ import type { FogLimits } from '../limits';
 import { BoxOccluders } from './occluders';
 import { VIS_MASK_ROW_BYTES, isCoordinate } from './pvs-mask';
 import { VIS_OCCLUDER_BYTES, VIS_SLOTS, VisBit, VisFlag, type VisFrame } from './types';
+import { WorldTargetFlag } from './world-targets';
 
 /** Blickpunkte eines Betrachters (4.2, Tabelle). Die ersten drei gelten auch für ferne Ziele. */
 export const Viewpoint = {
@@ -83,7 +84,13 @@ const DISTANCE_BUCKETS = 256;
 /** Zwei Klassen von Kandidaten (schon einmal offen geblieben, neu) mit je allen Stufen. */
 const ORDER_BUCKETS = 2 * DISTANCE_BUCKETS;
 
-const KNOWN_FLAGS = VisFlag.Target | VisFlag.Viewer | VisFlag.Aiming | VisFlag.Hidden;
+const KNOWN_FLAGS =
+  VisFlag.Target |
+  VisFlag.Viewer |
+  VisFlag.Aiming |
+  VisFlag.Hidden |
+  WorldTargetFlag.World |
+  WorldTargetFlag.Sky;
 
 // Reihenfolge der Strahlen eines Paars. Ein Strahl hat die Nummer Blickpunkt × 5 + Zielpunkt.
 // Zuerst die drei vom Kopf zu unverschobenen Punkten (sie entscheiden über VisBit.Los und
@@ -1079,6 +1086,13 @@ export class VisibilityPass {
     // Beweise ohne Strahl (BoxOccluders): hint ist der feste Quader, der dieses Paar zuletzt
     // verdeckt hat. sealed und tried sind Bitmasken über die Blickpunkte.
     const proofs = this.proofs && !hideSpot;
+    // Welt-Ziele (4.11) haben einen einzigen Zielpunkt genau an ihrer Position. Die Beweise für
+    // ganze Figuren (sealedBy, sealerFrom) rechnen mit dem Bereich einer Figur ab Fußhöhe und
+    // gelten dafür nicht. Die Beweise für einzelne Strecken (blocks, free) gelten weiter.
+    const targetFlags = this.flags[target]!;
+    const world = (targetFlags & WorldTargetFlag.World) !== 0;
+    const sky = (targetFlags & WorldTargetFlag.Sky) !== 0;
+    const seals = proofs && !world;
     let hint = proofs ? this.pairBlocker[pair]! - 1 : -1;
     let hint2 = proofs ? this.pairBlocker2[pair]! - 1 : -1;
     // Wo die Suche zuletzt erfolglos war, wird eine Weile nicht gesucht: Die Wände stehen fest,
@@ -1093,7 +1107,7 @@ export class VisibilityPass {
     let free = -1;
     let open = false;
     let position = this.candPosition[index]!;
-    if (position === 0 && hint >= 0 && !lookOnly) {
+    if (position === 0 && hint >= 0 && !lookOnly && seals) {
       // Derselbe Quader wie beim letzten Mal: Trennt er noch immer alle Blickpunkte vom ganzen
       // Ziel, ist das Paar verdeckt, ohne dass ein einziger Strahl gerechnet wird.
       this.pairRegions(viewer, target);
@@ -1104,7 +1118,7 @@ export class VisibilityPass {
     }
     for (; position < SEQUENCE_END; position++) {
       let ray: number;
-      if (position === LOS_RAYS && proofs && !lookOnly) {
+      if (position === LOS_RAYS && seals && !lookOnly) {
         // Die Strahlen vom Kopf sind blockiert. Bevor die übrigen 32 einzeln drankommen: Steht
         // eine einzige Wand ganz zwischen allen Blickpunkten und allen Zielpunkten, ist das
         // Paar verdeckt, und zwar bewiesen für jeden der Strahlen auf einmal.
@@ -1141,6 +1155,12 @@ export class VisibilityPass {
       // Von diesem Blickpunkt aus ist das ganze Ziel schon als verdeckt bewiesen.
       if ((sealed & bit) !== 0) continue;
       const point = ray - viewpoint * TARGET_POINTS;
+      if (world) {
+        if (point !== TargetPoint.Feet) continue;
+        // Den Hubschrauber sieht man vom Kopf und über die Deckung hinweg (a und d), nicht über
+        // die Schulter-Kamera oder von der Seite: Sonst verriete er Wege um jedes Dach herum.
+        if (sky && viewpoint !== Viewpoint.Head && viewpoint !== Viewpoint.Above) continue;
+      }
       if (lookOnly && viewpoint !== Viewpoint.Camera) continue;
       if (viewpoint >= FAR_VIEWPOINTS && !near) continue;
       if (viewpoint !== Viewpoint.Head) {
@@ -1159,7 +1179,7 @@ export class VisibilityPass {
       // Verdeckt ein einziger Quader von hier aus das ganze Ziel, sind alle fünf Strahlen dieses
       // Blickpunkts erledigt. Zuerst derselbe wie zuletzt, sonst wird einer gesucht.
       // Nicht für den Blickpunkt des zuletzt freien Strahls: Der ist sehr wahrscheinlich noch frei.
-      if (proofs && (tried & bit) === 0 && ray !== last) {
+      if (seals && (tried & bit) === 0 && ray !== last) {
         tried |= bit;
         const found = this.sealerFrom(hint, hint2, ox, oy, oz, target, (hard & bit) === 0);
         if (found >= 0) {
@@ -1182,7 +1202,8 @@ export class VisibilityPass {
       } else if (point === TargetPoint.Chest) {
         py = ty + CHEST_HEIGHT;
       } else if (point === TargetPoint.Feet) {
-        py = ty + FEET_HEIGHT;
+        // Ein Welt-Ziel steht genau an seiner Position (Tasche 0,25 m über dem Boden).
+        py = world ? ty : ty + FEET_HEIGHT;
       } else {
         if (!this.sidesReady) {
           if (!this.ensureSides(target, viewer)) {

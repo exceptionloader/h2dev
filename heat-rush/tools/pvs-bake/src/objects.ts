@@ -1,7 +1,10 @@
 import type { LevelDef } from '@heatrush/content';
-import type { PvsGrid, ServerLevelDef } from './server';
+import { isLoopContent, type PvsGrid, type ServerLevelDef } from './server';
 
-/** Ein Objekt mit Datensatz im Snapshot (Tür, Container) und die Punkte, an denen der Bake es prüft. */
+/**
+ * Ein Objekt mit Datensatz im Snapshot (Tür, Container, Delikt-Ziel) und die Punkte, an denen der
+ * Bake es prüft.
+ */
 export interface BakeObject {
   id: number;
   /** Spalte und Reihe des Rasters, in der die Mitte liegt. */
@@ -16,6 +19,14 @@ const CORNER_SCALE = 0.85;
 /** Container haben in den Server-Daten keine Größe. Geprüft wird ein Würfel mit dieser halben Kante. */
 // TODO(HR) M5: echte Maße der Container, sobald die Level-Daten der Stadt sie liefern.
 const CONTAINER_HALF = 0.25;
+/**
+ * Halbe Kante des Würfels um ein Delikt-Ziel. Klein reicht: Die Mitte ist der Zielpunkt selbst
+ * (knapp über der Theke, vor der Front des Geldautomaten), und auf genau diesen Punkt prüft
+ * interact Reichweite und Sicht beim Aufbrechen und Nehmen. Wer handeln kann, sieht ihn. Die Ecken
+ * machen die Liste nur großzügiger, etwa für einen Blick über die Thekenkante. Ecken in der Theke
+ * verwirft der Bake.
+ */
+const CRIME_TARGET_HALF = 0.25;
 
 function cornerPoints(
   center: readonly [number, number, number],
@@ -52,7 +63,12 @@ function cornerPoints(
   return points;
 }
 
-/** Alle Türen und Container eines Levels in der Reihenfolge von recordObjectIds(). */
+/**
+ * Alle Türen, Container und Delikt-Ziele eines Levels in der Reihenfolge von recordObjectIds()
+ * (apps/game-server/src/visibility/pvs.ts). interest löst ein Objekt nur auf, wenn es in der
+ * Objektliste der Zelle des Betrachters steht: Fehlt ein Delikt-Ziel hier, geht an ihm mit
+ * gebackener Tabelle weder Aufbrechen noch Take.
+ */
 export function bakeObjects(level: LevelDef, content: ServerLevelDef, grid: PvsGrid): BakeObject[] {
   const columnOf = (x: number): number =>
     Math.min(grid.columns - 1, Math.max(0, Math.floor((x - grid.originX) / grid.cellSize)));
@@ -79,6 +95,20 @@ export function bakeObjects(level: LevelDef, content: ServerLevelDef, grid: PvsG
       row: rowOf(container.position[2]),
       points: cornerPoints(container.position, [CONTAINER_HALF, CONTAINER_HALF, CONTAINER_HALF]),
     });
+  }
+  if (isLoopContent(content)) {
+    for (const target of content.crimeTargets) {
+      objects.push({
+        id: target.id,
+        column: columnOf(target.position[0]),
+        row: rowOf(target.position[2]),
+        points: cornerPoints(target.position, [
+          CRIME_TARGET_HALF,
+          CRIME_TARGET_HALF,
+          CRIME_TARGET_HALF,
+        ]),
+      });
+    }
   }
   return objects;
 }

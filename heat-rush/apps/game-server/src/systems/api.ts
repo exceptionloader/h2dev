@@ -1,19 +1,24 @@
 /**
- * Schnittstellen aller Systeme, die mit M3 dazukommen oder sich ändern (docs/design/M3.md 4).
- * Systeme sprechen einander nur über diese Schnittstellen an:
- * world.system<InterestSystem>('interest'). So lässt sich jedes System einzeln bauen und testen.
+ * Schnittstellen aller Systeme, die mit M3 und M4 dazukommen oder sich ändern
+ * (docs/design/M3.md 4, docs/design/M4.md 4). Systeme sprechen einander nur über diese
+ * Schnittstellen an: world.system<InterestSystem>('interest'). So lässt sich jedes System
+ * einzeln bauen und testen.
  */
-import type { DoorDef, HideSpotDef } from '@heatrush/content';
+import type { DoorDef, HideSpotDef, Side } from '@heatrush/content';
 import type {
   Activity,
   CharacterState,
+  CrimeKind,
   Env,
   HidePhase,
+  LootLostReason,
   ObjectState,
   PlayerStatus,
+  RoundPhase,
   SoundKind,
 } from '@heatrush/protocol';
 import type { Vec3 } from '@heatrush/sim';
+import type { CrimeTargetDef } from '../content/loop.server';
 import type { ContainerDef } from '../content/types';
 import type { InterestView } from '../net/interest';
 import { Player } from '../world/player';
@@ -24,7 +29,10 @@ import type { System } from './system';
 // ---------------------------------------------------------------------------
 
 interface WorldObjectBase {
-  /** Objekt-ID auf der Leitung (Türen ab 0xC000, Verstecke ab 0xD000, Container ab 0xE000). */
+  /**
+   * Objekt-ID auf der Leitung (Türen ab 0xC000, Verstecke ab 0xD000, Container ab 0xE000,
+   * Delikt-Ziele ab 0xF000, Taschen ab 0xF800).
+   */
   readonly id: number;
   /** Zielpunkt für Reichweite und Sichtprüfung einer Interaktion. */
   readonly position: Vec3;
@@ -45,11 +53,37 @@ export interface ContainerObject extends WorldObjectBase {
   readonly def: ContainerDef;
 }
 
-/** Ein Objekt der Welt, mit dem man interagieren kann. Die Liste steht in World.objects. */
-export type WorldObject = DoorObject | HideSpotObject | ContainerObject;
+/** Ein Delikt-Ziel (M4): Kiosk-Kasse, Tankstellen-Kasse oder Geldautomat. Fest im Level. */
+export interface CrimeTargetObject extends WorldObjectBase {
+  readonly kind: 'crimeTarget';
+  readonly def: CrimeTargetDef;
+}
 
-/** Ziel einer Interaktion: eine Figur oder ein Welt-Objekt. */
-export type InteractTarget = Player | WorldObject;
+/**
+ * Eine Tasche oder Kiste am Boden (M4). Entsteht und verschwindet zur Laufzeit, darum steht sie
+ * nicht in World.objects: loot führt sie, interest löst ihre ID nur für Team und Polizei auf.
+ */
+export interface BagObject {
+  readonly kind: 'bag';
+  /** Zufällige ID aus 0xF800..0xFBFF (docs/design/M4.md 2.1). */
+  readonly id: number;
+  /** Zielpunkt am Boden. Eine Tasche bewegt sich nicht. */
+  readonly position: Vec3;
+  /** 1 Tasche, 2 Kiste (lootTier). */
+  readonly tier: 1 | 2;
+}
+
+/**
+ * Ein festes Objekt der Welt, mit dem man interagieren kann. Die Liste steht in World.objects.
+ * Kameras und der Hubschrauber sind keine Ziele: Sie gehören cameras und dispatch.
+ */
+export type WorldObject = DoorObject | HideSpotObject | ContainerObject | CrimeTargetObject;
+
+/** Alles, was ein Client als Ziel nennen kann, außer Figuren. */
+export type TargetObject = WorldObject | BagObject;
+
+/** Ziel einer Interaktion: eine Figur, ein Welt-Objekt oder eine Tasche. */
+export type InteractTarget = Player | TargetObject;
 
 export function isPlayerTarget(target: InteractTarget | undefined): target is Player {
   return target instanceof Player;
@@ -151,13 +185,23 @@ export interface InterestSystem extends System {
   refresh(target: Player): void;
   /** Wächter invisible_damage_total: prüft, ob attacker dem Opfer zuletzt übertragen wurde. */
   auditDamage(attacker: Player, victim: Player): void;
+  /**
+   * Welt-Ziele (M4, docs/design/M4.md 4.11): bewegliche Objekte mit eigener Sichtprüfung
+   * (Taschen, Hubschrauber). Das System, dem das Objekt gehört, meldet es an, bewegt und
+   * entfernt es. Eine ID ist höchstens einmal angemeldet.
+   */
+  addWorldTarget(id: number, position: Vec3): void;
+  moveWorldTarget(id: number, position: Vec3): void;
+  removeWorldTarget(id: number): void;
+  /** Sieht der Betrachter dieses Welt-Ziel gerade? Falsch für unbekannte IDs. */
+  seesObject(viewer: Player, id: number): boolean;
 }
 
 // ---------------------------------------------------------------------------
 // interact (docs/design/M3.md 4.6)
 // ---------------------------------------------------------------------------
 
-export type InteractKind = 'player' | 'door' | 'hideSpot' | 'container';
+export type InteractKind = 'player' | 'door' | 'hideSpot' | 'container' | 'crimeTarget' | 'bag';
 
 /** Warum eine laufende Interaktion endet, ohne abgeschlossen zu sein. */
 export type CancelReason =
@@ -170,6 +214,7 @@ export interface InteractDenied {
   denied: DenyReason;
 }
 
+/** Beschreibt eine Interaktion oder Aktion mit Dauer. */
 export interface InteractStart {
   /** Dauer in Ticks (mindestens 1). Sie zählt nur der Server. */
   ticks: number;
@@ -203,6 +248,22 @@ export interface InteractSystem extends System {
   markEffect(player: Player): void;
   /** Tick der letzten Wirkung, -Infinity, wenn es keine gab. */
   lastEffectTick(player: Player): number;
+  /**
+   * Startet eine Aktion mit Dauer ohne gehaltene Taste (M4: Nehmen, Umziehen). Es gelten alle
+   * Prüfungen aus M3 außer "Taste gehalten": handlungsfähig, keine andere laufende Interaktion,
+   * mit Ziel zusätzlich Ziel übertragen, Reichweite, freie Sicht, höchstens 0,3 m Bewegung.
+   * Schaden, Statuswechsel und eine eigene Wirkung brechen ab. onDone läuft im Tick des Ablaufs,
+   * onCancel bei jedem Abbruch. Liefert null bei Start, sonst den Grund der Ablehnung.
+   */
+  startAction(
+    player: Player,
+    target: TargetObject | null,
+    action: InteractStart,
+    onDone: () => void,
+    onCancel?: (reason: CancelReason) => void,
+  ): DenyReason | null;
+  /** Läuft gerade eine Interaktion oder Aktion? */
+  busy(player: Player): boolean;
 }
 
 // ---------------------------------------------------------------------------
@@ -224,11 +285,24 @@ export interface ObjectsSystem extends System {
   /** Zustand einer Tür oder eines Containers. undefined für eine unbekannte ID. */
   stateOf(id: number): ObjectState | undefined;
   isDoorClosed(id: number): boolean;
+  /**
+   * Inhalt eines geöffneten Containers an diesem Platz (M4, für loot): Gegenstand, 0 für einen
+   * genommenen oder leeren Platz, undefined für unbekannte oder geschlossene Container.
+   */
+  itemAt(id: number, slot: number): number | undefined;
+  /** Nimmt das Stück aus dem Platz (nach dem Commit von mintLoot). Liefert den Gegenstand. */
+  takeFrom(id: number, slot: number): number | undefined;
 }
 
 export interface SoundSystem extends System {
   /** Die Figur macht ein Geräusch. Hörer, denen sie nicht übertragen wird, bekommen ein Sound-Ereignis. */
   noise(source: Player, kind: SoundKind): void;
+  /**
+   * Ein Geräusch an einem Ort ohne Figur (seit M4): Alarm eines Delikt-Ziels (Art 6),
+   * Hubschrauber (Art 7). sourceId ist die Objekt-ID. Höchstens eins pro Sekunde und Ort,
+   * häufigere Aufrufe verfallen; andere Arten gehören zu einer Figur und werden ignoriert.
+   */
+  noiseAt(sourceId: number, position: Vec3, kind: SoundKind): void;
 }
 
 export interface EnvSystem extends System {
@@ -236,4 +310,189 @@ export interface EnvSystem extends System {
   current(): Env;
   /** So weit (Meter) ist diese Figur gerade zu sehen: Wetter, Nacht, Licht, Mündungsfeuer. */
   viewRange(target: Player): number;
+}
+
+// ---------------------------------------------------------------------------
+// M4: Runde, Heat, Kameras, Einsatz, Delikte, Beute, Extraction, Einsatzregeln, Prämien
+// (docs/design/M4.md 4.2 bis 4.10)
+// ---------------------------------------------------------------------------
+
+/** Ergebnis von round.canJoin: Darf dieses Konto mit dieser Seite in die Runde? */
+export type JoinCheck = 'ok' | 'closed' | 'sideLocked';
+
+export interface RoundApi extends System {
+  /** Phase der Runde (RoundPhase: läuft, Schlussphase, beendet, abgebrochen). */
+  phase(): RoundPhase;
+  /** ID der Runde im Ledger (UUID). */
+  roundId(): string;
+  /** Tick, an dem die Runde endet. */
+  endTick(): number;
+  /** Nimmt die Runde gerade neue Konten auf? */
+  joinOpen(): boolean;
+  /**
+   * Darf uid mit side in die Runde? Neue Konten nur bis joinUntilTick. Wer schon dabei war
+   * (Reconnect, Wiedereinstieg), darf immer, aber nur mit seiner ersten Seite (Kapitel 4).
+   */
+  canJoin(uid: string, side: Side): JoinCheck;
+  /** Konto im Ledger, sobald enter gebucht ist. */
+  accountOf(player: Player): number | undefined;
+  /** Wiedereinstieg nach einer Extraction (Respawn im Status Extracted). */
+  reenter(player: Player): boolean;
+  /** Bricht die Runde als Server-Fehler ab (Phase 4, ohne Wertung). */
+  abort(): void;
+}
+
+/** Ursache einer Heat-Erhöhung (Tabelle in docs/design/M4.md 4.3). M5-Ursachen sind schon da. */
+export type HeatCause =
+  | 'kiosk'
+  | 'gasStation'
+  | 'atm'
+  | 'camera'
+  | 'lethalShot'
+  | 'policeHit'
+  | 'policeKo'
+  | 'witness'
+  | 'passenger'
+  | 'ram';
+
+/** Quelle einer Untergrenze für Heat. */
+export type HeatFloorSource = 'reportedLoot';
+
+export interface HeatApi extends System {
+  /** Fahndungsstufe 0 bis MAX_HEAT. */
+  heatOf(player: Player): number;
+  /** Hat in den letzten 30 Sekunden selbst geschossen (wie M2). */
+  shotRecently(player: Player): boolean;
+  /** Erhöht nach der Tabelle in 4.3. Polizisten bekommen keine Heat. */
+  raise(player: Player, cause: HeatCause): void;
+  /** Hebt auf mindestens level (wie M2). Senkt nie. */
+  raiseTo(player: Player, level: number): void;
+  /** Setzt oder löscht (level 0) eine Untergrenze aus dieser Quelle. */
+  setFloor(player: Player, source: HeatFloorSource, level: number): void;
+  /** Die Figur wurde in diesem Tick beobachtet (Kamera, Hubschrauber, Sichtkontakt). */
+  markObserved(player: Player): void;
+  /** Heat 0 ohne Untergrenzen: nach Zelle, Respawn und Extraction (Kapitel 6). */
+  clear(player: Player): void;
+  /** Setzt Heat direkt (Tests, später Admin-Werkzeuge). Polizisten bleiben bei 0. */
+  setHeat(player: Player, level: number): void;
+  /** Schuss des Spielers (combat). */
+  onShot(shooter: Player, lethal: boolean): void;
+  /** Treffer des Schützen auf victim (combat). */
+  onHit(shooter: Player, victim: Player): void;
+}
+
+export interface CamerasApi extends System {
+  /** Hat eine Kamera die Figur bei ihrer letzten Prüfung erfasst? */
+  sees(player: Player): boolean;
+}
+
+/** Erlaubte Quellen für die letzte Sichtung eines Einsatzes (docs/design/M4.md 4.5). */
+export type SightingSource = 'police' | 'camera' | 'helicopter';
+
+export interface DispatchApi extends System {
+  /** Ein Delikt wird gemeldet. pos ist der Ort des Alarms, nie die Position eines Täters. */
+  report(crime: CrimeKind, pos: Vec3, suspects: readonly Player[]): void;
+  /** Ein Täter wurde aus einer erlaubten Quelle gesehen. */
+  sighting(suspect: Player, source: SightingSource): void;
+  /** Ein Täter mit Heat ≥ 1 beginnt eine Extraction an diesem Punkt. */
+  reportExtraction(suspect: Player, point: number): void;
+  /** Heat eines Täters hat sich geändert (heat ruft das). */
+  onHeat(player: Player, level: number): void;
+  /** Ist cop dem Einsatz von suspect zugeteilt? */
+  isAssigned(cop: Player, suspect: Player): boolean;
+  /** Einsatz der Figur (Täter oder Zugeteilter), 0 = keiner. */
+  incidentOf(player: Player): number;
+}
+
+/** Ein Platz eines offenen Delikt-Ziels, wie loot ihn zum Nehmen braucht. */
+export interface CrimeSlot {
+  item: number;
+  category: number;
+  /** Grundwert vor den sinkenden Erträgen (die rechnet die Datenbank). */
+  baseValue: number;
+  /** In 0,1 kg und 0,1 l wie Self.Carry. */
+  weight: number;
+  volume: number;
+  /** Delikt-Eintrag im Ledger, zu dem das Stück gehört. */
+  crimeEventId: number;
+  /** Das Ziel hat Alarm ausgelöst: Das Stück ist gemeldet (Heat-Untergrenze beim Tragen). */
+  reported: boolean;
+}
+
+export interface CrimeApi extends System {
+  /** Das Delikt-Ziel mit dieser Objekt-ID. */
+  targetOf(id: number): CrimeTargetObject | undefined;
+  /**
+   * Reserviert einen belegten Platz eines offenen Ziels für player (loot ruft das bei Ablauf
+   * von Take). undefined, wenn der Platz leer, reserviert oder das Ziel nicht offen ist.
+   */
+  takeSlot(player: Player, id: number, slot: number): CrimeSlot | undefined;
+  /** Gibt eine Reservierung frei (Buchung abgelehnt). */
+  releaseSlot(id: number, slot: number): void;
+  /** Das Stück ist gebucht: Der Platz ist leer (Contents zeigt item 0). */
+  confirmSlot(id: number, slot: number): void;
+}
+
+/** Was ein Spieler gerade trägt, zusammengefasst. */
+export interface CarrySummary {
+  items: number;
+  /** In 0,1 kg und 0,1 l wie Self.Carry. */
+  weight: number;
+  volume: number;
+  value: number;
+  hot: boolean;
+  reported: boolean;
+  locked: boolean;
+}
+
+/** Warum eine Figur ihre Beute als Tasche ablegt. */
+export type DropCause = 'knockout' | 'drop' | 'disconnect' | 'lateCommit';
+
+export interface LootApi extends System {
+  carried(player: Player): CarrySummary;
+  /** Trägt heiße Ware (Wert über loot.hotValue). */
+  isHot(player: Player): boolean;
+  /** Legt alles als Tasche an der Position der Figur ab. */
+  dropAll(player: Player, cause: DropCause): void;
+  /** Sperrt die Beute (Buchung extract oder seize steht aus). */
+  lock(player: Player): void;
+  unlock(player: Player): void;
+  /** Gebuchte Beute ist weg (nach Extraction oder Sicherstellung). */
+  removeAll(player: Player): void;
+  /** Die Beute verfällt (LootLost an den Träger, Buchung voidItems). */
+  forfeit(player: Player, reason: LootLostReason): void;
+  /** Rundenende: alle Träger und Taschen. Gesperrte Beute bleibt unberührt. */
+  forfeitAll(): void;
+  /** Gewicht der Beute in 0,1 kg (movement setzt daraus StepMods). */
+  weightOf(player: Player): number;
+}
+
+export interface ExtractionApi extends System {
+  /** Ist der Punkt (1..6) in dieser Runde aktiv? */
+  isActive(point: number): boolean;
+  /** Läuft für die Figur eine Extraction oder ihre Buchung? */
+  inProgress(player: Player): boolean;
+  /** Liegt einer der 6 Punkte (nicht nur die aktiven) waagerecht im Umkreis? */
+  near(x: number, z: number, radius: number): boolean;
+}
+
+/** Ergebnis der Einsatzregeln: voller Schaden, nur nicht tödlich oder gar keiner. */
+export type DamageRule = 'full' | 'nonlethal' | 'none';
+
+export interface EngagementApi extends System {
+  /** Darf attacker victim mit dieser Waffe schaden? (Tabelle in docs/design/M4.md 4.9) */
+  mayDamage(attacker: Player, victim: Player, weapon: number): DamageRule;
+  /** Steht die Figur in einer Schutzzone? */
+  inSafeZone(player: Player): boolean;
+}
+
+export type BountyArrestKind = 'arrest' | 'surrender' | 'auto';
+
+export interface BountyApi extends System {
+  /** Verhaftung. cop ist undefined, wenn der Server selbst verhaftet (Kapitel 9). */
+  onArrest(cop: Player | undefined, suspect: Player, kind: BountyArrestKind): void;
+  /** Ein Polizist hat einen Räuber K. o. gesetzt. */
+  onPoliceKo(cop: Player, victim: Player): void;
+  /** Ein Polizist hat eine Tasche sichergestellt. */
+  onBagSeized(cop: Player, bag: BagObject): void;
 }

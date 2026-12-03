@@ -18,6 +18,27 @@ import {
   ObjectKind,
   ObjectState,
   PlayerStatus,
+  BAG_ID_BASE,
+  BAG_STATE_REACHABLE,
+  CAMERA_ID_BASE,
+  CRIME_TARGET_ID_BASE,
+  CarryFlag,
+  CrimeTargetPhase,
+  CrimeTargetType,
+  EXTRACTION_POINTS,
+  ExtractPhase,
+  ExtractPointFlag,
+  HELICOPTER_ID,
+  MAX_CARRY_ITEMS,
+  emptyCarry,
+  emptyExtract,
+  packCrimeTargetState,
+  unpackCrimeTargetState,
+  type BagRecord,
+  type CameraRecord,
+  type CrimeTargetRecord,
+  type HelicopterRecord,
+  type ObjectRecord,
   ProtocolError,
   SELF_FIELD_MASK,
   SNAPSHOT_HEADER_BYTES,
@@ -70,6 +91,23 @@ const self: SelfState = {
   activityTarget: CONTAINER_ID_BASE + 3,
   hideSpot: HIDE_SPOT_ID_BASE + 5,
   hidePhase: HidePhase.Leaving,
+  carry: {
+    items: MAX_CARRY_ITEMS,
+    weight: 65535,
+    volume: 600,
+    value: 0xffffffff,
+    flags: CarryFlag.Hot | CarryFlag.Locked,
+  },
+  extract: {
+    point: EXTRACTION_POINTS,
+    phase: ExtractPhase.Booking,
+    left: 65535,
+    points: [
+      { id: 6, x: -32768, z: 32767, radius: 255, flags: ExtractPointFlag.SmallOnly },
+      { id: 1, x: 120, z: -40, radius: 12, flags: ExtractPointFlag.FootOnly },
+    ],
+  },
+  charges: 255,
 };
 
 const entityState: EntityState = {
@@ -182,7 +220,7 @@ describe('Snapshot (Protokoll 3)', () => {
     expect(bytes[0]).toBe(ServerOp.Snapshot);
     const expected =
       SNAPSHOT_HEADER_BYTES +
-      selfFieldsSize(SELF_FIELD_MASK) +
+      selfFieldsSize(SELF_FIELD_MASK, self) +
       (1 + 2 * 2) +
       (1 + snapshot.entities.reduce((sum, record) => sum + entityRecordSize(record.mask), 0)) +
       (1 + snapshot.objects.reduce((sum, record) => sum + objectRecordSize(record), 0)) +
@@ -199,7 +237,16 @@ describe('Snapshot (Protokoll 3)', () => {
   it('braucht 19 Byte für einen vollen Datensatz und 7 für eine Figur in Bewegung', () => {
     expect(entityRecordSize(EntityField.Full)).toBe(19);
     expect(entityRecordSize(EntityField.Pos8 | EntityField.Yaw)).toBe(7);
-    expect(selfFieldsSize(SELF_FIELD_MASK)).toBe(43);
+    // M3: 43 Byte. M4: Beute 10, Ausrüstung 1, Extraction 5 plus 7 pro Punkt (höchstens 4).
+    expect(selfFieldsSize(SELF_FIELD_MASK & 0x1ff)).toBe(43);
+    // Ohne Zustand: kein bekannter Punkt. Mit Zustand: genau so viele, wie self nennt.
+    expect(selfFieldsSize(SELF_FIELD_MASK)).toBe(43 + 10 + 1 + 5);
+    expect(selfFieldsSize(SELF_FIELD_MASK, self)).toBe(43 + 10 + 1 + 5 + 2 * 7);
+    const full = {
+      ...self,
+      extract: { ...self.extract, points: [...self.extract.points, ...self.extract.points] },
+    };
+    expect(selfFieldsSize(SELF_FIELD_MASK, full)).toBe(43 + 10 + 1 + 5 + 4 * 7);
     expect(objectRecordSize(door)).toBe(4);
     expect(objectRecordSize(container)).toBe(14);
     // 79 bewegte Figuren passen mit dem eigenen Zustand in ein Paket.
@@ -207,7 +254,7 @@ describe('Snapshot (Protokoll 3)', () => {
       delta(HANDLE_MIN + i, EntityField.Pos8 | EntityField.Yaw, { dx: 1, yaw: i }),
     );
     const bytes = encodeSnapshot({ ...snapshot, removed: [], objects: [], team: [], entities });
-    expect(bytes.byteLength).toBe(9 + 43 + 1 + 79 * 7);
+    expect(bytes.byteLength).toBe(9 + 73 + 1 + 79 * 7);
     expect(bytes.byteLength).toBeLessThanOrEqual(MAX_SNAPSHOT_BYTES);
   });
 
@@ -215,7 +262,7 @@ describe('Snapshot (Protokoll 3)', () => {
     for (const bit of Object.values(SelfField)) {
       const message: SnapshotMessage = { ...base, selfMask: bit, self };
       const bytes = encodeSnapshot(message);
-      expect(bytes.byteLength, String(bit)).toBe(SNAPSHOT_HEADER_BYTES + selfFieldsSize(bit));
+      expect(bytes.byteLength, String(bit)).toBe(SNAPSHOT_HEADER_BYTES + selfFieldsSize(bit, self));
       const decoded = decodeSnapshot(bytes);
       expect(decoded.selfMask).toBe(bit);
       expect(decoded.self, String(bit)).toEqual(mergeSelf(emptySelfState(), bit, self));
@@ -224,7 +271,7 @@ describe('Snapshot (Protokoll 3)', () => {
     }
   });
 
-  it('kodiert jeden Status im eigenen Zustand und im Team-Marker, in Entitäten alle außer Jailed', () => {
+  it('kodiert jeden Status im eigenen Zustand und im Team-Marker, in Entitäten alle außer Jailed und Extracted', () => {
     for (const status of Object.values(PlayerStatus)) {
       const message: SnapshotMessage = {
         ...base,
@@ -234,8 +281,8 @@ describe('Snapshot (Protokoll 3)', () => {
       };
       expect(decodeSnapshot(encodeSnapshot(message))).toEqual(message);
       const withEntity: SnapshotMessage = { ...base, entities: [{ ...full, status }] };
-      if (status === PlayerStatus.Jailed) {
-        // Wer in der Zelle sitzt, wird nicht übertragen (Prompt 8.4).
+      if (status === PlayerStatus.Jailed || status === PlayerStatus.Extracted) {
+        // Wer in der Zelle sitzt oder extrahiert hat, wird nicht übertragen (Prompt 8.4).
         expect(() => encodeSnapshot(withEntity)).toThrow(/Status einer Entität/);
       } else {
         expect(decodeSnapshot(encodeSnapshot(withEntity))).toEqual(withEntity);
@@ -314,8 +361,8 @@ describe('Snapshot (Protokoll 3)', () => {
     /** Im Datensatz ab FIRST_AT: handle 0..1, mask 2, dann die Felder. */
     const E = FIRST_AT;
 
-    it('selfMask: jedes der Bits 9 bis 15', () => {
-      for (let bit = 9; bit <= 15; bit++) {
+    it('selfMask: jedes der Bits 12 bis 15', () => {
+      for (let bit = 12; bit <= 15; bit++) {
         rejects(base, (v) => v.setUint16(6, 1 << bit, true), /Unbekannte Self-Felder/);
         expect(() => encodeSnapshot({ ...base, selfMask: 1 << bit })).toThrow(ProtocolError);
       }
@@ -400,8 +447,8 @@ describe('Snapshot (Protokoll 3)', () => {
       }
     });
 
-    it('Entität: Status Jailed und unbekannte Status', () => {
-      for (const status of [PlayerStatus.Jailed, 7, 255]) {
+    it('Entität: Status Jailed, Extracted und unbekannte Status', () => {
+      for (const status of [PlayerStatus.Jailed, PlayerStatus.Extracted, 8, 255]) {
         rejects(oneFull, (v) => v.setUint8(E + 3 + 11, status), /Status einer Entität/);
         const message: SnapshotMessage = { ...base, entities: [delta(300, EntityField.Status)] };
         rejects(message, (v) => v.setUint8(E + 3, status), /Status einer Entität/);
@@ -409,7 +456,7 @@ describe('Snapshot (Protokoll 3)', () => {
     });
 
     it('Entität: unbekannte Aktivität', () => {
-      for (const activity of [5, 6, 255]) {
+      for (const activity of [10, 11, 255]) {
         rejects(oneFull, (v) => v.setUint8(E + 3 + 14, activity), /Aktivität/);
         const message: SnapshotMessage = { ...base, entities: [delta(300, EntityField.Activity)] };
         rejects(message, (v) => v.setUint8(E + 3, activity), /Aktivität/);
@@ -461,7 +508,7 @@ describe('Snapshot (Protokoll 3)', () => {
     it('Objekt: unbekannte Art, unbekannter Zustand, ID aus dem falschen Bereich', () => {
       const withDoor: SnapshotMessage = { ...base, objects: [door] };
       const withContainer: SnapshotMessage = { ...base, objects: [container] };
-      for (const kind of [0, 3, 255]) {
+      for (const kind of [0, 7, 255]) {
         rejects(withDoor, (v) => v.setUint8(E + 2, kind), /Art eines Objekts/);
       }
       for (const value of [2, 255]) {
@@ -490,7 +537,7 @@ describe('Snapshot (Protokoll 3)', () => {
       for (const slot of [0, 16, 255]) {
         rejects(withMarker, (v) => v.setUint8(E, slot), /Team-Marker/);
       }
-      for (const status of [7, 255]) {
+      for (const status of [8, 255]) {
         rejects(withMarker, (v) => v.setUint8(E + 7, status), /Status/);
       }
     });
@@ -514,7 +561,7 @@ describe('Snapshot (Protokoll 3)', () => {
     });
 
     it('eigener Zustand: unbekannter Status, Heat über 5, Slot über 3, unbekannte Flags', () => {
-      for (const status of [7, 8, 255]) rejects(withSelf, (v) => v.setUint8(34, status), /Status/);
+      for (const status of [8, 9, 255]) rejects(withSelf, (v) => v.setUint8(34, status), /Status/);
       for (const heat of [MAX_HEAT + 1, 255])
         rejects(withSelf, (v) => v.setUint8(37, heat), /Heat/);
       for (const slot of [WEAPON_SLOTS, 255]) {
@@ -526,10 +573,10 @@ describe('Snapshot (Protokoll 3)', () => {
     });
 
     it('eigener Zustand: unbekannte Aktivität und Ziel im reservierten Bereich', () => {
-      for (const activity of [5, 255]) {
+      for (const activity of [10, 255]) {
         rejects(withSelf, (v) => v.setUint8(44, activity), /Aktivität/);
       }
-      for (const target of [16, 255]) {
+      for (const target of [16, 255, CAMERA_ID_BASE, HELICOPTER_ID, 0xffff]) {
         rejects(withSelf, (v) => v.setUint16(46, target, true), /Ziel der Aktivität/);
       }
     });
@@ -636,6 +683,207 @@ describe('Snapshot (Protokoll 3)', () => {
     }
     expect(rejected).toBeGreaterThan(5000);
     expect(accepted).toBeGreaterThan(500);
+  });
+
+  describe('Protokoll 4: Beute, Extraction, Ausrüstung und neue Objekte', () => {
+    const withSelf: SnapshotMessage = { ...base, selfMask: SELF_FIELD_MASK, self };
+    /** Hinter den Feldern aus M3 (9 + 43 Byte) beginnt Self.Carry. */
+    const CARRY_AT = SNAPSHOT_HEADER_BYTES - 1 + 43;
+    const EXTRACT_AT = CARRY_AT + 10;
+    const POINT_AT = EXTRACT_AT + 5;
+
+    const crimeTarget: CrimeTargetRecord = {
+      id: CRIME_TARGET_ID_BASE + 1023,
+      kind: ObjectKind.CrimeTarget,
+      state: packCrimeTargetState(CrimeTargetPhase.Open, true),
+      targetType: CrimeTargetType.Atm,
+      x: quantizePos(-12.5),
+      y: quantizePos(1),
+      z: quantizePos(40),
+      yaw: 64,
+    };
+    const camera: CameraRecord = {
+      id: CAMERA_ID_BASE,
+      kind: ObjectKind.Camera,
+      state: 0,
+      x: quantizePos(3),
+      y: quantizePos(4),
+      z: quantizePos(5),
+      yaw: 255,
+    };
+    const bag: BagRecord = {
+      id: BAG_ID_BASE + 1023,
+      kind: ObjectKind.Bag,
+      state: BAG_STATE_REACHABLE,
+      tier: LootTier.Crate,
+      x: quantizePos(1),
+      y: 0,
+      z: quantizePos(-1),
+    };
+    const helicopter: HelicopterRecord = {
+      id: HELICOPTER_ID,
+      kind: ObjectKind.Helicopter,
+      state: 0,
+      x: quantizePos(100),
+      y: quantizePos(80),
+      z: quantizePos(-100),
+      yaw: 3,
+    };
+    const objects: SnapshotMessage = { ...base, objects: [crimeTarget, camera, bag, helicopter] };
+
+    it('kodiert und dekodiert Delikt-Ziel, Kamera, Tasche und Hubschrauber', () => {
+      const bytes = encodeSnapshot(objects);
+      expect(decodeSnapshot(bytes)).toEqual(objects);
+      // objectRecordSize nennt genau die Bytes, die der Encoder schreibt.
+      expect(bytes.byteLength).toBe(SNAPSHOT_HEADER_BYTES + 1 + 14 + 13 + 13 + 13);
+      expect([crimeTarget, camera, bag, helicopter].map(objectRecordSize)).toEqual([
+        14, 13, 13, 13,
+      ]);
+      for (let state = 0; state <= 7; state++) {
+        const message: SnapshotMessage = { ...base, objects: [{ ...crimeTarget, state }] };
+        expect(decodeSnapshot(encodeSnapshot(message))).toEqual(message);
+        expect(
+          packCrimeTargetState(
+            unpackCrimeTargetState(state).phase,
+            unpackCrimeTargetState(state).alarm,
+          ),
+        ).toBe(state);
+      }
+      for (const type of Object.values(CrimeTargetType)) {
+        const message: SnapshotMessage = {
+          ...base,
+          objects: [{ ...crimeTarget, targetType: type }],
+        };
+        expect(decodeSnapshot(encodeSnapshot(message))).toEqual(message);
+      }
+      const bagOff: SnapshotMessage = {
+        ...base,
+        objects: [{ ...bag, state: 0, tier: LootTier.Bag }],
+      };
+      expect(decodeSnapshot(encodeSnapshot(bagOff))).toEqual(bagOff);
+    });
+
+    it('nennt an einer Tasche nie Besitzer, Team, Inhalt, Wert oder Restzeit', () => {
+      expect(Object.keys(bag).sort()).toEqual(['id', 'kind', 'state', 'tier', 'x', 'y', 'z']);
+      const leaky = { ...bag, owner: 7, team: 3, value: 9000, items: [1, 2], expireTick: 99 };
+      const bytes = encodeSnapshot({ ...base, objects: [leaky] });
+      expect(bytes.byteLength).toBe(SNAPSHOT_HEADER_BYTES + 1 + 13);
+      expect(decodeSnapshot(bytes).objects[0]).toEqual(bag);
+    });
+
+    it('lässt Taschen und den Hubschrauber über Removed verschwinden, feste Objekte nie', () => {
+      const removed: SnapshotMessage = { ...base, removed: [bag.id, HELICOPTER_ID, 300] };
+      expect(decodeSnapshot(encodeSnapshot(removed))).toEqual(removed);
+      for (const id of [crimeTarget.id, camera.id, DOOR_ID_BASE, CONTAINER_ID_BASE, 0xfc01]) {
+        expect(() => encodeSnapshot({ ...base, removed: [id] })).toThrow(/Ungültiges Handle/);
+        rejects(
+          { ...base, removed: [300] },
+          (v) => v.setUint16(FIRST_AT, id, true),
+          /Ungültiges Handle/,
+        );
+      }
+    });
+
+    it('Objekte: ID aus dem falschen Bereich, unbekannter Zustand und unbekannte Art', () => {
+      const one = (record: ObjectRecord): SnapshotMessage => ({ ...base, objects: [record] });
+      const E = FIRST_AT;
+      for (const id of [CONTAINER_ID_BASE, CAMERA_ID_BASE, 0xfc01]) {
+        rejects(one(crimeTarget), (v) => v.setUint16(E, id, true), /Delikt-Ziel mit ungültiger ID/);
+      }
+      for (const id of [CRIME_TARGET_ID_BASE, BAG_ID_BASE]) {
+        rejects(one(camera), (v) => v.setUint16(E, id, true), /Kamera mit ungültiger ID/);
+      }
+      for (const id of [CAMERA_ID_BASE, HELICOPTER_ID, 0xfc01, 0xffff]) {
+        rejects(one(bag), (v) => v.setUint16(E, id, true), /Tasche mit ungültiger ID/);
+      }
+      for (const id of [BAG_ID_BASE, 0xfc01, 0xffff]) {
+        rejects(one(helicopter), (v) => v.setUint16(E, id, true), /Hubschrauber mit ungültiger ID/);
+      }
+      for (const state of [8, 0xff]) {
+        rejects(one(crimeTarget), (v) => v.setUint8(E + 3, state), /Zustand eines Ziels/);
+      }
+      for (const type of [0, 4, 255]) {
+        rejects(one(crimeTarget), (v) => v.setUint8(E + 4, type), /Art eines Delikt-Ziels/);
+      }
+      // Gehackte Kameras kommen erst mit M6.
+      for (const state of [1, 255]) {
+        rejects(one(camera), (v) => v.setUint8(E + 3, state), /Zustand einer Kamera/);
+        rejects(one(helicopter), (v) => v.setUint8(E + 3, state), /Zustand des Hubschraubers/);
+      }
+      for (const state of [2, 255]) {
+        rejects(one(bag), (v) => v.setUint8(E + 3, state), /Zustand einer Tasche/);
+      }
+      for (const tier of [0, 3, 255]) {
+        rejects(one(bag), (v) => v.setUint8(E + 4, tier), /Stufe einer Tasche/);
+      }
+    });
+
+    it('kodiert Self.Carry, Self.Extract und Self.Gear mit allen Grenzwerten', () => {
+      expect(decodeSnapshot(encodeSnapshot(withSelf))).toEqual(withSelf);
+      const noPoints: SelfState = { ...self, extract: emptyExtract(), carry: emptyCarry() };
+      const message: SnapshotMessage = { ...base, selfMask: SELF_FIELD_MASK, self: noPoints };
+      expect(decodeSnapshot(encodeSnapshot(message))).toEqual(message);
+      const four: SelfState = {
+        ...self,
+        extract: {
+          point: 0,
+          phase: ExtractPhase.None,
+          left: 0,
+          points: [1, 2, 3, 4].map((id) => ({ id, x: id, z: -id, radius: 1, flags: 3 })),
+        },
+      };
+      const withFour: SnapshotMessage = { ...base, selfMask: SelfField.Extract, self: four };
+      expect(decodeSnapshot(encodeSnapshot(withFour)).self.extract).toEqual(four.extract);
+    });
+
+    it('lehnt ungültige Beute ab: über 12 Stücke, unbekannte Flags, Last ohne Stücke', () => {
+      for (const items of [13, 255]) {
+        rejects(withSelf, (v) => v.setUint8(CARRY_AT, items), /getragene Stücke/);
+      }
+      for (const flags of [4, 0x80, 0xff]) {
+        rejects(withSelf, (v) => v.setUint8(CARRY_AT + 9, flags), /Flags der Beute/);
+      }
+      rejects(withSelf, (v) => v.setUint8(CARRY_AT, 0), /Last ohne Beute/);
+    });
+
+    it('lehnt ungültige Extraction ab: Phase, Punkt, mehr als 4, doppelt, Radius 0, Flags', () => {
+      for (const phase of [3, 255]) {
+        rejects(withSelf, (v) => v.setUint8(EXTRACT_AT + 1, phase), /Phase der Extraction/);
+      }
+      for (const point of [7, 255]) {
+        rejects(withSelf, (v) => v.setUint8(EXTRACT_AT, point), /Extraction-Punkt/);
+      }
+      rejects(withSelf, (v) => v.setUint8(EXTRACT_AT, 0), /Punkt und Phase/);
+      rejects(withSelf, (v) => v.setUint8(EXTRACT_AT + 1, ExtractPhase.None), /Punkt und Phase/);
+      rejects(withSelf, (v) => v.setUint8(EXTRACT_AT + 4, 5), /Zu viele Extraction-Punkte/);
+      for (const id of [0, 7, 255]) {
+        rejects(withSelf, (v) => v.setUint8(POINT_AT, id), /Unbekannter Punkt/);
+      }
+      rejects(withSelf, (v) => v.setUint8(POINT_AT + 7, 6), /doppelt/);
+      rejects(withSelf, (v) => v.setUint8(POINT_AT + 5, 0), /Radius/);
+      for (const flags of [4, 0xff]) {
+        rejects(withSelf, (v) => v.setUint8(POINT_AT + 6, flags), /Flags eines Extraction-Punkts/);
+      }
+      const idle: SnapshotMessage = {
+        ...base,
+        selfMask: SelfField.Extract,
+        self: { ...self, extract: emptyExtract() },
+      };
+      rejects(idle, (v) => v.setUint16(SNAPSHOT_HEADER_BYTES - 1 + 2, 30, true), /Restzeit ohne/);
+    });
+
+    it('findet Änderungen an Beute, Extraction und Ladungen im Delta des eigenen Zustands', () => {
+      const start = emptySelfState();
+      expect(diffSelf(start, { ...start, carry: { ...emptyCarry() } })).toBe(0);
+      expect(diffSelf(start, { ...start, carry: self.carry })).toBe(SelfField.Carry);
+      expect(diffSelf(start, { ...start, extract: self.extract })).toBe(SelfField.Extract);
+      expect(diffSelf(start, { ...start, charges: 1 })).toBe(SelfField.Gear);
+      const moved = { ...self.extract, points: [{ ...self.extract.points[0]!, x: 0 }] };
+      expect(diffSelf(self, { ...self, extract: moved })).toBe(SelfField.Extract);
+      expect(
+        diffSelf(self, { ...self, extract: { ...self.extract, points: [...self.extract.points] } }),
+      ).toBe(0);
+    });
   });
 });
 

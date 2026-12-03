@@ -1,8 +1,10 @@
 import { FOGTEST_LEVEL, type DoorDef } from '@heatrush/content';
 import {
   Activity,
+  BAG_ID_BASE,
   Button,
   CONTAINER_ID_BASE,
+  CRIME_TARGET_ID_BASE,
   DOOR_ID_BASE,
   EventType,
   HANDLE_MAX,
@@ -136,10 +138,12 @@ describe('Ziel einer Interaktion (docs/design/M3.md 4.6, Prompt 8.5)', () => {
       15,
       // Eine echte Tür, die diesem Client nie gemeldet wurde (über 250 m entfernt)
       FAR_DOOR.id,
-      // Objekt-IDs, die es nicht gibt
+      // Objekt-IDs, die es nicht gibt. Seit Protokoll 4 ist 0xFFFF reserviert (Protokollfehler),
+      // dafür gibt es Delikt-Ziele und Taschen.
       DOOR_ID_BASE + 4000,
       CONTAINER_ID_BASE + 4000,
-      0xffff,
+      CRIME_TARGET_ID_BASE + 1000,
+      BAG_ID_BASE + 1023,
     ];
     expect(guesses).not.toContain(real);
     expect(objects.stateOf(FAR_DOOR.id)).toBeDefined();

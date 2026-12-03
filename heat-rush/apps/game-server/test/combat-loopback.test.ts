@@ -110,7 +110,9 @@ function runDuel(
   };
   const client = new GameClient({
     socket,
-    ticket: issueTicket({ uid: 'shooter', name: 'Schütze', secret: SECRET, now: 0 }),
+    // Schütze und Bot in derselben Crew: Seit M4 fängt nur die eigene Crew die Kugel ab, ohne
+    // Schaden zu nehmen. Räuber fremder Crews ließe sie durchfliegen (engagement).
+    ticket: issueTicket({ uid: 'shooter', name: 'Schütze', secret: SECRET, now: 0, party: 1 }),
     world: clientWorld,
     now: () => now,
   });
@@ -133,7 +135,7 @@ function runDuel(
       type: 'hello',
       protocolVersion: PROTOCOL_VERSION,
       device: InputDevice.MouseKeyboard,
-      ticket: issueTicket({ uid: 'bot', name: 'Bot', secret: SECRET, now: 0 }),
+      ticket: issueTicket({ uid: 'bot', name: 'Bot', secret: SECRET, now: 0, party: 1 }),
     }),
     true,
   );

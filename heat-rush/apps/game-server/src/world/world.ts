@@ -1,7 +1,10 @@
 import type { LevelDef } from '@heatrush/content';
 import { EventType, type ServerEvent } from '@heatrush/protocol';
 import type { SimWorld } from '@heatrush/sim';
+import { isLoopContent } from '../content/loop.server';
 import type { ServerLevelDef } from '../content/types';
+import { ImmediateLedgerQueue } from '../ledger/queue';
+import type { LedgerQueue, ShardLedgerQueue } from '../ledger/types';
 import type { Limits } from '../limits';
 import type { OutgoingEvent } from '../net/events';
 import type { CaptureSink } from '../net/interest';
@@ -29,6 +32,8 @@ export interface WorldOptions {
   capture?: CaptureSink;
   /** Meldet einen Verstoß eines Spielers an den Shard (Punktestand, Rauswurf). */
   onViolation?: (player: Player, kind: ViolationKind, weight: number, detail?: string) => void;
+  /** Ledger-Warteschlange (seit M4). Standard: das Gerüst, das jede Buchung bestätigt. */
+  ledger?: ShardLedgerQueue;
 }
 
 /** Baut die Liste aller Welt-Objekte aus den öffentlichen und den Server-Daten des Levels. */
@@ -51,6 +56,13 @@ function collectObjects(level: LevelDef, content: ServerLevelDef): Map<number, W
     const [x, y, z] = def.position;
     add({ kind: 'container', id: def.id, position: { x, y, z }, def });
   }
+  // Seit M4: Delikt-Ziele (nur in Leveln mit Daten für den Crime-Loop).
+  if (isLoopContent(content)) {
+    for (const def of content.crimeTargets) {
+      const [x, y, z] = def.position;
+      add({ kind: 'crimeTarget', id: def.id, position: { x, y, z }, def });
+    }
+  }
   return objects;
 }
 
@@ -59,6 +71,8 @@ function collectObjects(level: LevelDef, content: ServerLevelDef): Map<number, W
  * Seite gehen: Das wäre ein Radar an Fog-of-War vorbei (docs/design/M3.md 4.5).
  */
 function namesEntityOrPlace(event: ServerEvent): boolean {
+  // Seit M4 auch Incident, Payout, LootLost und Booking: Ort eines Einsatzes und Bilanz einer
+  // Figur gehören nie an alle.
   switch (event.type) {
     case EventType.Shot:
     case EventType.Died:
@@ -67,6 +81,10 @@ function namesEntityOrPlace(event: ServerEvent): boolean {
     case EventType.Damage:
     case EventType.Sound:
     case EventType.Contents:
+    case EventType.Incident:
+    case EventType.Payout:
+    case EventType.LootLost:
+    case EventType.Booking:
       return true;
     default:
       return false;
@@ -98,6 +116,13 @@ export class World {
   readonly visibility: VisibilityBackend;
   /** Mitschnitt für Abnahme und Auswertung, null im normalen Betrieb. */
   readonly capture: CaptureSink | null;
+  /**
+   * Ledger-Warteschlange (seit M4, docs/design/M4.md 4.1). Systeme reihen im Tick nur ein. Das
+   * Ergebnis kommt in Schritt 0 eines späteren Ticks über System.onLedger.
+   */
+  readonly ledger: LedgerQueue;
+  /** Dieselbe Warteschlange mit pump und drain, nur für shard.ts. */
+  readonly ledgerQueue: ShardLedgerQueue;
   /** Zähler, die Systeme im Tick nur hochzählen (siehe Shard.drainStats). */
   readonly stats = new StatCounters();
   /** Ereignisse, die wegen MAX_PENDING_EVENTS verworfen wurden. */
@@ -124,6 +149,8 @@ export class World {
     this.visibility = options.visibility;
     this.capture = options.capture ?? null;
     this.onViolation = options.onViolation;
+    this.ledgerQueue = options.ledger ?? new ImmediateLedgerQueue();
+    this.ledger = this.ledgerQueue;
   }
 
   /** Zuletzt begonnener Tick. */

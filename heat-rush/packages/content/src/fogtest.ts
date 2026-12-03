@@ -291,6 +291,11 @@ export const FOGTEST_LEVEL: LevelDef = {
   doors,
   hideSpots,
   lightZones,
+  // Seit M4: Schutzzonen um die Spawns beider Seiten (Prompt Kapitel 6), je eine Kreuzung.
+  safeZones: [
+    { side: 'crew', center: [-64, 2, -64], halfExtents: [6, 3, 6] },
+    { side: 'police', center: [64, 2, 64], halfExtents: [6, 3, 6] },
+  ],
 };
 
 /** Feste Punkte im Blockviertel, auf die sich Tests und Werkzeuge beziehen. */

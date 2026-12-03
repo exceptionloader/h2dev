@@ -1,6 +1,8 @@
 /**
  * Snapshot ab Protokoll Version 3 (docs/design/M3.md 2.3): Kopf, eigener Zustand als Delta und
- * Abschnitte für entfernte Entitäten, Entitäten, Welt-Objekte und Team-Marker.
+ * Abschnitte für entfernte Entitäten, Entitäten, Welt-Objekte und Team-Marker. Protokoll 4
+ * (docs/design/M4.md 2.3) ergänzt Beute, Extraction und Ausrüstung im eigenen Zustand und
+ * Delikt-Ziele, Kameras, Taschen und den Hubschrauber als Objekte.
  *
  * Wichtig für den Anti-Cheat (Prompt 8.2 "Sparsam pro Feld"): Ein EntityRecord enthält nur, was
  * man einer Figur ansieht. Es gibt kein Feld für Leben, Munition, Seite, Team, Name oder die
@@ -8,10 +10,19 @@
  */
 import { ByteReader, ByteWriter, ProtocolError } from './codec';
 import {
+  ACTIVE_EXTRACTION_POINTS,
   Activity,
+  BAG_STATE_REACHABLE,
+  CARRY_FLAG_MASK,
+  CRIME_TARGET_STATE_MASK,
+  EXTRACTION_POINTS,
+  EXTRACT_POINT_FLAG_MASK,
+  ExtractPhase,
   EntityField,
   EntityKind,
   HidePhase,
+  LootTier,
+  MAX_CARRY_ITEMS,
   MAX_HEAT,
   MAX_SNAPSHOT_BYTES,
   MAX_SNAPSHOT_ENTITIES,
@@ -24,24 +35,70 @@ import {
   SnapshotSection,
   WEAPON_SLOTS,
   isActivity,
+  isBagId,
+  isCameraId,
   isContainerId,
+  isCrimeTargetId,
+  isCrimeTargetType,
   isDoorId,
   isEntityId,
   isEntityKind,
   isEntityStatus,
+  isExtractPhase,
+  isHelicopterId,
   isHidePhase,
   isHideSpotId,
   isObjectState,
   isPlayerStatus,
+  isRemovableId,
   isTargetId,
   isTeamSlot,
   isValidLook,
+  type CrimeTargetType,
   type ObjectState,
 } from './constants';
 import { CHARACTER_STATE_BYTES, readState, writeState, type CharacterState } from './state';
 
 /** Opcode der Snapshot-Nachricht (ServerOp.Snapshot). */
 export const SNAPSHOT_OP = 0x82;
+
+/** Self.Carry (seit M4): getragene Beute. Nur der Träger selbst bekommt Zahl, Gewicht und Wert. */
+export interface CarryState {
+  /** Stücke 0 bis MAX_CARRY_ITEMS. */
+  items: number;
+  /** Gewicht in 0,1 kg (CARRY in packages/sim). */
+  weight: number;
+  /** Volumen in 0,1 l. */
+  volume: number;
+  /** Wert in Cash. */
+  value: number;
+  /** Bitmaske aus CarryFlag. */
+  flags: number;
+}
+
+/** Ein aktiver Extraction-Punkt, den der Spieler kennt, weil er Beute trägt (Prompt Kapitel 5). */
+export interface KnownPoint {
+  /** Punkt 1 bis EXTRACTION_POINTS. */
+  id: number;
+  /** Mitte in 0,5 m (quantizeMarker). */
+  x: number;
+  z: number;
+  /** Radius der Zone in Metern. */
+  radius: number;
+  /** Bitmaske aus ExtractPointFlag. */
+  flags: number;
+}
+
+/** Self.Extract (seit M4): eigene Extraction und die bekannten aktiven Punkte. */
+export interface ExtractState {
+  /** Punkt der laufenden Extraction, 0 = keine. */
+  point: number;
+  phase: ExtractPhase;
+  /** Verbleibende Ticks der laufenden Extraction. */
+  left: number;
+  /** Höchstens ACTIVE_EXTRACTION_POINTS, leer, solange der Spieler keine Beute trägt. */
+  points: KnownPoint[];
+}
 
 /**
  * Eigener Zustand im Snapshot. Nur der Spieler selbst bekommt diese Werte. Lebenspunkte,
@@ -75,6 +132,49 @@ export interface SelfState {
   /** Eigenes Versteck (Objekt-ID, 0 = keins) und Phase. */
   hideSpot: number;
   hidePhase: HidePhase;
+  /** Seit M4: getragene Beute. Das Objekt wird nie verändert, nur ersetzt. */
+  carry: CarryState;
+  /** Seit M4: Extraction. Das Objekt wird nie verändert, nur ersetzt. */
+  extract: ExtractState;
+  /** Seit M4: Ladungen des Brecheisens im Server-Inventar. */
+  charges: number;
+}
+
+export function emptyCarry(): CarryState {
+  return { items: 0, weight: 0, volume: 0, value: 0, flags: 0 };
+}
+
+export function emptyExtract(): ExtractState {
+  return { point: 0, phase: ExtractPhase.None, left: 0, points: [] };
+}
+
+export function sameCarry(a: CarryState, b: CarryState): boolean {
+  return (
+    a.items === b.items &&
+    a.weight === b.weight &&
+    a.volume === b.volume &&
+    a.value === b.value &&
+    a.flags === b.flags
+  );
+}
+
+export function sameExtract(a: ExtractState, b: ExtractState): boolean {
+  if (a.point !== b.point || a.phase !== b.phase || a.left !== b.left) return false;
+  if (a.points.length !== b.points.length) return false;
+  for (let i = 0; i < a.points.length; i++) {
+    const p = a.points[i]!;
+    const q = b.points[i]!;
+    if (
+      p.id !== q.id ||
+      p.x !== q.x ||
+      p.z !== q.z ||
+      p.radius !== q.radius ||
+      p.flags !== q.flags
+    ) {
+      return false;
+    }
+  }
+  return true;
 }
 
 /** Eigener Zustand mit lauter neutralen Werten. Jeder Aufruf liefert ein neues Objekt. */
@@ -95,11 +195,23 @@ export function emptySelfState(): SelfState {
     activityTarget: 0,
     hideSpot: 0,
     hidePhase: HidePhase.None,
+    carry: emptyCarry(),
+    extract: emptyExtract(),
+    charges: 0,
   };
 }
 
-/** Bytes der Self-Felder zu einer Maske (ohne die Maske selbst). */
-export function selfFieldsSize(mask: number): number {
+const CARRY_BYTES = 10;
+const EXTRACT_HEAD_BYTES = 5;
+const KNOWN_POINT_BYTES = 7;
+
+/**
+ * Bytes der Self-Felder zu einer Maske (ohne die Maske selbst). Self.Extract hängt in der Länge
+ * vom Zustand ab: Mit self zählt die Funktion genau, ohne self gilt "kein bekannter Punkt" (der
+ * Stand jedes Spielers ohne Beute, also auch jedes Mitschnitts aus M3). Wer ein Paket plant oder
+ * nachmisst, in dem Punkte stehen können, übergibt self.
+ */
+export function selfFieldsSize(mask: number, self?: SelfState): number {
   let size = 0;
   if ((mask & SelfField.State) !== 0) size += CHARACTER_STATE_BYTES;
   if ((mask & SelfField.Health) !== 0) size += 1;
@@ -110,6 +222,12 @@ export function selfFieldsSize(mask: number): number {
   if ((mask & SelfField.Flags) !== 0) size += 1;
   if ((mask & SelfField.Activity) !== 0) size += 4;
   if ((mask & SelfField.Hide) !== 0) size += 3;
+  if ((mask & SelfField.Carry) !== 0) size += CARRY_BYTES;
+  if ((mask & SelfField.Extract) !== 0) {
+    const points = self ? self.extract.points.length : 0;
+    size += EXTRACT_HEAD_BYTES + points * KNOWN_POINT_BYTES;
+  }
+  if ((mask & SelfField.Gear) !== 0) size += 1;
   return size;
 }
 
@@ -161,6 +279,9 @@ export function diffSelf(previous: SelfState, next: SelfState, elapsedTicks = 0)
   if (previous.hideSpot !== next.hideSpot || previous.hidePhase !== next.hidePhase) {
     mask |= SelfField.Hide;
   }
+  if (!sameCarry(previous.carry, next.carry)) mask |= SelfField.Carry;
+  if (!sameExtract(previous.extract, next.extract)) mask |= SelfField.Extract;
+  if (previous.charges !== next.charges) mask |= SelfField.Gear;
   return mask;
 }
 
@@ -190,6 +311,9 @@ export function mergeSelf(base: SelfState, mask: number, update: SelfState): Sel
     out.hideSpot = update.hideSpot;
     out.hidePhase = update.hidePhase;
   }
+  if ((mask & SelfField.Carry) !== 0) out.carry = update.carry;
+  if ((mask & SelfField.Extract) !== 0) out.extract = update.extract;
+  if ((mask & SelfField.Gear) !== 0) out.charges = update.charges;
   return out;
 }
 
@@ -396,13 +520,83 @@ export interface ContainerRecord {
   yaw: number;
 }
 
-export type ObjectRecord = DoorRecord | ContainerRecord;
+/**
+ * Seit M4: ein Delikt-Ziel. state: Bits 0..1 CrimeTargetPhase, Bit 2 Alarm (packCrimeTargetState).
+ * Nie Inhalt, Täter oder Zeit bis zum Nachfüllen (docs/design/M4.md 2.4).
+ */
+export interface CrimeTargetRecord {
+  id: number;
+  kind: typeof ObjectKind.CrimeTarget;
+  state: number;
+  targetType: CrimeTargetType;
+  x: number;
+  y: number;
+  z: number;
+  yaw: number;
+}
+
+/** Seit M4: eine Kamera, nur in Sichtweite. state 0 = aktiv (gehackt kommt mit M6). */
+export interface CameraRecord {
+  id: number;
+  kind: typeof ObjectKind.Camera;
+  state: 0;
+  x: number;
+  y: number;
+  z: number;
+  yaw: number;
+}
+
+/**
+ * Seit M4: eine Tasche am Boden. state Bit 0: Dieser Betrachter darf sie aufheben oder
+ * sicherstellen. Nie Besitzer, Team, Inhalt, Wert oder Restzeit.
+ */
+export interface BagRecord {
+  id: number;
+  kind: typeof ObjectKind.Bag;
+  state: number;
+  /** LootTier.Bag oder LootTier.Crate. */
+  tier: number;
+  x: number;
+  y: number;
+  z: number;
+}
+
+/** Seit M4: der Hubschrauber. Wen er sucht, steht nur in Incident. */
+export interface HelicopterRecord {
+  id: number;
+  kind: typeof ObjectKind.Helicopter;
+  state: 0;
+  x: number;
+  y: number;
+  z: number;
+  yaw: number;
+}
+
+export type ObjectRecord =
+  DoorRecord | ContainerRecord | CrimeTargetRecord | CameraRecord | BagRecord | HelicopterRecord;
 
 const DOOR_RECORD_BYTES = 4;
 const CONTAINER_RECORD_BYTES = 14;
+const CRIME_TARGET_RECORD_BYTES = 14;
+const CAMERA_RECORD_BYTES = 13;
+const BAG_RECORD_BYTES = 13;
+const HELICOPTER_RECORD_BYTES = 13;
 
 export function objectRecordSize(record: ObjectRecord): number {
-  return record.kind === ObjectKind.Door ? DOOR_RECORD_BYTES : CONTAINER_RECORD_BYTES;
+  switch (record.kind) {
+    case ObjectKind.Door:
+      return DOOR_RECORD_BYTES;
+    case ObjectKind.Container:
+      return CONTAINER_RECORD_BYTES;
+    case ObjectKind.CrimeTarget:
+      return CRIME_TARGET_RECORD_BYTES;
+    case ObjectKind.Camera:
+      return CAMERA_RECORD_BYTES;
+    case ObjectKind.Bag:
+      return BAG_RECORD_BYTES;
+    case ObjectKind.Helicopter:
+      return HELICOPTER_RECORD_BYTES;
+  }
 }
 
 /** Ein Teammitglied ohne Sichtkontakt: grobe Lage (0,5 m) und Status, 5 Mal pro Sekunde. */
@@ -436,7 +630,10 @@ export interface SnapshotMessage {
    * (siehe mergeSelf). Der erste Snapshot nach Welcome trägt alle Felder.
    */
   self: SelfState;
-  /** Entitäten, die dieser Client ab sofort nicht mehr bekommt. Er entfernt sie ohne Nachbild. */
+  /**
+   * Entitäten, die dieser Client ab sofort nicht mehr bekommt. Er entfernt sie ohne Nachbild.
+   * Seit M4 stehen hier auch verschwundene Taschen und der Hubschrauber (isRemovableId).
+   */
   removed: number[];
   entities: EntityRecord[];
   objects: ObjectRecord[];
@@ -459,6 +656,56 @@ function writeSelfFields(writer: ByteWriter, mask: number, self: SelfState): voi
     writer.u8(self.activity).u8(self.activityLeft).u16(self.activityTarget);
   }
   if ((mask & SelfField.Hide) !== 0) writer.u16(self.hideSpot).u8(self.hidePhase);
+  if ((mask & SelfField.Carry) !== 0) {
+    checkCarry(self.carry);
+    const c = self.carry;
+    writer.u8(c.items).u16(c.weight).u16(c.volume).u32(c.value).u8(c.flags);
+  }
+  if ((mask & SelfField.Extract) !== 0) {
+    checkExtract(self.extract);
+    const e = self.extract;
+    writer.u8(e.point).u8(e.phase).u16(e.left).u8(e.points.length);
+    for (const p of e.points) writer.u8(p.id).i16(p.x).i16(p.z).u8(p.radius).u8(p.flags);
+  }
+  if ((mask & SelfField.Gear) !== 0) writer.u8(self.charges);
+}
+
+function isUInt(value: number, max: number): boolean {
+  return Number.isInteger(value) && value >= 0 && value <= max;
+}
+
+function checkCarry(c: CarryState): void {
+  if (!isUInt(c.items, MAX_CARRY_ITEMS)) fail('Zu viele getragene Stücke');
+  if (!isUInt(c.weight, 0xffff) || !isUInt(c.volume, 0xffff)) fail('Last außerhalb des Bereichs');
+  if (!isUInt(c.value, 0xffffffff)) fail('Wert außerhalb des Bereichs');
+  if (!isUInt(c.flags, 0xff) || (c.flags & ~CARRY_FLAG_MASK) !== 0)
+    fail('Unbekannte Flags der Beute');
+  // Ohne Stücke gibt es nichts zu wiegen, zu bewerten oder zu sperren.
+  if (c.items === 0 && (c.weight !== 0 || c.volume !== 0 || c.value !== 0 || c.flags !== 0)) {
+    fail('Last ohne Beute');
+  }
+}
+
+function checkExtract(e: ExtractState): void {
+  if (!isExtractPhase(e.phase)) fail('Unbekannte Phase der Extraction');
+  if (!isUInt(e.point, EXTRACTION_POINTS)) fail('Unbekannter Extraction-Punkt');
+  // Phase und Punkt gehören zusammen: keine laufende Extraction ohne Punkt und umgekehrt.
+  if ((e.phase === ExtractPhase.None) !== (e.point === 0)) fail('Punkt und Phase passen nicht');
+  if (!isUInt(e.left, 0xffff)) fail('Restzeit außerhalb des Bereichs');
+  if (e.phase === ExtractPhase.None && e.left !== 0) fail('Restzeit ohne Extraction');
+  if (e.points.length > ACTIVE_EXTRACTION_POINTS) fail('Zu viele Extraction-Punkte');
+  const seen = new Set<number>();
+  for (const p of e.points) {
+    if (!Number.isInteger(p.id) || p.id < 1 || p.id > EXTRACTION_POINTS) fail('Unbekannter Punkt');
+    if (seen.has(p.id)) fail('Extraction-Punkt doppelt');
+    seen.add(p.id);
+    if (!Number.isInteger(p.x) || p.x < -0x8000 || p.x > 0x7fff) fail('Ort außerhalb des Bereichs');
+    if (!Number.isInteger(p.z) || p.z < -0x8000 || p.z > 0x7fff) fail('Ort außerhalb des Bereichs');
+    if (!isUInt(p.radius, 0xff) || p.radius === 0) fail('Radius außerhalb des Bereichs');
+    if (!isUInt(p.flags, 0xff) || (p.flags & ~EXTRACT_POINT_FLAG_MASK) !== 0) {
+      fail('Unbekannte Flags eines Extraction-Punkts');
+    }
+  }
 }
 
 function readSelfFields(reader: ByteReader, mask: number): SelfState {
@@ -504,6 +751,34 @@ function readSelfFields(reader: ByteReader, mask: number): SelfState {
       fail('Versteck und Phase passen nicht zusammen');
     }
   }
+  if ((mask & SelfField.Carry) !== 0) {
+    const items = reader.u8();
+    const weight = reader.u16();
+    const volume = reader.u16();
+    const value = reader.u32();
+    const flags = reader.u8();
+    self.carry = { items, weight, volume, value, flags };
+    checkCarry(self.carry);
+  }
+  if ((mask & SelfField.Extract) !== 0) {
+    const point = reader.u8();
+    const phase = reader.u8() as ExtractPhase;
+    const left = reader.u16();
+    const count = reader.u8();
+    if (count > ACTIVE_EXTRACTION_POINTS) fail('Zu viele Extraction-Punkte');
+    const points: KnownPoint[] = [];
+    for (let i = 0; i < count; i++) {
+      const id = reader.u8();
+      const x = reader.i16();
+      const z = reader.i16();
+      const radius = reader.u8();
+      const flags = reader.u8();
+      points.push({ id, x, z, radius, flags });
+    }
+    self.extract = { point, phase, left, points };
+    checkExtract(self.extract);
+  }
+  if ((mask & SelfField.Gear) !== 0) self.charges = reader.u8();
   return self;
 }
 
@@ -632,40 +907,122 @@ function readEntityRecord(reader: ByteReader): EntityRecord {
 }
 
 function checkObjectRecord(record: ObjectRecord): void {
-  if (!isObjectState(record.state)) fail('Unbekannter Zustand eines Objekts');
-  if (record.kind === ObjectKind.Door) {
-    if (!isDoorId(record.id)) fail('Tür mit ungültiger ID');
-    return;
+  switch (record.kind) {
+    case ObjectKind.Door:
+      if (!isObjectState(record.state)) fail('Unbekannter Zustand eines Objekts');
+      if (!isDoorId(record.id)) fail('Tür mit ungültiger ID');
+      return;
+    case ObjectKind.Container:
+      if (!isObjectState(record.state)) fail('Unbekannter Zustand eines Objekts');
+      if (!isContainerId(record.id)) fail('Container mit ungültiger ID');
+      if (record.containerType === 0) fail('Container ohne Art');
+      return;
+    case ObjectKind.CrimeTarget:
+      if (!isUInt(record.state, CRIME_TARGET_STATE_MASK)) fail('Unbekannter Zustand eines Ziels');
+      if ((record.state & ~CRIME_TARGET_STATE_MASK) !== 0) fail('Unbekannter Zustand eines Ziels');
+      if (!isCrimeTargetId(record.id)) fail('Delikt-Ziel mit ungültiger ID');
+      if (!isCrimeTargetType(record.targetType)) fail('Unbekannte Art eines Delikt-Ziels');
+      return;
+    case ObjectKind.Camera:
+      if (record.state !== 0) fail('Unbekannter Zustand einer Kamera');
+      if (!isCameraId(record.id)) fail('Kamera mit ungültiger ID');
+      return;
+    case ObjectKind.Bag:
+      if ((record.state & ~BAG_STATE_REACHABLE) !== 0 || !isUInt(record.state, 1)) {
+        fail('Unbekannter Zustand einer Tasche');
+      }
+      if (!isBagId(record.id)) fail('Tasche mit ungültiger ID');
+      if (record.tier !== LootTier.Bag && record.tier !== LootTier.Crate) {
+        fail('Unbekannte Stufe einer Tasche');
+      }
+      return;
+    case ObjectKind.Helicopter:
+      if (record.state !== 0) fail('Unbekannter Zustand des Hubschraubers');
+      if (!isHelicopterId(record.id)) fail('Hubschrauber mit ungültiger ID');
+      return;
   }
-  if (!isContainerId(record.id)) fail('Container mit ungültiger ID');
-  if (record.containerType === 0) fail('Container ohne Art');
+}
+
+function writePlace(writer: ByteWriter, x: number, y: number, z: number): void {
+  if (y < -0x8000 || y > 0x7fff) fail('Höhe außerhalb des Bereichs');
+  writer.i24(x).i16(y).i24(z);
 }
 
 function writeObjectRecord(writer: ByteWriter, record: ObjectRecord): void {
   checkObjectRecord(record);
   writer.u16(record.id).u8(record.kind).u8(record.state);
-  if (record.kind === ObjectKind.Container) {
-    if (record.y < -0x8000 || record.y > 0x7fff) fail('Höhe außerhalb des Bereichs');
-    writer.u8(record.containerType).i24(record.x).i16(record.y).i24(record.z).u8(record.yaw);
+  switch (record.kind) {
+    case ObjectKind.Door:
+      return;
+    case ObjectKind.Container:
+      writer.u8(record.containerType);
+      writePlace(writer, record.x, record.y, record.z);
+      writer.u8(record.yaw);
+      return;
+    case ObjectKind.CrimeTarget:
+      writer.u8(record.targetType);
+      writePlace(writer, record.x, record.y, record.z);
+      writer.u8(record.yaw);
+      return;
+    case ObjectKind.Bag:
+      writer.u8(record.tier);
+      writePlace(writer, record.x, record.y, record.z);
+      return;
+    case ObjectKind.Camera:
+    case ObjectKind.Helicopter:
+      writePlace(writer, record.x, record.y, record.z);
+      writer.u8(record.yaw);
+      return;
   }
 }
 
 function readObjectRecord(reader: ByteReader): ObjectRecord {
   const id = reader.u16();
   const kind = reader.u8();
-  const state = reader.u8() as ObjectState;
+  const state = reader.u8();
   let record: ObjectRecord;
-  if (kind === ObjectKind.Door) {
-    record = { id, kind, state };
-  } else if (kind === ObjectKind.Container) {
-    const containerType = reader.u8();
-    const x = reader.i24();
-    const y = reader.i16();
-    const z = reader.i24();
-    const yaw = reader.u8();
-    record = { id, kind, state, containerType, x, y, z, yaw };
-  } else {
-    return fail('Unbekannte Art eines Objekts');
+  switch (kind) {
+    case ObjectKind.Door:
+      record = { id, kind, state: state as ObjectState };
+      break;
+    case ObjectKind.Container: {
+      const containerType = reader.u8();
+      const x = reader.i24();
+      const y = reader.i16();
+      const z = reader.i24();
+      const yaw = reader.u8();
+      record = { id, kind, state: state as ObjectState, containerType, x, y, z, yaw };
+      break;
+    }
+    case ObjectKind.CrimeTarget: {
+      const targetType = reader.u8() as CrimeTargetType;
+      const x = reader.i24();
+      const y = reader.i16();
+      const z = reader.i24();
+      const yaw = reader.u8();
+      record = { id, kind, state, targetType, x, y, z, yaw };
+      break;
+    }
+    case ObjectKind.Camera:
+    case ObjectKind.Helicopter: {
+      const x = reader.i24();
+      const y = reader.i16();
+      const z = reader.i24();
+      const yaw = reader.u8();
+      // Der Zustand wird unten geprüft, bis dahin ist er nur eine Zahl.
+      record = { id, kind, state: state as 0, x, y, z, yaw };
+      break;
+    }
+    case ObjectKind.Bag: {
+      const tier = reader.u8();
+      const x = reader.i24();
+      const y = reader.i16();
+      const z = reader.i24();
+      record = { id, kind, state, tier, x, y, z };
+      break;
+    }
+    default:
+      return fail('Unbekannte Art eines Objekts');
   }
   checkObjectRecord(record);
   return record;
@@ -704,7 +1061,7 @@ export function encodeSnapshot(message: SnapshotMessage): Uint8Array {
   if (message.removed.length > 0) {
     writer.u8(message.removed.length);
     for (const handle of message.removed) {
-      if (!isEntityId(handle)) fail('Ungültiges Handle');
+      if (!isRemovableId(handle)) fail('Ungültiges Handle');
       writer.u16(handle);
     }
   }
@@ -759,7 +1116,7 @@ export function decodeSnapshot(bytes: Uint8Array): SnapshotMessage {
     const count = readCount(reader);
     for (let i = 0; i < count; i++) {
       const handle = reader.u16();
-      if (!isEntityId(handle)) fail('Ungültiges Handle');
+      if (!isRemovableId(handle)) fail('Ungültiges Handle');
       if (seen.has(handle)) fail('Handle doppelt entfernt');
       seen.add(handle);
       removed.push(handle);

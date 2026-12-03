@@ -2,6 +2,7 @@ import RAPIER from '@dimforge/rapier3d-deterministic-compat';
 import { MAX_OCCLUDERS, SIDES, type LevelDef, type Side, type SpawnPoint } from '@heatrush/content';
 import { Button, MOVE_AXIS_MAX, StateFlag, TICK_DT, type CharacterState } from '@heatrush/protocol';
 import { BODY, CONTROLLER, MOVE } from './params';
+import { FULL_SPEED_SCALE } from './round';
 import { cosQ16, sinQ16 } from './trig';
 import type { Vec3 } from './vec';
 
@@ -14,6 +15,25 @@ export interface SimInput {
 }
 
 export const NEUTRAL_INPUT: SimInput = Object.freeze({ moveX: 0, moveZ: 0, yaw: 0, buttons: 0 });
+
+/**
+ * Änderungen an der Bewegung für einen Tick (M4). speedScale ist Q8 (256 = 100 %) und kommt
+ * aus loadSpeedScale: Der Server setzt ihn aus der getragenen Beute, der Client sagt ihn aus
+ * Self.Carry.weight vorher.
+ */
+export interface StepMods {
+  speedScale: number;
+}
+
+/**
+ * Nur ganze Zahlen von 0 bis 256. Alles andere (NaN, zu groß) wäre ein Fehler im Aufrufer: Es
+ * zählt als volle Geschwindigkeit, damit nie jemand schneller wird als ohne Beute.
+ */
+function speedScaleOf(mods: StepMods): number {
+  const scale = mods.speedScale;
+  if (!Number.isInteger(scale) || scale > FULL_SPEED_SCALE) return FULL_SPEED_SCALE;
+  return scale < 0 ? 0 : scale;
+}
 
 /**
  * So viele Ticks hintereinander wiederholt der Server die letzte Eingabe, wenn eine fehlt
@@ -498,9 +518,9 @@ export class SimWorld {
 
   /**
    * Simuliert genau einen Tick (TICK_DT) und liefert den neuen Zustand.
-   * Der übergebene Zustand wird nicht verändert.
+   * Der übergebene Zustand wird nicht verändert. Ohne mods läuft alles wie vor M4.
    */
-  step(state: CharacterState, input: SimInput): CharacterState {
+  step(state: CharacterState, input: SimInput, mods?: StepMods): CharacterState {
     if (this.disposed) throw new Error('SimWorld wurde bereits freigegeben');
     const dt = TICK_DT;
 
@@ -528,7 +548,10 @@ export class SimWorld {
     // allein reicht nicht: Die Richtung ist oben normiert, mit moveX 127 und moveZ 1 liefe die
     // Figur sonst mit vollem Sprinttempo fast quer. Tastatur-Diagonalen (W+A) sprinten weiter.
     const sprinting = sprintDown && input.moveZ > 0 && input.moveZ >= Math.abs(input.moveX);
-    const speed = sprinting ? MOVE.sprintSpeed : MOVE.walkSpeed;
+    // Beute bremst (M4): Der Faktor ist Q8, die Teilung durch 256 ist exakt.
+    const scale = mods ? speedScaleOf(mods) : FULL_SPEED_SCALE;
+    const baseSpeed = sprinting ? MOVE.sprintSpeed : MOVE.walkSpeed;
+    const speed = scale === FULL_SPEED_SCALE ? baseSpeed : (baseSpeed * scale) / FULL_SPEED_SCALE;
     const targetVx = wishX * speed;
     const targetVz = wishZ * speed;
 

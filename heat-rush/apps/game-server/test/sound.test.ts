@@ -1,7 +1,9 @@
 import { FOGTEST_LEVEL, type HideSpotDef, type LevelDef } from '@heatrush/content';
 import {
   Button,
+  CRIME_TARGET_ID_BASE,
   EventType,
+  HELICOPTER_ID,
   HidePhase,
   PlayerStatus,
   SOUND_SECTORS,
@@ -278,6 +280,40 @@ describe('Hörweiten (docs/design/M3.md 4.9)', () => {
     place(listener, 0, 150);
     run(2);
     expect(emitAndHear(source, SoundKind.Shot, listener)).toHaveLength(1);
+  });
+
+  it('Hörweite des Alarms kommt aus den Limits', async () => {
+    // Startwerte stehen in limits.ts (docs/design/M4.md 4): Eine Überschreibung gilt auch für
+    // die Ortsgeräusche, ohne Konstante daneben, die sie aushebelt.
+    expect(SOUND).toMatchObject({ alarmRange: 120, helicopterRange: 250 });
+    await setupExact({ limits: { sound: { alarmRange: 10 } } });
+    const near = join('near');
+    const far = join('far');
+    // Mit Standardwert (120 m) hörten beide den Alarm, mit 10 m nur der nahe.
+    place(near, 0, 5);
+    place(far, 0, -15);
+    run(5);
+
+    sound.noiseAt(CRIME_TARGET_ID_BASE, { x: 0, y: 0.05, z: 0 }, SoundKind.Alarm);
+    run(1);
+    expect(heard(near)).toHaveLength(1);
+    expect(heard(near)[0]).toMatchObject({ kind: SoundKind.Alarm, tick: h.world.tick });
+    expect(heard(far)).toEqual([]);
+  });
+
+  it('Hörweite des Hubschraubers kommt aus den Limits', async () => {
+    await setupExact({ limits: { sound: { helicopterRange: 90 } } });
+    const near = join('near');
+    const far = join('far');
+    place(near, 0, 0);
+    place(far, 60, 0);
+    run(5);
+
+    // 80 m über dem Boden: Die Hörweite gilt im Raum (near 80 m, far 100 m entfernt).
+    sound.noiseAt(HELICOPTER_ID, { x: 0, y: 80.05, z: 0 }, SoundKind.Helicopter);
+    run(1);
+    expect(heard(near, SoundKind.Helicopter)).toHaveLength(1);
+    expect(heard(far)).toEqual([]);
   });
 });
 

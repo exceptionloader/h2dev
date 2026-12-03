@@ -62,14 +62,17 @@ interface Setup {
   target: Player;
 }
 
-/** Schütze bei (40, 15) mit Blick nach Norden, Ziel (gleiche Seite, nimmt keinen Schaden). */
+/**
+ * Schütze bei (40, 15) mit Blick nach Norden, Ziel (gleiche Crew, nimmt keinen Schaden). Seit M4
+ * fängt nur die eigene Crew die Kugel ab, Räuber fremder Crews ließe sie durchfliegen.
+ */
 async function setup(seed: number, targetX: number): Promise<Setup> {
   h = await createHarness({ random: new SeededRandom(seed) });
   const combat = h.system<CombatSystem>('combat');
   const shots = new MemoryShotSink();
   combat.setShotSink(shots);
-  const shooterConn = h.join('shooter', 'shooter', { side: 'crew' });
-  const targetConn = h.join('target', 'target', { side: 'crew' });
+  const shooterConn = h.join('shooter', 'shooter', { side: 'crew', party: 1 });
+  const targetConn = h.join('target', 'target', { side: 'crew', party: 1 });
   const shooter = h.player('shooter');
   const target = h.player('target');
   place(shooter, 40, 15);

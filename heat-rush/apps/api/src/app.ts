@@ -1,8 +1,10 @@
 import { randomBytes } from 'node:crypto';
 import rateLimit from '@fastify/rate-limit';
+import { MemoryLedger } from '@heatrush/ledger';
 import {
   assertSecret,
   INSTANCE_ID_PATTERN,
+  issueSessionToken,
   issueTicket,
   MAX_TICKET_PARTY,
   sanitizeDisplayName,
@@ -12,7 +14,9 @@ import {
 import Fastify, { type FastifyBaseLogger, type FastifyInstance, type FastifyReply } from 'fastify';
 import type { ApiConfig } from './config';
 import { createDiscordGateway, DiscordError, type DiscordGateway } from './discord';
+import { registerEconomyRoutes, type ApiLedger } from './economy';
 import { gameNameFor } from './names';
+import { NO_ROUNDS, type RoundDirectory } from './rounds';
 
 export const BODY_LIMIT_BYTES = 4096;
 
@@ -79,6 +83,13 @@ export interface AppDeps {
   logStream?: { write(line: string): void };
   /** Wartet die angegebene Zeit. Tests ersetzen das, um nicht wirklich zu warten. */
   sleep?: (ms: number) => Promise<void>;
+  /**
+   * Ledger für Konto, Schließfach, Hehler und Laden (seit M4). Bei LEDGER=pg Pflicht (main.ts baut
+   * PgLedger), bei LEDGER=memory ohne Angabe ein eigenes MemoryLedger.
+   */
+  ledger?: ApiLedger;
+  /** Laufende Runde für /api/join und /api/me. Ohne Angabe kennt die API keine Runde. */
+  rounds?: RoundDirectory;
 }
 
 function setBaseHeaders(reply: FastifyReply): void {
@@ -110,6 +121,18 @@ function sendError(error: unknown, log: FastifyBaseLogger, reply: FastifyReply):
   }
   log.error({ err: error }, 'Unerwarteter Fehler');
   reply.code(500).send({ error: 'internal' });
+}
+
+function resolveLedger(config: ApiConfig, deps: AppDeps, production: boolean): ApiLedger {
+  if (config.ledger === 'memory' && production) {
+    // Zweite Sperre neben loadConfig: Ein Ledger im Speicher verlöre jeden Kauf und Verkauf.
+    throw new Error('LEDGER=memory ist in Produktion nicht erlaubt');
+  }
+  if (deps.ledger !== undefined) return deps.ledger;
+  if (config.ledger === 'pg') {
+    throw new Error('LEDGER=pg braucht ein PgLedger (main.ts baut es aus DATABASE_URL)');
+  }
+  return new MemoryLedger();
 }
 
 function resolveDiscord(config: ApiConfig, deps: AppDeps): DiscordGateway {
@@ -149,6 +172,8 @@ export function buildApp(config: ApiConfig, deps: AppDeps = {}): FastifyInstance
   }
   const allowedOrigins = config.allowedOrigins === null ? null : new Set(config.allowedOrigins);
   const discord = config.authMode === 'discord' ? resolveDiscord(config, deps) : null;
+  const ledger = resolveLedger(config, deps, production);
+  const rounds = deps.rounds ?? NO_ROUNDS;
 
   const app = Fastify({
     bodyLimit: BODY_LIMIT_BYTES,
@@ -261,15 +286,29 @@ export function buildApp(config: ApiConfig, deps: AppDeps = {}): FastifyInstance
             return reply.code(403).send({ error: 'not_in_instance' });
           }
           const name = gameNameFor(uid, secret);
+          const verifiedInstance =
+            config.instanceCheck && instanceId !== undefined ? { instanceId } : {};
+          // Erst nach der Prüfung bei Discord: Konto anlegen und alte Sitzungen beenden (5.1).
+          // Ein Datenbankfehler ist kein Anmeldefehler und endet als 500.
+          const account = await ledger.login(uid);
           const ticket = issueTicket({
             uid,
             name,
             secret,
             now: now(),
-            ...(config.instanceCheck && instanceId !== undefined ? { instanceId } : {}),
+            ...verifiedInstance,
             ...(request.body.side === undefined ? {} : { side: request.body.side }),
           });
-          return { access_token: accessToken, ticket, name };
+          const session = issueSessionToken({
+            uid,
+            accountId: account.accountId,
+            epoch: account.epoch,
+            name,
+            secret,
+            now: now(),
+            ...verifiedInstance,
+          });
+          return { access_token: accessToken, ticket, name, session };
         },
       );
     } else {
@@ -281,6 +320,7 @@ export function buildApp(config: ApiConfig, deps: AppDeps = {}): FastifyInstance
           const name = sanitizeDisplayName(request.body.name ?? 'Tester');
           const uid = `dev:${randomBytes(6).toString('hex')}`;
           const { side, party } = request.body;
+          const account = await ledger.login(uid);
           const ticket = issueTicket({
             uid,
             name,
@@ -289,10 +329,22 @@ export function buildApp(config: ApiConfig, deps: AppDeps = {}): FastifyInstance
             ...(side === undefined ? {} : { side }),
             ...(party === undefined ? {} : { party }),
           });
-          return { ticket, name };
+          const session = issueSessionToken({
+            uid,
+            accountId: account.accountId,
+            epoch: account.epoch,
+            name,
+            secret,
+            now: now(),
+            ...(party === undefined ? {} : { party }),
+          });
+          return { ticket, name, session };
         },
       );
     }
+
+    // Konto, Schließfach, Hehler und Laden (seit M4): nur mit Sitzung.
+    registerEconomyRoutes(routes, { secret, ledger, rounds, now });
   });
 
   return app;

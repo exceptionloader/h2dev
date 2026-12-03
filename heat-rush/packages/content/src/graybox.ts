@@ -139,4 +139,9 @@ export const GRAYBOX_LEVEL: LevelDef = {
   // Reihenfolge ist fest: erst Crew, dann Polizei (siehe LevelDef.spawns).
   spawns: [...crewSpawns, ...policeSpawns],
   boxes,
+  // Seit M4: Schutzzonen um die Spawns beider Seiten (Prompt Kapitel 6).
+  safeZones: [
+    { side: 'crew', center: [0, 2, 0], halfExtents: [6, 3, 6] },
+    { side: 'police', center: [30, 2, -30], halfExtents: [4, 3, 4] },
+  ],
 };

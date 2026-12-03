@@ -45,6 +45,11 @@ export default tseslint.config(
                 '@heatrush/pvs-bake/*',
                 '@heatrush/fogcheck',
                 '@heatrush/fogcheck/*',
+                // Ledger (M4): Preise, Formeln, Datenbank-Treiber und Rollen kennt nur der Server.
+                '@heatrush/ledger',
+                '@heatrush/ledger/*',
+                '@heatrush/pgtest',
+                '@heatrush/pgtest/*',
               ],
               message: 'Serverseitiger Code darf nicht im Client-Bundle landen.',
             },
@@ -58,6 +63,10 @@ export default tseslint.config(
                 '**/game-server/data/**',
                 '**/tools/pvs-bake/**',
                 '**/tools/fogcheck/**',
+                // M4: Ledger und Warteschlange, auch nicht über einen relativen Pfad.
+                '**/packages/ledger/**',
+                '**/game-server/src/ledger/**',
+                '**/tools/pgtest/**',
                 '**/*.pvs',
                 '**/*.pvs?*',
               ],

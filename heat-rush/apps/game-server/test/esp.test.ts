@@ -48,6 +48,8 @@ import {
   type Player,
   type Shard,
 } from '../src/index';
+import type { BagObject } from '../src/systems/api';
+import type { LootSystem } from '../src/systems/loot';
 import { SECRET, createHarness, type Harness } from './helpers';
 
 /**
@@ -275,6 +277,69 @@ describe('ESP-Client über echte WebSockets (Blockviertel, gebackene Tabelle)', 
     const report = await rig.check();
     expect(report.findings).toEqual([]);
     expect(report.hiddenPairs).toBeGreaterThan(600);
+  });
+
+  it('keine Tasche hinter der Wand: 10 Sekunden, kein Byte (M4 4.11)', async () => {
+    const rig = await startRig();
+    const esp = new EspClient();
+    const owner = new FogClient();
+    const espPlayer = await rig.join('esp', esp, 'crew');
+    const ownerPlayer = await rig.join('owner', owner, 'crew');
+    place(espPlayer, ROOM.outside);
+    const loot = rig.shard.world.system<LootSystem>('loot');
+    const drop = (at: Vec3): BagObject => {
+      place(ownerPlayer, at);
+      const before = new Set([...loot.bagObjects()].map((bag) => bag.id));
+      ownerPlayer.comp.loot.items.push({
+        itemId: `esp-${before.size}`,
+        item: 1,
+        value: 500,
+        weight: 1,
+        volume: 1,
+        reported: false,
+      });
+      loot.dropAll(ownerPlayer, 'drop');
+      return [...loot.bagObjects()].find((bag) => !before.has(bag.id))!;
+    };
+    // Gegenprobe: eine Tasche frei sichtbar neben dem ESP-Client, dann eine im Raum ohne Öffnung.
+    // Der Besitzer bleibt im Raum: Auch ihn sieht von draußen niemand.
+    const visible = drop([ROOM.outside[0] + 2.5, 0.05, ROOM.outside[2] + 3]);
+    const hidden = drop(ROOM.inside);
+    expect(visible).toBeDefined();
+    expect(hidden).toBeDefined();
+    // Das PVS allein verriete die Tasche (beide Zellen sehen sich, unter 30 m): Erst der Strahl
+    // über das Welt-Ziel verdeckt sie.
+    const pvs = rig.shard.world.pvs;
+    const from = pvs.cellOf(ROOM.outside[0], ROOM.outside[1], ROOM.outside[2]);
+    const to = pvs.cellOf(hidden.position.x, hidden.position.y, hidden.position.z);
+    expect(from >= 0 && to >= 0 && pvs.canSee(from, to)).toBe(true);
+    expect(rig.shard.world.stats.get('world_target_overflow_total')).toBe(0);
+
+    // Spinbot mit Zoom wie oben: Kein Blickwinkel holt die Tasche durch die Wand.
+    const random = seededRandom(11);
+    await rig.run(
+      300,
+      new Map([
+        [
+          esp,
+          (tick) => ({
+            yaw: Math.floor(random() * 65536),
+            pitch: Math.floor(random() * 16000) - 8000,
+            buttons: tick % 5 < 2 ? Button.Aim : 0,
+          }),
+        ],
+      ]),
+      () => {
+        expect(rig.interest.seesObject(espPlayer, hidden.id)).toBe(false);
+      },
+    );
+    expect(rig.interest.seesObject(espPlayer, visible.id)).toBe(true);
+    // Kein Byte nennt die Lage der Tasche im Raum, die sichtbare steht sehr wohl darin.
+    expect(found(esp, [hidden.position])).toBe(0);
+    expect(found(esp, [visible.position])).toBeGreaterThan(0);
+    // Eine erratene ID der Tasche im Raum löst nichts auf.
+    expect(rig.interest.resolve(espPlayer, hidden.id)).toBeUndefined();
+    expect(rig.interest.wasKnown(espPlayer, hidden.id)).toBe(false);
   });
 
   it('nichts über einen Spieler im Schrank, solange niemand den Schrank öffnet: 30 Sekunden', async () => {

@@ -5,15 +5,18 @@ import {
   ActionKind,
   Activity,
   ArrestKind,
+  BAG_ID_BASE,
   BUTTON_MASK,
   Button,
   EntityField,
   EntityFlag,
   EntityKind,
   EventType,
+  ExtractPhase,
   Faction,
   FeedKind,
   HANDLE_MIN,
+  HELICOPTER_ID,
   HIDE_SPOT_ID_BASE,
   CONTAINER_ID_BASE,
   HidePhase,
@@ -21,11 +24,13 @@ import {
   InputDevice,
   KickReason,
   LEAD_UNKNOWN,
+  LootTier,
   ObjectKind,
   ObjectState,
   PITCH_LIMIT,
   PROTOCOL_VERSION,
   PlayerStatus,
+  RoundPhase,
   SELF_FIELD_MASK,
   SelfField,
   SelfFlag,
@@ -37,6 +42,8 @@ import {
   Weather,
   decodeClientMessage,
   diffEntityState,
+  emptyCarry,
+  emptyExtract,
   encodeServerMessage,
   fullEntityRecord,
   isPoliceOutfit,
@@ -59,7 +66,7 @@ import {
   type ServerMessage,
   type TeamMarker,
 } from '@heatrush/protocol';
-import { SimWorld, type SimInput } from '@heatrush/sim';
+import { CARRY, SimWorld, loadSpeedScale, type SimInput } from '@heatrush/sim';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import {
   GameClient,
@@ -160,6 +167,10 @@ function selfState(state: CharacterState, overrides: Partial<SelfState> = {}): S
     activityTarget: 0,
     hideSpot: 0,
     hidePhase: HidePhase.None,
+    // Seit M4: keine Beute, keine Extraction, keine Ladungen.
+    carry: emptyCarry(),
+    extract: emptyExtract(),
+    charges: 0,
     ...overrides,
   };
 }
@@ -324,9 +335,9 @@ function createRig(options: Partial<GameClientOptions> = {}): Rig {
 }
 
 describe('Anmeldung', () => {
-  it('meldet sich mit Protokoll Version 3 und Maus und Tastatur als Standardgerät an', () => {
+  it('meldet sich mit Protokoll Version 4 und Maus und Tastatur als Standardgerät an', () => {
     const { socket, client } = createRig();
-    expect(PROTOCOL_VERSION).toBe(3);
+    expect(PROTOCOL_VERSION).toBe(4);
     expect(socket.sent).toEqual([
       {
         type: 'hello',
@@ -386,8 +397,9 @@ describe('Anmeldung', () => {
       objects: [],
       team: [],
     });
-    // Status 7 gibt es nicht. Er steht hinter Kopf (8 Byte), Bewegungszustand (25) und Leben (1).
-    bytes[34] = 7;
+    // Status 8 gibt es nicht (7 ist seit M4 Extracted). Er steht hinter Kopf (8 Byte),
+    // Bewegungszustand (25) und Leben (1).
+    bytes[34] = 8;
     rig.socket.deliverBytes(bytes);
     expect(rig.client.status).toBe('closed');
     expect(rig.client.cause?.kind).toBe('protocol_error');
@@ -1180,6 +1192,43 @@ describe('Delta-Stand (docs/design/M3.md 2.3)', () => {
     expect(rig.client.getRemoteEntities((WELCOME_TICK + 4) * TICK_MS)).toEqual([]);
   });
 
+  it('Removed löscht Taschen und den Hubschrauber', () => {
+    const rig = createRig();
+    rig.welcome();
+    const bag: ObjectRecord = {
+      id: BAG_ID_BASE + 17,
+      kind: ObjectKind.Bag,
+      state: 1,
+      tier: LootTier.Bag,
+      x: 4,
+      y: 0,
+      z: -6,
+    };
+    const heli: ObjectRecord = {
+      id: HELICOPTER_ID,
+      kind: ObjectKind.Helicopter,
+      state: 0,
+      x: 0,
+      y: 60,
+      z: 0,
+      yaw: 0,
+    };
+    const door: ObjectRecord = { id: DOOR_ID_BASE, kind: ObjectKind.Door, state: ObjectState.Open };
+    rig.raw(WELCOME_TICK + 1, { objects: [bag, heli, door] });
+    expect([...rig.client.getObjects().keys()].sort()).toEqual([bag.id, heli.id, door.id].sort());
+    // Die Tasche ist sichergestellt oder aufgehoben: Wer sie weiter zeichnet, zielt ins Leere.
+    rig.raw(WELCOME_TICK + 2, { removed: [bag.id], selfMask: 0 });
+    expect(rig.client.getObjects().has(bag.id)).toBe(false);
+    expect(rig.client.getObjects().get(HELICOPTER_ID)).toEqual(heli);
+    // Der Hubschrauber fliegt ab. Feste Objekte wie die Tür bleiben.
+    rig.raw(WELCOME_TICK + 3, { removed: [HELICOPTER_ID], selfMask: 0 });
+    expect(rig.client.getObjects().has(HELICOPTER_ID)).toBe(false);
+    expect(rig.client.getObjects().get(DOOR_ID_BASE)).toEqual(door);
+    // Eine neue Tasche mit derselben ID (der Server vergibt sie zufällig) erscheint wieder.
+    rig.raw(WELCOME_TICK + 4, { objects: [{ ...bag, x: 9 }], selfMask: 0 });
+    expect(rig.client.getObjects().get(bag.id)).toEqual({ ...bag, x: 9 });
+  });
+
   it('stellt die Türen beim Anmelden auf den Stand der Level-Daten zurück', async () => {
     const level: LevelDef = {
       ...GRAYBOX_LEVEL,
@@ -1371,10 +1420,13 @@ describe('Aktionen', () => {
     expect(rig.client.sendAction(ActionKind.Respawn)).toBeNull();
     rig.welcome();
     expect(rig.client.sendAction(ActionKind.Respawn)).toBe(1);
-    expect(rig.client.sendAction(ActionKind.Respawn, 0xffffffff, 5)).toBe(2);
+    // Seit Protokoll 4 sind a und b je Art geprüft: Ein Wert außerhalb wäre beim Server ein
+    // Protokollfehler. Der Client sendet ihn gar nicht erst.
+    expect(rig.client.sendAction(ActionKind.Respawn, 0xffffffff, 5)).toBeNull();
+    expect(rig.client.sendAction(ActionKind.Extract, 3)).toBe(2);
     expect(rig.socket.actions()).toEqual([
       { type: 'action', requestId: 1, kind: ActionKind.Respawn, a: 0, b: 0 },
-      { type: 'action', requestId: 2, kind: ActionKind.Respawn, a: 0xffffffff, b: 5 },
+      { type: 'action', requestId: 2, kind: ActionKind.Extract, a: 3, b: 0 },
     ]);
     rig.client.close();
     expect(rig.client.sendAction(ActionKind.Respawn)).toBeNull();
@@ -1405,5 +1457,161 @@ describe('Aktionen', () => {
       [second, ActionError.TooEarly],
       [first, ACTION_OK],
     ]);
+  });
+});
+
+describe('Runde (seit M4)', () => {
+  const running = {
+    phase: RoundPhase.Running,
+    endTick: 72_000,
+    joinOpen: true,
+    crew: 3,
+    police: 2,
+  };
+
+  it('übernimmt Round nach Welcome und rechnet die Restzeit in Server-Ticks', () => {
+    const rounds: unknown[] = [];
+    const rig = createRig({ onRound: (round) => rounds.push({ ...round }) });
+    // Vor der Anmeldung gilt nichts davon.
+    rig.socket.deliver({ type: 'round', ...running });
+    expect(rig.client.round).toBeNull();
+    expect(rig.client.roundTicksLeft).toBeNull();
+    rig.welcome();
+    rig.socket.deliver({ type: 'round', ...running });
+    expect(rig.client.round).toEqual(running);
+    rig.snapshot(WELCOME_TICK + 1);
+    expect(rig.client.roundTicksLeft).toBe(72_000 - (WELCOME_TICK + 1));
+    rig.socket.deliver({ type: 'round', ...running, phase: RoundPhase.Final, joinOpen: false });
+    expect(rounds).toEqual([running, { ...running, phase: RoundPhase.Final, joinOpen: false }]);
+  });
+
+  it('sagt nach dem Ende der Runde keine Bewegung mehr vorher', () => {
+    const rig = createRig();
+    rig.welcome();
+    rig.snapshot(WELCOME_TICK + 1);
+    rig.ticks(4, FORWARD);
+    expect(rig.client.predictedState.z).toBeGreaterThan(rig.start.z);
+    // Die offenen Ticks waren mit Bewegung vorhergesagt: Mit dem Ende steht die Figur am
+    // bestätigten Ort.
+    rig.socket.deliver({ type: 'round', ...running, phase: RoundPhase.Ended, joinOpen: false });
+    expect(rig.client.predictedState).toEqual(rig.start);
+    rig.ticks(10, FORWARD);
+    expect(rig.client.predictedState).toEqual(rig.start);
+    expect(rig.client.stats.corrections).toBe(0);
+  });
+});
+
+describe('Aktionen aus M4', () => {
+  it('sendet keine Aktion, deren a und b nicht zur Art passen', () => {
+    const rig = createRig();
+    rig.welcome();
+    // Take nur auf Container und Delikt-Ziele, Platz 0 bis 11. Extract nur Punkt 1 bis 6.
+    // ChangeOutfit nur Outfits der Crew. DropLoot ohne Werte.
+    expect(rig.client.take(DOOR_ID_BASE, 0)).toBeNull();
+    expect(rig.client.take(CONTAINER_ID_BASE, 12)).toBeNull();
+    expect(rig.client.extract(0)).toBeNull();
+    expect(rig.client.extract(7)).toBeNull();
+    expect(rig.client.changeOutfit(32)).toBeNull();
+    expect(rig.client.sendAction(ActionKind.DropLoot, 1)).toBeNull();
+    expect(rig.socket.actions()).toEqual([]);
+  });
+
+  it('bleibt unter dem Zeitbudget des Servers: Take 4, jede andere neue Aktion 1 pro Sekunde', () => {
+    const rig = createRig();
+    rig.welcome();
+    // Take: drei am Stück (ein Platz Abstand zum Server), dann erst nach etwas über 250 ms.
+    expect(rig.client.take(CONTAINER_ID_BASE, 0)).toBe(1);
+    expect(rig.client.take(CONTAINER_ID_BASE, 1)).toBe(2);
+    expect(rig.client.take(CONTAINER_ID_BASE, 2)).toBe(3);
+    expect(rig.client.take(CONTAINER_ID_BASE, 3)).toBeNull();
+    rig.clock.now += 250;
+    expect(rig.client.take(CONTAINER_ID_BASE, 3)).toBeNull();
+    rig.clock.now += 70;
+    expect(rig.client.take(CONTAINER_ID_BASE, 3)).toBe(4);
+    // Ablegen, Extraction und Umziehen teilen sich ein Budget mit Abstand zu 1 pro Sekunde.
+    expect(rig.client.dropLoot()).toBe(5);
+    expect(rig.client.extract(2)).toBeNull();
+    rig.clock.now += 1000;
+    expect(rig.client.changeOutfit(3)).toBeNull();
+    rig.clock.now += 260;
+    expect(rig.client.changeOutfit(3)).toBe(6);
+    // Respawn hat kein eigenes Budget (wie im Server).
+    expect(rig.client.sendAction(ActionKind.Respawn)).toBe(7);
+    expect(rig.client.sendAction(ActionKind.Respawn)).toBe(8);
+    expect(rig.socket.actions().map((action) => action.kind)).toEqual([
+      ActionKind.Take,
+      ActionKind.Take,
+      ActionKind.Take,
+      ActionKind.Take,
+      ActionKind.DropLoot,
+      ActionKind.ChangeOutfit,
+      ActionKind.Respawn,
+      ActionKind.Respawn,
+    ]);
+  });
+});
+
+describe('Vorhersage mit Beute (seit M4)', () => {
+  const heavy = {
+    carry: { ...emptyCarry(), items: 12, weight: CARRY.slowFull, volume: 240, value: 4000 },
+  };
+  const forward: SimInput = { moveX: 0, moveZ: 127, yaw: 0, buttons: Button.Sprint };
+
+  it('läuft mit schwerer Beute langsamer, genau wie der Server rechnet', () => {
+    const rig = createRig();
+    rig.welcome();
+    rig.snapshot(WELCOME_TICK + 1, heavy);
+    rig.ticks(10, FORWARD);
+    const mods = { speedScale: loadSpeedScale(CARRY.slowFull) };
+    expect(mods.speedScale).toBe(CARRY.minScale);
+    let slow = rig.start;
+    let fast = rig.start;
+    for (let i = 0; i < 10; i++) {
+      slow = world.step(slow, forward, mods);
+      fast = world.step(fast, forward);
+    }
+    expect(rig.client.predictedState).toEqual(slow);
+    expect(slow.z - rig.start.z).toBeLessThan(fast.z - rig.start.z);
+    // Bestätigt der Server dasselbe, gibt es keine Korrektur.
+    rig.snapshot(FIRST_INPUT_TICK + 9, { ...heavy, state: slow });
+    expect(rig.client.stats.corrections).toBe(0);
+  });
+
+  it('rechnet die offenen Ticks neu, wenn sich die Last ändert, ohne das als Fehler zu zählen', () => {
+    const rig = createRig();
+    rig.welcome();
+    rig.snapshot(WELCOME_TICK + 1);
+    rig.ticks(6, FORWARD);
+    // Der Server meldet für den ersten Tick dieselbe Lage, aber ab jetzt schwere Beute.
+    let confirmed = rig.start;
+    confirmed = world.step(confirmed, forward);
+    rig.snapshot(FIRST_INPUT_TICK, { ...heavy, state: confirmed });
+    const mods = { speedScale: CARRY.minScale };
+    let replayed = confirmed;
+    for (let i = 0; i < 5; i++) replayed = world.step(replayed, forward, mods);
+    expect(rig.client.predictedState).toEqual(replayed);
+    expect(rig.client.stats.corrections).toBe(0);
+  });
+
+  it('steht still, solange die Buchung der Extraction aussteht, und nach der Extraction', () => {
+    const anchor = standingState();
+    const booking = {
+      ...heavy,
+      extract: { ...emptyExtract(), point: 2, phase: ExtractPhase.Booking },
+    };
+    const rig = createRig();
+    rig.welcome();
+    rig.snapshot(WELCOME_TICK + 1, { ...booking, state: anchor });
+    rig.ticks(8, FORWARD);
+    expect(rig.client.predictedState).toEqual(anchor);
+    // Nach dem Commit ist die Figur aus der Welt (Status Extracted) und rechnet ebenso nicht.
+    rig.snapshot(FIRST_INPUT_TICK + 4, {
+      status: PlayerStatus.Extracted,
+      statusTicks: 1800,
+      state: anchor,
+    });
+    rig.ticks(8, FORWARD);
+    expect(rig.client.predictedState).toEqual(anchor);
+    expect(rig.client.stats.corrections).toBe(0);
   });
 });

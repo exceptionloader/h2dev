@@ -17,6 +17,7 @@ export const STATUS_KEYS: Readonly<Record<PlayerStatus, TextKey>> = Object.freez
   [PlayerStatus.Surrendered]: 'status.surrendered',
   [PlayerStatus.Cuffed]: 'status.cuffed',
   [PlayerStatus.Jailed]: 'status.jailed',
+  [PlayerStatus.Extracted]: 'status.extracted',
 });
 
 export const DEVICE_KEYS: Readonly<Record<InputDevice, TextKey>> = Object.freeze({

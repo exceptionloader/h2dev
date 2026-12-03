@@ -2,6 +2,7 @@ import type { Side } from '@heatrush/content';
 import {
   ACTION_OK,
   ActionError,
+  ActionKind,
   Faction,
   KickReason,
   PROTOCOL_VERSION,
@@ -12,17 +13,21 @@ import {
   packEnv,
   peekHelloVersion,
   type ActionCode,
-  type ActionKind,
   type ActionMessage,
   type Env,
   type HelloMessage,
   type InputDevice,
   type InputMessage,
+  type RoundMessage,
+  RoundPhase,
 } from '@heatrush/protocol';
 import { TicketReplayGuard, verifyTicket } from '@heatrush/session';
 import type { SimWorld } from '@heatrush/sim';
-import { serverLevelFor } from './content/index';
+import { serverContentFor } from './content/loop.server';
 import type { ServerLevelDef } from './content/types';
+import { createMemoryLedgerQueue } from './ledger/memory';
+import { ClientLedgerQueue, rejectReasonOf } from './ledger/queue';
+import type { LedgerOutcome, ShardLedgerQueue } from './ledger/types';
 import { resolveLimits, type LimitOverrides, type Limits } from './limits';
 import type { Connection } from './net/connection';
 import type { CaptureSink } from './net/interest';
@@ -30,17 +35,25 @@ import { SnapshotWriter } from './net/snapshot';
 import { TokenBucket } from './rate-limit';
 import type { EnvSystem as EnvApi, InterestSystem as InterestApi } from './systems/api';
 import { ArrestSystem } from './systems/arrest';
+import { BountySystem } from './systems/bounty';
+import { CamerasSystem } from './systems/cameras';
 import { CombatSystem } from './systems/combat';
+import { CrimeSystem } from './systems/crime';
+import { DispatchSystem } from './systems/dispatch';
+import { EngagementSystem } from './systems/engagement';
 import { EnvSystem } from './systems/env';
+import { ExtractionSystem } from './systems/extraction';
+import { HeatSystem } from './systems/heat';
 import { HideSystem } from './systems/hide';
 import { InteractSystem } from './systems/interact';
 import { InterestSystem } from './systems/interest';
 import { LifecycleSystem } from './systems/lifecycle';
+import { LootSystem } from './systems/loot';
 import { MovementSystem } from './systems/movement';
 import { ObjectsSystem } from './systems/objects';
+import { RoundSystem, type RoundTiming, type ShardEnd } from './systems/round';
 import { SoundSystem } from './systems/sound';
 import type { LeaveReason, System } from './systems/system';
-import { WantedSystem } from './systems/wanted';
 import {
   NullTelemetry,
   type StatName,
@@ -51,6 +64,7 @@ import {
 import { createVisibility } from './visibility/backend';
 import { loadPvs } from './visibility/pvs';
 import {
+  PLAYER_VIS_SLOTS,
   VIS_SLOTS,
   createVisFrame,
   type Pvs,
@@ -62,11 +76,36 @@ import { CryptoRandom, type RandomSource } from './world/random';
 import { fillVisFrame } from './world/visframe';
 import { World } from './world/world';
 
-type SessionPhase = 'pending' | 'active' | 'closed';
+/**
+ * pending: noch kein gültiges Hello. joining: Ticket geprüft, die Buchung enter steht aus
+ * (docs/design/M4.md 4.1). active: Welcome ist raus, die Verbindung steuert eine Figur.
+ */
+type SessionPhase = 'pending' | 'joining' | 'active' | 'closed';
+
+/**
+ * Ein Beitritt, dessen Buchung enter aussteht. Er gehört zur Discord-ID, nicht zur Verbindung:
+ * Kommt dieselbe ID während der Buchung neu, übernimmt die neue Verbindung ihn ohne zweite
+ * Buchung. Geht die Verbindung weg, bleibt er ohne Verbindung stehen, bis das Ergebnis kommt.
+ */
+interface PendingJoin {
+  uid: string;
+  name: string;
+  side: Side;
+  party: number;
+  instanceId: string | null;
+  device: InputDevice;
+  opSeq: number;
+  /** Verbindung, die auf Welcome wartet. null: aufgegeben (Abbruch, Zeitüberschreitung). */
+  session: Session | null;
+  /** Tick, seit dem die aktuelle Verbindung wartet (Kick ServerError nach enterTimeoutTicks). */
+  since: number;
+}
 
 class Session {
   phase: SessionPhase = 'pending';
   player: Player | null = null;
+  /** Ausstehender Beitritt dieser Verbindung (Phase joining). */
+  join: PendingJoin | null = null;
   violationScore = 0;
   readonly inputBucket: TokenBucket;
   readonly actionBucket: TokenBucket;
@@ -85,6 +124,64 @@ class Session {
 }
 
 /**
+ * Budget in ganzen Einheiten: Eine Aktion kostet TICK_RATE Einheiten, jeder Tick bringt
+ * perSecond. So ist nach genau einer Sekunde wieder genau eine Aktion frei. Mit Brüchen (1/30)
+ * fehlte nach 30 Ticks ein Hauch, und ein ehrlicher Client verlöre eine Aktion.
+ */
+class TickBudget {
+  private units: number;
+  private readonly capacity: number;
+
+  constructor(private readonly perSecond: number) {
+    this.capacity = perSecond * TICK_RATE;
+    this.units = this.capacity;
+  }
+
+  refill(): void {
+    this.units = Math.min(this.capacity, this.units + this.perSecond);
+  }
+
+  tryTake(): boolean {
+    if (this.units < TICK_RATE) return false;
+    this.units -= TICK_RATE;
+    return true;
+  }
+}
+
+/**
+ * Zeitbudget der Aktionen aus M4 pro Figur (docs/design/M4.md 2.2). Es hängt an der Figur, nicht
+ * an der Verbindung: Neu verbinden füllt es nicht auf.
+ */
+class ActionBudget {
+  private readonly take: TickBudget;
+  private readonly other: TickBudget;
+
+  constructor(limits: Limits) {
+    this.take = new TickBudget(limits.actionRates.takePerSecond);
+    this.other = new TickBudget(limits.actionRates.otherPerSecond);
+  }
+
+  refill(): void {
+    this.take.refill();
+    this.other.refill();
+  }
+
+  /** Respawn hat kein eigenes Budget (nur das allgemeine der Verbindung). */
+  tryTake(kind: ActionKind): boolean {
+    switch (kind) {
+      case ActionKind.Respawn:
+        return true;
+      case ActionKind.Take:
+        return this.take.tryTake();
+      case ActionKind.DropLoot:
+      case ActionKind.Extract:
+      case ActionKind.ChangeOutfit:
+        return this.other.tryTake();
+    }
+  }
+}
+
+/**
  * Was beim Ende einer Verbindung mit der Figur passiert:
  * - hold: Sie bleibt für die Reconnect-Frist stehen (Abbruch, Zeitüberschreitung).
  * - replaced: Eine neue Verbindung desselben Kontos übernimmt sie sofort.
@@ -99,7 +196,11 @@ function fateOfKick(reason: KickReason): FigureFate {
     case KickReason.Violation:
     case KickReason.ProtocolError:
       return { remove: 'kicked' };
+    // Seit M4 auch Runde vorbei oder abgebrochen: Es gibt keine Runde mehr, in die die Figur
+    // zurückkönnte.
     case KickReason.Shutdown:
+    case KickReason.RoundOver:
+    case KickReason.ServerError:
       return { remove: 'shutdown' };
     default:
       return 'hold';
@@ -109,24 +210,40 @@ function fateOfKick(reason: KickReason): FigureFate {
 export interface SystemOptions {
   /** Wetter und Tageszeit des Shards. Standard: klar und Tag. */
   env?: Env;
+  /** Gekürzter Ablauf der Runde (Tests). Standard: ROUND aus packages/sim. */
+  round?: Partial<RoundTiming>;
+  /** ID der Runde (city_round im Ledger). Standard: eine feste Test-ID. */
+  roundId?: string;
 }
 
 /**
- * Feste Reihenfolge der Systeme pro Tick (ARCHITECTURE.md 2.3). movement läuft immer zuerst.
- * Neue Spielsysteme werden hier eingetragen. interest steht am Ende und hat keinen eigenen
- * Tick: net ruft interest.update() vor den Snapshots.
+ * Feste Reihenfolge der Systeme pro Tick (ARCHITECTURE.md 2.3). Vor allen läuft Schritt 0
+ * "Ledger-Ergebnisse" (Shard.tick), dann movement. Neue Spielsysteme werden hier eingetragen.
+ * round steht vorn, damit alle anderen im selben Tick die neue Phase sehen. interest steht am
+ * Ende und hat keinen eigenen Tick: net ruft interest.update() vor den Snapshots.
  */
 export function createSystems(options: SystemOptions = {}): System[] {
   return [
     new MovementSystem(),
+    new RoundSystem({
+      ...(options.round === undefined ? {} : { timing: options.round }),
+      ...(options.roundId === undefined ? {} : { roundId: options.roundId }),
+    }),
     new LifecycleSystem(),
-    new WantedSystem(),
+    new HeatSystem(),
+    new CamerasSystem(),
+    new EngagementSystem(),
     new CombatSystem(),
     new ArrestSystem(),
     new EnvSystem(options.env),
     new InteractSystem(),
     new HideSystem(),
     new ObjectsSystem(),
+    new CrimeSystem(),
+    new LootSystem(),
+    new ExtractionSystem(),
+    new DispatchSystem(),
+    new BountySystem(),
     new SoundSystem(),
     new InterestSystem(),
   ];
@@ -185,6 +302,21 @@ export interface ShardOptions {
    * Entwickler-Anmeldung ("dev:...") und Tickets ohne Instanz werden abgelehnt. Standard: false.
    */
   requireDiscordTickets?: boolean;
+  /**
+   * Gekürzter Ablauf der Runde in Ticks (Tests mit kurzen Runden). Standard: ROUND aus
+   * packages/sim (40 Minuten, Beitritt bis Minute 25).
+   */
+  round?: Partial<RoundTiming>;
+  /**
+   * ID der Runde (city_round im Ledger), nur zusammen mit ledger. Eine ClientLedgerQueue nennt
+   * ihre Runde selbst. Ohne ledger eröffnet der Shard eine Runde im eigenen MemoryLedger.
+   */
+  roundId?: string;
+  /**
+   * Warteschlange zum Ledger (main.ts: über PgLedger oder MemoryLedger). Standard: ein eigenes
+   * MemoryLedger mit derselben Warteschlange wie in Produktion, synchron gebucht in pumpLedger.
+   */
+  ledger?: ShardLedgerQueue;
 }
 
 /** Form einer Discord-Konto-ID (Snowflake): nur Ziffern. */
@@ -222,6 +354,11 @@ export class Shard {
   private readonly snapshots: SnapshotWriter;
   private readonly interest: InterestApi;
   private readonly env: EnvApi;
+  private readonly round: RoundSystem;
+  /** Zuletzt an alle gemeldete Phase der Runde (Round bei jedem Wechsel). */
+  private sentPhase: RoundPhase;
+  /** Zeitbudget für Take und für die übrigen neuen Aktionen, pro Figur (docs/design/M4.md 2.2). */
+  private readonly actionBudgets = new Map<number, ActionBudget>();
   private readonly visFrame: VisFrame = createVisFrame();
   /** Belegte Plätze der Sichtbarkeitsberechnung (Player.visSlot). */
   private readonly usedSlots = new Uint8Array(VIS_SLOTS);
@@ -243,6 +380,15 @@ export class Shard {
   private readonly nextSpawn: Record<Side, number> = { crew: 0, police: 0 };
   /** Bis zu diesem Tick zählen zu frühe Eingaben bei niemandem: Der Server war im Rückstand. */
   private serverLateGraceUntilTick = 0;
+  /** Beitritte mit ausstehender Buchung enter, nach Discord-ID und nach opSeq. */
+  private readonly joinsByUid = new Map<string, PendingJoin>();
+  private readonly joinsBySeq = new Map<number, PendingJoin>();
+  /** Ergebnisse, die pumpLedger beim Abholen der Beitritte mitnahm: Sie gehen in Schritt 0. */
+  private ledgerInbox: LedgerOutcome[] = [];
+  /** Ein Lebenszeichen meldete "aborted": Abbruch in Schritt 0 des nächsten Ticks. */
+  private abortRequested = false;
+  /** Ende des Shards, nachdem alle getrennt sind (finished()). */
+  private ended: ShardEnd | null = null;
 
   constructor(options: ShardOptions) {
     this.secret = options.sessionSecret;
@@ -252,13 +398,29 @@ export class Shard {
     this.limits = resolveLimits(options.limits);
     this.ticksBehind = options.ticksBehind ?? (() => 0);
     this.requireDiscordTickets = options.requireDiscordTickets ?? false;
-    // Jede Figur braucht einen Platz in der Sichtbarkeitsberechnung.
-    if (this.maxPlayers > VIS_SLOTS) {
-      throw new Error(`maxPlayers darf höchstens ${VIS_SLOTS} sein`);
+    // Jede Figur braucht einen Platz in der Sichtbarkeitsberechnung. Seit M4 nur die ersten 80:
+    // Die übrigen gehören den Welt-Zielen (Taschen, Hubschrauber, docs/design/M4.md 4.11).
+    if (this.maxPlayers > PLAYER_VIS_SLOTS) {
+      throw new Error(`maxPlayers darf höchstens ${PLAYER_VIS_SLOTS} sein`);
     }
     const level = options.sim.level;
-    const content = options.content ?? serverLevelFor(level.id, level.killY);
+    const content = options.content ?? serverContentFor(level.id, level.killY);
     const pvs = options.pvs ?? loadPvs({ level, content, file: null });
+    // Ohne Angabe bucht der Shard in einem eigenen MemoryLedger, mit derselben Warteschlange wie
+    // in Produktion. Die Runde dazu eröffnet er selbst (in Produktion main.ts mit openRound).
+    let ledger = options.ledger;
+    let roundId = options.roundId;
+    if (!ledger) {
+      if (roundId !== undefined) throw new Error('ShardOptions.roundId nur zusammen mit ledger');
+      const memory = createMemoryLedgerQueue({ clock: this.now, now: this.now });
+      ledger = memory.queue;
+    }
+    if (ledger instanceof ClientLedgerQueue) {
+      if (roundId !== undefined && roundId !== ledger.roundId) {
+        throw new Error('ShardOptions.roundId passt nicht zur Runde der Warteschlange');
+      }
+      roundId = ledger.roundId;
+    }
     this.world = new World({
       sim: options.sim,
       random: options.random ?? new CryptoRandom(),
@@ -271,13 +433,18 @@ export class Shard {
         options.visibility ??
         createVisibility({ mode: 'inline', sim: options.sim, pvs, limits: this.limits }),
       ...(options.capture ? { capture: options.capture } : {}),
+      ledger,
       onViolation: (player, kind, weight, detail) => {
         const session = this.sessionByPlayer.get(player.id);
         if (session) this.addViolation(session, kind, weight, detail);
       },
     });
     const systems = [
-      ...createSystems(options.env === undefined ? {} : { env: options.env }),
+      ...createSystems({
+        ...(options.env === undefined ? {} : { env: options.env }),
+        ...(options.round === undefined ? {} : { round: options.round }),
+        ...(roundId === undefined ? {} : { roundId }),
+      }),
       ...(options.extraSystems ?? []),
     ];
     for (const system of systems) {
@@ -291,7 +458,37 @@ export class Shard {
     this.world.installSystems(systems);
     this.interest = this.world.system<InterestApi>('interest');
     this.env = this.world.system<EnvApi>('env');
+    this.round = this.world.system<RoundSystem>('round');
+    this.sentPhase = this.round.announcedPhase();
     this.snapshots = new SnapshotWriter(this.world);
+    if (ledger instanceof ClientLedgerQueue) {
+      ledger.attach({
+        stats: this.world.stats,
+        telemetry: this.telemetry,
+        tick: () => this.world.tick,
+      });
+    }
+  }
+
+  /** ID der Runde im Ledger. */
+  get roundId(): string {
+    return this.round.roundId();
+  }
+
+  /**
+   * Wie der Shard endete (Ende der Runde, Abbruch, closeRound ohne Commit), sobald alle getrennt
+   * sind. null, solange er läuft. server.ts beendet daraufhin den Prozess (main.ts).
+   */
+  finished(): ShardEnd | null {
+    return this.ended;
+  }
+
+  /**
+   * Das Lebenszeichen an die Datenbank meldete "aborted" (docs/design/M4.md 4.2): Die Runde
+   * bricht im nächsten Tick ab. Zwischen zwei Ticks aufrufen, nie im Tick.
+   */
+  abortRound(): void {
+    this.abortRequested = true;
   }
 
   get currentTick(): number {
@@ -456,35 +653,166 @@ export class Shard {
       return;
     }
 
-    if (this.world.players.size >= this.maxPlayers) {
+    // Die Seite steht nur im signierten Ticket. Der Client kann sie hier nicht wählen.
+    const side: Side = result.claims.side;
+    const claims = {
+      uid,
+      name,
+      side,
+      party: result.claims.party ?? 0,
+      instanceId: result.claims.iid ?? null,
+      device: message.device,
+    };
+
+    // Steht für dieses Konto schon eine Buchung enter aus (Reconnect während des Beitritts),
+    // übernimmt die neue Verbindung den Beitritt. Eine zweite Buchung gibt es nicht.
+    const waiting = this.joinsByUid.get(uid);
+    if (waiting) {
+      if (waiting.side !== side) {
+        this.kick(session, KickReason.SideLocked, 'side_locked');
+        return;
+      }
+      if (waiting.session) this.kick(waiting.session, KickReason.Replaced, 'replaced');
+      Object.assign(waiting, { name, party: claims.party, instanceId: claims.instanceId });
+      waiting.device = message.device;
+      this.waitForEnter(session, waiting);
+      return;
+    }
+
+    // Beitritt nur bis joinUntilTick, und wer schon in der Runde war, nur auf seiner ersten
+    // Seite. Beides rechnet die Runde in Ticks, nicht der Client.
+    const join = this.round.canJoin(uid, side);
+    if (join !== 'ok') {
+      this.kick(
+        session,
+        join === 'sideLocked' ? KickReason.SideLocked : KickReason.RoundClosed,
+        join === 'sideLocked' ? 'side_locked' : 'round_closed',
+      );
+      return;
+    }
+    // Wartende Beitritte belegen schon einen Platz: Sonst ließen sich mit vielen gleichzeitigen
+    // Anmeldungen mehr Figuren in die Welt holen, als der Shard trägt.
+    if (this.world.players.size + this.waitingJoins() >= this.maxPlayers) {
       this.kick(session, KickReason.ServerFull, 'full');
       return;
     }
 
-    // Die Seite steht nur im signierten Ticket. Der Client kann sie hier nicht wählen.
-    const side: Side = result.claims.side;
+    // Erst die Buchung, dann Welcome und Spawn (docs/design/M4.md 4.1): Die Datenbank prüft
+    // Seite und andere laufende Runden des Kontos über alle Shards hinweg.
+    const opSeq = this.world.ledger.submit(
+      this.round.name,
+      { kind: 'enter', roundId: this.round.roundId(), uid, side },
+      0,
+    );
+    const pending: PendingJoin = { ...claims, opSeq, session: null, since: tick };
+    this.joinsByUid.set(uid, pending);
+    this.joinsBySeq.set(opSeq, pending);
+    this.waitForEnter(session, pending);
+    // Gleich weitergeben, nicht erst nach dem nächsten Tick: Hello kommt immer zwischen zwei
+    // Ticks an. Antwortet das Ledger sofort (MemoryLedger), kommt Welcome noch in diesem Aufruf.
+    this.pumpLedger();
+  }
+
+  /** Zahl der Beitritte, auf die gerade eine Verbindung wartet. */
+  private waitingJoins(): number {
+    let count = 0;
+    for (const join of this.joinsByUid.values()) if (join.session) count++;
+    return count;
+  }
+
+  /** Die Verbindung wartet auf das Ergebnis von enter. Sie zählt nicht mehr als unangemeldet. */
+  private waitForEnter(session: Session, join: PendingJoin): void {
+    if (session.phase === 'pending') this.pendingCount--;
+    session.phase = 'joining';
+    session.join = join;
+    join.session = session;
+    join.since = this.world.tick;
+  }
+
+  /**
+   * Ergebnis der Buchung enter eines Beitritts. Erst nach dem Commit entsteht die Figur und
+   * gehen Welcome und Round raus. Ist niemand mehr da, der wartet, verlässt das Konto die Runde
+   * gleich wieder (leave leert city_round, sonst wäre es bis zum Rundenende gesperrt).
+   */
+  private finishJoin(join: PendingJoin, outcome: LedgerOutcome): void {
+    this.joinsBySeq.delete(join.opSeq);
+    if (this.joinsByUid.get(join.uid) === join) this.joinsByUid.delete(join.uid);
+    const session = join.session;
+    join.session = null;
+    if (session) session.join = null;
+    const result = outcome.result;
+    if (!result.ok || result.data.kind !== 'enter') {
+      if (!result.ok && result.error === 'round_aborted') this.round.abort();
+      if (session) this.kickRejectedJoin(session, outcome);
+      return;
+    }
+    const { accountId, prybar, charges } = result.data;
+    this.round.admit(join.uid, join.side, accountId);
+    const open = session?.phase === 'joining' && this.round.canJoin(join.uid, join.side) === 'ok';
+    if (!session || !open || this.world.players.size >= this.maxPlayers) {
+      if (session) {
+        const closed = this.round.canJoin(join.uid, join.side) !== 'ok';
+        this.kick(
+          session,
+          closed ? KickReason.RoundClosed : KickReason.ServerFull,
+          closed ? 'round_closed' : 'full',
+        );
+      }
+      if (this.round.phase() === RoundPhase.Running || this.round.phase() === RoundPhase.Final) {
+        this.world.ledger.submit(
+          this.round.name,
+          { kind: 'leave', roundId: this.round.roundId(), accountId, activeMinutes: 0 },
+          0,
+        );
+      }
+      return;
+    }
+
+    const tick = this.world.tick;
     // Jede Seite hat eigene Spawns. Niemand steigt am Sammelpunkt der Gegenseite ein.
+    const side = join.side;
     const spawnIndex = this.nextSpawn[side]++;
     const player = new Player({
       id: this.allocatePlayerId(),
-      uid,
-      name,
-      instanceId: result.claims.iid ?? null,
+      uid: join.uid,
+      name: join.name,
+      instanceId: join.instanceId,
       faction: side === 'police' ? Faction.Police : Faction.Crew,
       side,
       // Die Party steht nur im signierten Ticket (wie die Seite). Team: gleiche Seite und
       // gleiche Party ungleich 0.
-      party: result.claims.party ?? 0,
+      party: join.party,
       visSlot: this.allocateVisSlot(),
-      device: message.device,
+      device: join.device,
       spawnIndex,
       state: this.world.sim.spawnStateFor(side, spawnIndex),
       yaw: this.world.sim.spawnYawFor(side, spawnIndex),
       tick,
     });
     this.world.addPlayer(player);
-    this.playersByUid.set(uid, player);
-    this.attach(session, player, message.device, false);
+    this.playersByUid.set(join.uid, player);
+    this.attach(session, player, join.device, false);
+    // Ausrüstung aus derselben Buchung: Self.Gear stimmt ab dem ersten Snapshot, und der
+    // Geldautomat weist einen Spieler ohne Brecheisen oder Ladung sofort ab statt erst nach dem
+    // Aufbrechen. Erst nach attach, weil crime.onJoin den Stand als unbekannt anlegt.
+    this.world.findSystem<CrimeSystem>('crime')?.setGear(player, prybar, charges);
+  }
+
+  /** Abgelehnter Beitritt: Grund nur als Kick-Grund, ohne Angaben aus dem Ledger. */
+  private kickRejectedJoin(session: Session, outcome: LedgerOutcome): void {
+    switch (rejectReasonOf(outcome.result)) {
+      case 'side_locked':
+        this.kick(session, KickReason.SideLocked, 'side_locked');
+        return;
+      case 'round_closed':
+      case 'not_in_round':
+        this.kick(session, KickReason.RoundClosed, 'round_closed');
+        return;
+      default:
+        // Konto in einer anderen laufenden Runde, Abbruch der Runde, Alarm im Ledger: Die
+        // Buchung kam nicht durch. Der Client zeigt das offen als Server-Fehler.
+        this.kick(session, KickReason.ServerError, 'enter_rejected');
+    }
   }
 
   /** Verbindet eine angemeldete Sitzung mit einer Figur und schickt Welcome. */
@@ -506,8 +834,9 @@ export class Shard {
     }
     player.carriedViolationScore = 0;
     session.player = player;
+    if (session.phase === 'pending') this.pendingCount--;
     session.phase = 'active';
-    this.pendingCount--;
+    session.join = null;
     this.sessionByPlayer.set(player.id, session);
     for (const system of this.world.systems) system.onJoin?.(player, resumed);
 
@@ -526,18 +855,111 @@ export class Shard {
         state: player.state,
       }),
     );
+    // Round steht wie Welcome und ActionResult nicht im Mitschnitt: Sie kommt vor dem ersten
+    // Interest-Protokoll und nennt keine Figur (nur die Zahl pro Seite).
+    session.conn.send(encodeServerMessage(this.roundMessage()));
+    if (!this.actionBudgets.has(player.id)) {
+      this.actionBudgets.set(player.id, new ActionBudget(this.limits));
+    }
     this.telemetry.emit({ type: 'join', tick, uid: player.uid, playerId: player.id, resumed });
+  }
+
+  /** Nachricht Round mit der aktuellen Phase und der (träge erneuerten) Punktetafel. */
+  private roundMessage(): RoundMessage {
+    const score = this.round.scoreboard(this.limits.round.scoreboardTicks);
+    return {
+      type: 'round',
+      phase: this.round.announcedPhase(),
+      endTick: this.round.endTick(),
+      joinOpen: this.round.joinOpen(),
+      // Die Leitung hat ein Byte pro Seite. Mehr als 255 Figuren hat kein Shard.
+      crew: Math.min(255, score.crew),
+      police: Math.min(255, score.police),
+    };
+  }
+
+  /** Schickt Round an alle angemeldeten Verbindungen, wenn sich die Phase geändert hat. */
+  private broadcastRoundPhase(): void {
+    const phase = this.round.announcedPhase();
+    if (phase === this.sentPhase) return;
+    this.sentPhase = phase;
+    const bytes = encodeServerMessage(this.roundMessage());
+    for (const session of this.sessions.values()) {
+      if (session.phase === 'active' && session.player) session.conn.send(bytes);
+    }
+  }
+
+  /**
+   * Zwischen zwei Ticks (server.ts nach jedem Tick): gibt neue Buchungen an das Ledger weiter
+   * und sammelt fertige Antworten. Nie im Tick aufrufen. Wartet nie.
+   */
+  pumpLedger(): void {
+    const queue = this.world.ledgerQueue;
+    queue.pump();
+    // Beitritte entstehen zwischen den Ticks, wie bisher beim Hello: Ist enter gebucht, kommen
+    // Welcome und Spawn sofort. Alle anderen Ergebnisse warten auf Schritt 0 des nächsten Ticks.
+    if (this.joinsBySeq.size === 0) return;
+    for (const outcome of queue.drain()) {
+      const join = this.joinsBySeq.get(outcome.opSeq);
+      if (join) this.finishJoin(join, outcome);
+      else this.ledgerInbox.push(outcome);
+    }
+  }
+
+  /**
+   * Schritt 0 eines Ticks: alle fertigen Buchungen nach opSeq an ihre Besitzer. round_aborted
+   * bricht die Runde ab, egal wessen Buchung es traf (docs/design/M4.md 5.5).
+   */
+  private deliverLedger(): void {
+    const drained = this.world.ledgerQueue.drain();
+    const outcomes =
+      this.ledgerInbox.length === 0
+        ? drained
+        : [...this.ledgerInbox, ...drained].sort((a, b) => a.opSeq - b.opSeq);
+    this.ledgerInbox = [];
+    if (this.abortRequested) {
+      this.abortRequested = false;
+      this.round.abort();
+    }
+    for (const outcome of outcomes) {
+      const join = this.joinsBySeq.get(outcome.opSeq);
+      if (join) {
+        this.finishJoin(join, outcome);
+        continue;
+      }
+      if (!outcome.result.ok && outcome.result.error === 'round_aborted') this.round.abort();
+      this.world.findSystem(outcome.owner)?.onLedger?.(outcome);
+    }
+  }
+
+  /**
+   * Nach dem Ende (Commit von closeRound plus endKickTicks) oder einem Abbruch: alle Verbindungen
+   * mit Grund trennen, auch wartende Beitritte. finished() meldet es danach an server.ts.
+   */
+  private applyRoundEnd(): void {
+    const end = this.round.result();
+    if (!end || this.ended) return;
+    this.ended = end;
+    const reason = end.reason === 'over' ? KickReason.RoundOver : KickReason.ServerError;
+    const detail = end.reason === 'over' ? 'round_over' : `round_${end.reason}`;
+    for (const session of [...this.sessions.values()]) this.kick(session, reason, detail);
+    // Auch Figuren ohne Verbindung (Reconnect-Frist) gehen: Es gibt keine Runde mehr, in die sie
+    // zurückkönnten. Die Runde läuft nicht mehr, also bucht round dafür kein leave (closeRound
+    // oder die Absturz-Regel der Datenbank leeren city_round).
+    for (const player of [...this.world.players.values()]) {
+      this.removeFigure(player, 'shutdown', detail);
+    }
   }
 
   /**
    * Kleinster freier Platz der Sichtbarkeitsberechnung, der seit VIS_SLOT_REUSE_TICKS frei ist.
-   * maxPlayers <= VIS_SLOTS sichert einen freien Platz. Nur wenn alle freien Plätze gerade erst
-   * frei wurden (fast 128 Spieler mit Wechseln), kommt der am längsten freie zum Zug.
+   * maxPlayers <= PLAYER_VIS_SLOTS sichert einen freien Platz. Nur wenn alle freien Plätze gerade
+   * erst frei wurden (fast 80 Spieler mit Wechseln), kommt der am längsten freie zum Zug.
    */
   private allocateVisSlot(): number {
     const tick = this.world.tick;
     let oldest = -1;
-    for (let slot = 0; slot < VIS_SLOTS; slot++) {
+    for (let slot = 0; slot < PLAYER_VIS_SLOTS; slot++) {
       if (this.usedSlots[slot] !== 0) continue;
       const at = this.slotReusableAt[slot]!;
       if (at <= tick) {
@@ -677,6 +1099,19 @@ export class Shard {
       this.addViolation(session, 'rate_limit', this.limits.violationWeights.rateLimit, 'action');
       return;
     }
+    // Dazu ein eigenes Zeitbudget pro Figur für die Aktionen aus M4: Take 4, die übrigen 1 pro
+    // Sekunde. Ein ehrlicher Client bleibt darunter (client-core hält dasselbe Budget ein).
+    const budget = this.actionBudgets.get(player.id);
+    if (budget && !budget.tryTake(message.kind)) {
+      player.droppedActions++;
+      this.addViolation(
+        session,
+        'rate_limit',
+        this.limits.violationWeights.rateLimit,
+        'action_kind',
+      );
+      return;
+    }
     const system = this.actionRoutes.get(message.kind);
     const code: ActionCode = system?.onAction?.(player, message) ?? ActionError.Unsupported;
     if (code !== ACTION_OK) {
@@ -705,6 +1140,11 @@ export class Shard {
     this.backlog();
     const tick = this.world.advanceTick();
 
+    // 0. Ledger-Ergebnisse: Jede seit dem letzten Tick fertige Buchung geht, nach opSeq sortiert,
+    // an onLedger des Systems, das sie eingereiht hat. Erst hier ändert sich der Spielzustand.
+    this.deliverLedger();
+    for (const budget of this.actionBudgets.values()) budget.refill();
+
     for (const session of [...this.sessions.values()]) {
       if (session.phase === 'closed') continue;
       session.inputBucket.refill();
@@ -718,6 +1158,15 @@ export class Shard {
       if (session.phase === 'pending') {
         if (tick - session.connectedTick > this.limits.helloTimeoutTicks) {
           this.kick(session, KickReason.Timeout, 'hello_timeout');
+        }
+        continue;
+      }
+      if (session.phase === 'joining') {
+        // Die Buchung bleibt eingereiht und wird nie aufgegeben. Kommt ihr Commit später, verlässt
+        // das Konto die Runde gleich wieder (finishJoin).
+        const join = session.join;
+        if (join && tick - join.since > this.limits.round.enterTimeoutTicks) {
+          this.kick(session, KickReason.ServerError, 'enter_timeout');
         }
         continue;
       }
@@ -744,6 +1193,8 @@ export class Shard {
 
     // 1. movement, 2. Spielsysteme in fester Reihenfolge (createSystems).
     for (const system of this.world.systems) system.tick?.(tick);
+    this.broadcastRoundPhase();
+    this.applyRoundEnd();
 
     // 3. net. Zuerst die Sichtbarkeit: Der Frame mit dem Stand nach allen Systemen geht an die
     // Berechnung (der Haupt-Thread wartet nie auf sie), dann entscheidet interest aus den
@@ -828,6 +1279,11 @@ export class Shard {
   private closeSession(session: Session, detail: string, fate: FigureFate): void {
     if (session.phase === 'closed') return;
     if (session.phase === 'pending') this.pendingCount--;
+    // Ein wartender Beitritt bleibt ohne Verbindung stehen, bis das Ergebnis von enter kommt.
+    if (session.join) {
+      if (session.join.session === session) session.join.session = null;
+      session.join = null;
+    }
     session.phase = 'closed';
     this.sessions.delete(session.conn);
     const player = session.player;
@@ -859,6 +1315,7 @@ export class Shard {
       session.player = null;
     }
     this.world.removePlayer(player);
+    this.actionBudgets.delete(player.id);
     this.usedSlots[player.visSlot] = 0;
     this.slotReusableAt[player.visSlot] = this.world.tick + VIS_SLOT_REUSE_TICKS;
     if (this.playersByUid.get(player.uid) === player) this.playersByUid.delete(player.uid);

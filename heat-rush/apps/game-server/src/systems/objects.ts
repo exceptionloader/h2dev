@@ -9,6 +9,7 @@ import {
 import { BODY, INTERACT, bodyOverlapsBox, type Vec3 } from '@heatrush/sim';
 import { LOOT_TABLES } from '../content/loot';
 import type { LootTable } from '../content/types';
+import type { LedgerOutcome } from '../ledger/types';
 import type { Player } from '../world/player';
 import type { World } from '../world/world';
 import {
@@ -21,8 +22,10 @@ import {
   type InteractTarget,
   type MovementApi,
   type ObjectsSystem as ObjectsApi,
+  type RoundApi,
   type SoundSystem,
 } from './api';
+import { roundRunning } from './round';
 
 /** Achsenparalleler Quader, der eine Tür ganz enthält (bei einer gedrehten Tür größer als sie). */
 export interface DoorBounds {
@@ -115,6 +118,9 @@ const DENIED_BUSY: InteractDenied = Object.freeze({ denied: 'busy' });
 const DENIED_STATE: InteractDenied = Object.freeze({ denied: 'state' });
 const DENIED_TARGET: InteractDenied = Object.freeze({ denied: 'target' });
 
+/** Art des Delikts im Ledger für Behälter (Incident kennt sie nicht, docs/design/M4.md 4.11). */
+const CONTAINER_CRIME = 6;
+
 /** Zugabe auf den Suchradius um eine Tür (Meter), damit das Raster niemanden am Rand auslässt. */
 const DOORWAY_MARGIN = 0.1;
 
@@ -127,6 +133,9 @@ const DOORWAY_MARGIN = 0.1;
  * - Container: Öffnen dauert nach Größe 45 oder 90 Ticks, leer und voll gleich lang. Der Inhalt
  *   entsteht erst beim ersten Öffnen aus world.random und geht nur an den, der geöffnet hat.
  *   Vorher gibt es ihn nirgends, auch nicht im Server: Es gibt nichts auszulesen.
+ * - Nehmen (M4, docs/design/M4.md 4.11): loot reserviert einen Platz, bis mintLoot gebucht ist.
+ *   Der erste Griff an einen Container legt mit openCrime (Art 6, ohne Alarm) den
+ *   Delikt-Eintrag an, an dem alle Stücke dieses Containers hängen.
  */
 export class ObjectsSystem implements ObjectsApi {
   readonly name = 'objects';
@@ -138,11 +147,19 @@ export class ObjectsSystem implements ObjectsApi {
   private readonly bounds = new Map<number, DoorBounds>();
   /** Geöffnete Container mit ihrem Inhalt für den Rest der Runde. */
   private readonly contents = new Map<number, readonly number[]>();
+  /** Plätze je Container, auf deren Buchung mintLoot loot gerade wartet. */
+  private readonly reserved = new Map<number, Set<number>>();
+  /** Delikt-Eintrag je Container: > 0 gebucht, 0 Buchung steht aus. Fehlt: noch keiner. */
+  private readonly crimeEvents = new Map<number, number>();
+  /** Ausstehende Buchung openCrime je Container (opSeq). */
+  private readonly crimeOps = new Map<number, number>();
+  private round: RoundApi | undefined;
 
   init(world: World): void {
     this.world = world;
     this.movement = world.system<MovementApi>('movement');
     this.sound = world.findSystem<SoundSystem>('sound');
+    this.round = world.findSystem<RoundApi>('round');
     for (const object of world.objects.values()) {
       if (object.kind === 'door') this.bounds.set(object.id, doorBounds(object.def));
     }
@@ -168,6 +185,111 @@ export class ObjectsSystem implements ObjectsApi {
       default:
         // Verstecke haben keinen Zustand, den jemand abfragen dürfte.
         return undefined;
+    }
+  }
+
+  itemAt(id: number, slot: number): number | undefined {
+    const items = this.contents.get(id);
+    if (items === undefined || !Number.isInteger(slot) || slot < 0 || slot >= items.length) {
+      return undefined;
+    }
+    return items[slot];
+  }
+
+  takeFrom(id: number, slot: number): number | undefined {
+    const item = this.itemAt(id, slot);
+    if (item === undefined || item === 0) return undefined;
+    // Ein genommener Platz bleibt mit item 0 stehen: Die Plätze verschieben sich nie
+    // (docs/design/M4.md 2.3), sonst meinte ein später gesendetes Take ein anderes Stück.
+    const items = [...this.contents.get(id)!];
+    items[slot] = 0;
+    this.contents.set(id, items);
+    return item;
+  }
+
+  /** Inhalt eines geöffneten Containers wie in Contents (0 = genommen), sonst undefined. */
+  contentsOf(id: number): number[] | undefined {
+    const items = this.contents.get(id);
+    return items === undefined ? undefined : [...items];
+  }
+
+  /** Gegenstand eines belegten, nicht reservierten Platzes. Ändert nichts. */
+  peekSlot(id: number, slot: number): number | undefined {
+    const item = this.itemAt(id, slot);
+    if (item === undefined || item === 0 || this.reserved.get(id)?.has(slot) === true) {
+      return undefined;
+    }
+    return item;
+  }
+
+  /** Reserviert den Platz für loot, bis mintLoot gebucht ist. Liefert den Gegenstand. */
+  reserveSlot(id: number, slot: number): number | undefined {
+    const item = this.peekSlot(id, slot);
+    if (item === undefined) return undefined;
+    let slots = this.reserved.get(id);
+    if (!slots) {
+      slots = new Set();
+      this.reserved.set(id, slots);
+    }
+    slots.add(slot);
+    return item;
+  }
+
+  /** Buchung abgelehnt: Der Platz ist wieder frei. */
+  releaseSlot(id: number, slot: number): void {
+    this.reserved.get(id)?.delete(slot);
+  }
+
+  /** Buchung steht: Der Platz ist leer (Contents zeigt item 0). */
+  confirmSlot(id: number, slot: number): void {
+    if (this.reserved.get(id)?.delete(slot) !== true) return;
+    this.takeFrom(id, slot);
+  }
+
+  /**
+   * Delikt-Eintrag des Containers für mintLoot: > 0 gebucht, 0 Buchung steht aus (der erste
+   * Griff bucht hier openCrime auf das Konto von player), -1 nicht möglich (Runde zu, kein Konto).
+   */
+  crimeEventFor(player: Player, id: number): number {
+    const known = this.crimeEvents.get(id);
+    if (known !== undefined) return known;
+    const account = this.round?.accountOf(player);
+    if (account === undefined || !this.round || !roundRunning(this.round)) return -1;
+    const opSeq = this.world.ledger.submit(
+      this.name,
+      {
+        kind: 'openCrime',
+        roundId: this.round.roundId(),
+        accountId: account,
+        targetKey: `container:${this.world.level.id}:${id}`,
+        crime: CONTAINER_CRIME,
+        tick: this.world.tick,
+        reported: false,
+        useCharge: false,
+      },
+      id,
+    );
+    this.crimeEvents.set(id, 0);
+    this.crimeOps.set(id, opSeq);
+    return 0;
+  }
+
+  /** Stand des Delikt-Eintrags ohne Buchung: > 0 gebucht, 0 steht aus, undefined keiner. */
+  crimeEventOf(id: number): number | undefined {
+    return this.crimeEvents.get(id);
+  }
+
+  onLedger(outcome: LedgerOutcome): void {
+    if (outcome.op.kind !== 'openCrime') return;
+    const id = outcome.tag;
+    if (this.crimeOps.get(id) !== outcome.opSeq) return;
+    this.crimeOps.delete(id);
+    const result = outcome.result;
+    // Abgelehnt: Der nächste Griff versucht es neu. Wer gerade wartet, bekommt eine Absage.
+    if (result.ok && result.data.kind === 'openCrime') {
+      this.crimeEvents.set(id, result.data.crimeEventId);
+    } else {
+      this.crimeEvents.delete(id);
     }
   }
 

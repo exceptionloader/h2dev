@@ -9,6 +9,7 @@ import { Texture } from '@babylonjs/core/Materials/Textures/texture';
 import { Color3, Color4 } from '@babylonjs/core/Maths/math.color';
 import { Quaternion, Vector3, Vector4 } from '@babylonjs/core/Maths/math.vector';
 import { CreateBox } from '@babylonjs/core/Meshes/Builders/boxBuilder';
+import { CreateCylinder } from '@babylonjs/core/Meshes/Builders/cylinderBuilder';
 import { CreatePlane } from '@babylonjs/core/Meshes/Builders/planeBuilder';
 import { Mesh } from '@babylonjs/core/Meshes/mesh';
 import { TransformNode } from '@babylonjs/core/Meshes/transformNode';
@@ -23,6 +24,7 @@ import { pitchToRadians, yawToRadians, type RemoteEntity } from '@heatrush/clien
 import {
   CONTAINER_KINDS,
   type BoxDef,
+  type SafeZoneDef,
   type BoxKind,
   type DoorDef,
   type HideSpotDef,
@@ -30,6 +32,8 @@ import {
 } from '@heatrush/content';
 import {
   Activity,
+  CrimeTargetPhase,
+  CrimeTargetType,
   EntityFlag,
   Faction,
   ObjectKind,
@@ -37,11 +41,16 @@ import {
   PlayerStatus,
   Weather,
   dequantizePos,
+  unpackCrimeTargetState,
   isPoliceOutfit,
   unpackEnv,
   unpackLook,
   unpackYaw8,
+  type BagRecord,
+  type CameraRecord,
   type ContainerRecord,
+  type CrimeTargetRecord,
+  type HelicopterRecord,
   type ObjectRecord,
 } from '@heatrush/protocol';
 import {
@@ -86,6 +95,19 @@ const SKY_FOG = new Color3(0.66, 0.68, 0.7);
 const SKY_NIGHT = new Color3(0.05, 0.07, 0.12);
 
 /** Maße eines Containers nach Größe: Breite, Höhe, Tiefe in Metern. */
+/** Blinktakt des Alarms an einem Delikt-Ziel (ms je Phase). */
+const ALARM_BLINK_MS = 280;
+/** Zeitkonstante, mit der der Hubschrauber seiner gemeldeten Lage folgt (ms). */
+const HELICOPTER_SMOOTH_MS = 350;
+/** Ab so weit springt der Hubschrauber, statt zu gleiten (Meter): neue Meldung nach langer Pause. */
+const HELICOPTER_JUMP = 60;
+/** Radius des Lichtkegels am Boden (Meter). Rein zur Anzeige: Wen er sucht, steht nur in Incident. */
+const HELICOPTER_CONE_RADIUS = 9;
+/** Höhe der Säule über einem Extraction-Punkt (Meter). Die Höhe des Punkts nennt der Server nicht. */
+const ZONE_COLUMN_HEIGHT = 40;
+/** Der Zielpunkt einer Tasche liegt so weit über dem Boden (wie im Server). */
+const BAG_POINT_HEIGHT = 0.25;
+
 const CONTAINER_SIZES = {
   small: [0.5, 0.5, 0.4],
   large: [0.9, 0.7, 0.6],
@@ -127,6 +149,37 @@ interface ContainerView {
   readonly root: TransformNode;
   readonly lid: TransformNode;
   open: boolean;
+}
+
+/** Kasse oder Geldautomat (M4). Die Lade fährt aus, wenn das Ziel offen oder leer ist. */
+interface CrimeTargetView {
+  readonly root: TransformNode;
+  readonly drawer: TransformNode;
+  readonly cash: Mesh;
+  readonly beacon: Mesh;
+  /** Wie weit die Lade offen ausfährt (Meter, lokal nach vorn). */
+  readonly travel: number;
+  phase: CrimeTargetPhase | null;
+  alarm: boolean;
+}
+
+interface HelicopterView {
+  readonly root: TransformNode;
+  readonly rotor: Mesh;
+  readonly cone: Mesh;
+  x: number;
+  y: number;
+  z: number;
+  yaw: number;
+  lastMs: number;
+}
+
+/** Marke eines Extraction-Punkts in der Welt (aus Self.Extract, Meter). */
+export interface ZoneMarkView {
+  readonly id: number;
+  readonly x: number;
+  readonly z: number;
+  readonly radius: number;
 }
 
 interface Avatar {
@@ -202,6 +255,10 @@ export interface WorldObjectsView {
   readonly records: ReadonlyMap<number, ObjectRecord>;
   /** Figuren (Handle oder Team-Platz), die gerade geschossen haben: Mündungsfeuer beleuchtet sie. */
   recentlyFired(id: number): boolean;
+  /** Zeit des Frames in Millisekunden (Blinken des Alarms, Glättung des Hubschraubers). */
+  readonly nowMs: number;
+  /** Extraction-Punkte, die der Server diesem Spieler gerade nennt. Ohne Beute leer. */
+  readonly zones: readonly ZoneMarkView[];
 }
 
 interface FactionLook {
@@ -213,6 +270,21 @@ function flatMaterial(scene: Scene, name: string, color: Color3): StandardMateri
   const material = new StandardMaterial(name, scene);
   material.diffuseColor = color;
   material.specularColor = Color3.Black();
+  return material;
+}
+
+/** Leuchtendes Material ohne Licht, für Alarm, Lichtkegel und Marken. */
+function glowMaterial(scene: Scene, name: string, color: Color3, alpha: number): StandardMaterial {
+  const material = new StandardMaterial(name, scene);
+  material.diffuseColor = Color3.Black();
+  material.specularColor = Color3.Black();
+  material.emissiveColor = color;
+  material.disableLighting = true;
+  if (alpha < 1) {
+    material.alpha = alpha;
+    // Auch von innen zu sehen: Wer in der Zone oder im Kegel steht, sieht die Wand um sich.
+    material.backFaceCulling = false;
+  }
   return material;
 }
 
@@ -242,13 +314,40 @@ export class GameView {
   private readonly doors: DoorView[] = [];
   private readonly containers = new Map<number, ContainerView>();
   private readonly lightMarks: Mesh[] = [];
+  private readonly crimeTargets = new Map<number, CrimeTargetView>();
+  private readonly cameraProps = new Map<number, TransformNode>();
+  private readonly bags = new Map<number, TransformNode>();
+  private readonly zoneMarks = new Map<number, Mesh>();
+  private helicopter: HelicopterView | null = null;
+  private readonly props: {
+    register: StandardMaterial;
+    atm: StandardMaterial;
+    cash: StandardMaterial;
+    alarm: StandardMaterial;
+    led: StandardMaterial;
+    bag: StandardMaterial;
+    crate: StandardMaterial;
+    heli: StandardMaterial;
+    cone: StandardMaterial;
+    zone: StandardMaterial;
+  };
   private env = 0;
   private localAvatar: Avatar | null = null;
   private readonly remotes = new Map<number, Avatar>();
   private readonly seen = new Set<number>();
 
   /** Zähler für die Entwickler-Schnittstelle (Browser-Test). */
-  readonly counts = { doorsOpen: 0, containers: 0, figures: 0 };
+  readonly counts = {
+    doorsOpen: 0,
+    containers: 0,
+    figures: 0,
+    crimeTargets: 0,
+    alarms: 0,
+    cameras: 0,
+    bags: 0,
+    helicopter: false,
+    zones: 0,
+  };
 
   constructor(canvas: HTMLCanvasElement, level: LevelDef) {
     this.engine = new Engine(canvas, true, { stencil: false, limitDeviceRatio: 2 }, true);
@@ -283,6 +382,19 @@ export class GameView {
     this.buildDoors(level);
     this.buildHideSpots(level);
     this.buildLightMarks(level);
+    this.buildSafeZones(level.safeZones ?? []);
+    this.props = {
+      register: flatMaterial(scene, 'register', new Color3(0.32, 0.34, 0.38)),
+      atm: flatMaterial(scene, 'atm', new Color3(0.55, 0.58, 0.62)),
+      cash: flatMaterial(scene, 'cash', new Color3(0.36, 0.62, 0.32)),
+      alarm: glowMaterial(scene, 'alarm', new Color3(1, 0.12, 0.08), 1),
+      led: glowMaterial(scene, 'camera-led', new Color3(0.95, 0.15, 0.1), 1),
+      bag: flatMaterial(scene, 'bag', new Color3(0.2, 0.2, 0.22)),
+      crate: flatMaterial(scene, 'crate', new Color3(0.58, 0.44, 0.24)),
+      heli: flatMaterial(scene, 'helicopter', new Color3(0.12, 0.14, 0.18)),
+      cone: glowMaterial(scene, 'helicopter-light', new Color3(1, 0.96, 0.8), 0.14),
+      zone: glowMaterial(scene, 'extract-zone', new Color3(0.3, 0.95, 0.55), 0.18),
+    };
     this.setEnv(0);
     this.effects = new CombatEffects(scene);
     this.looks = {
@@ -436,6 +548,283 @@ export class GameView {
       }
     }
     this.counts.containers = this.containers.size;
+    this.updateLoopObjects(objects);
+  }
+
+  /**
+   * Welt-Objekte des Crime-Loops (M4): Delikt-Ziele, Kameras, Taschen, Hubschrauber und die
+   * Marken der Extraction-Punkte. Gezeigt wird nur, was der Server diesem Client gemeldet hat.
+   */
+  private updateLoopObjects(objects: WorldObjectsView | null): void {
+    const records = objects?.records;
+    const nowMs = objects?.nowMs ?? 0;
+    const blinkOn = Math.floor(nowMs / ALARM_BLINK_MS) % 2 === 0;
+    for (const [id, view] of this.crimeTargets) {
+      if (records?.get(id)?.kind === ObjectKind.CrimeTarget) continue;
+      view.root.dispose();
+      this.crimeTargets.delete(id);
+    }
+    for (const [id, root] of this.cameraProps) {
+      if (records?.get(id)?.kind === ObjectKind.Camera) continue;
+      root.dispose();
+      this.cameraProps.delete(id);
+    }
+    for (const [id, root] of this.bags) {
+      if (records?.get(id)?.kind === ObjectKind.Bag) continue;
+      root.dispose();
+      this.bags.delete(id);
+    }
+    let helicopter: HelicopterRecord | null = null;
+    let alarms = 0;
+    if (records) {
+      for (const record of records.values()) {
+        switch (record.kind) {
+          case ObjectKind.CrimeTarget:
+            if (this.showCrimeTarget(record, blinkOn)) alarms++;
+            break;
+          case ObjectKind.Camera:
+            if (!this.cameraProps.has(record.id)) {
+              this.cameraProps.set(record.id, this.createCamera(record));
+            }
+            break;
+          case ObjectKind.Bag:
+            if (!this.bags.has(record.id)) this.bags.set(record.id, this.createBag(record));
+            break;
+          case ObjectKind.Helicopter:
+            helicopter = record;
+            break;
+          default:
+            break;
+        }
+      }
+    }
+    this.showHelicopter(helicopter, nowMs);
+    this.showZones(objects?.zones ?? []);
+    this.counts.crimeTargets = this.crimeTargets.size;
+    this.counts.alarms = alarms;
+    this.counts.cameras = this.cameraProps.size;
+    this.counts.bags = this.bags.size;
+    this.counts.helicopter = this.helicopter !== null;
+    this.counts.zones = this.zoneMarks.size;
+  }
+
+  /** Stellt ein Delikt-Ziel dar. true: Sein Alarm läuft. */
+  private showCrimeTarget(record: CrimeTargetRecord, blinkOn: boolean): boolean {
+    let view = this.crimeTargets.get(record.id);
+    if (!view) {
+      view = this.createCrimeTarget(record);
+      this.crimeTargets.set(record.id, view);
+    }
+    const { phase, alarm } = unpackCrimeTargetState(record.state);
+    if (phase !== view.phase) {
+      view.phase = phase;
+      // Offen oder leer: Die Lade steht vor. Geld liegt nur in der offenen Lade.
+      const out = phase === CrimeTargetPhase.Open || phase === CrimeTargetPhase.Empty;
+      view.drawer.position.z = out ? view.travel : 0;
+      view.cash.setEnabled(phase === CrimeTargetPhase.Open);
+    }
+    view.alarm = alarm;
+    // Alarm als Symbol am Objekt: ein blinkendes Licht. Den Ton schickt der Server (Sound).
+    view.beacon.setEnabled(alarm && blinkOn);
+    return alarm;
+  }
+
+  // TODO(HR): Kassen, Geldautomaten, Kameras, Taschen und der Hubschrauber sind Quader als
+  // Platzhalter. Modelle liefert der Auftraggeber (docs/OFFEN.md).
+  private createCrimeTarget(record: CrimeTargetRecord): CrimeTargetView {
+    const root = new TransformNode('crime-target', this.scene);
+    root.position.set(dequantizePos(record.x), dequantizePos(record.y), dequantizePos(record.z));
+    root.rotation.y = yawToRadians(unpackYaw8(record.yaw));
+    const drawer = new TransformNode('crime-drawer', this.scene);
+    drawer.parent = root;
+    let cash: Mesh;
+    let beacon: Mesh;
+    let travel: number;
+    if (record.targetType === CrimeTargetType.Atm) {
+      // Front des Automaten mit Bildschirm. Der Korpus steht schon als Teil des Levels da.
+      this.part('atm-front', root, this.props.atm, [0.56, 0.8, 0.06], [0, -0.12, -0.04]);
+      this.part('atm-screen', root, this.darkMaterial, [0.34, 0.22, 0.02], [0, 0.08, 0]);
+      this.part('atm-drawer', drawer, this.darkMaterial, [0.3, 0.06, 0.14], [0, -0.28, 0]);
+      cash = this.part('atm-cash', drawer, this.props.cash, [0.24, 0.03, 0.1], [0, -0.24, 0.01]);
+      beacon = this.part('atm-alarm', root, this.props.alarm, [0.14, 0.1, 0.1], [0, 0.36, -0.02]);
+      travel = 0.12;
+    } else {
+      // Kasse auf der Theke. Der Zielpunkt liegt knapp über der Oberkante.
+      this.part('register-body', root, this.props.register, [0.42, 0.22, 0.34], [0, 0.07, -0.02]);
+      this.part('register-display', root, this.darkMaterial, [0.3, 0.12, 0.03], [0, 0.24, -0.1]);
+      this.part('register-drawer', drawer, this.darkMaterial, [0.38, 0.07, 0.3], [0, -0.02, 0]);
+      cash = this.part('register-cash', drawer, this.props.cash, [0.3, 0.02, 0.2], [0, 0.02, 0]);
+      beacon = this.part(
+        'register-alarm',
+        root,
+        this.props.alarm,
+        [0.12, 0.12, 0.12],
+        [0, 0.4, -0.1],
+      );
+      travel = 0.24;
+    }
+    cash.setEnabled(false);
+    beacon.setEnabled(false);
+    return { root, drawer, cash, beacon, travel, phase: null, alarm: false };
+  }
+
+  /** Kamera an der Wand: Gehäuse, Linse und rote Leuchte, Blick in Richtung yaw. */
+  private createCamera(record: CameraRecord): TransformNode {
+    const root = new TransformNode('camera', this.scene);
+    root.position.set(dequantizePos(record.x), dequantizePos(record.y), dequantizePos(record.z));
+    root.rotation.y = yawToRadians(unpackYaw8(record.yaw));
+    this.part('camera-mount', root, this.darkMaterial, [0.05, 0.22, 0.05], [0, 0.16, -0.12]);
+    this.part('camera-body', root, this.props.atm, [0.16, 0.14, 0.32], [0, 0, 0]);
+    this.part('camera-lens', root, this.darkMaterial, [0.1, 0.1, 0.04], [0, 0, 0.17]);
+    this.part('camera-led', root, this.props.led, [0.03, 0.03, 0.02], [0.05, 0.05, 0.17]);
+    return root;
+  }
+
+  /** Tasche (klein) oder Kiste (groß) am Boden. Inhalt und Besitzer kennt der Client nicht. */
+  private createBag(record: BagRecord): TransformNode {
+    const root = new TransformNode('bag', this.scene);
+    root.position.set(
+      dequantizePos(record.x),
+      dequantizePos(record.y) - BAG_POINT_HEIGHT,
+      dequantizePos(record.z),
+    );
+    if (record.tier === 2) {
+      this.part('crate', root, this.props.crate, [0.7, 0.5, 0.5], [0, 0.25, 0]);
+      this.part('crate-band', root, this.darkMaterial, [0.72, 0.06, 0.52], [0, 0.4, 0]);
+    } else {
+      this.part('bag-body', root, this.props.bag, [0.55, 0.3, 0.3], [0, 0.15, 0]);
+      this.part('bag-handle', root, this.darkMaterial, [0.3, 0.06, 0.04], [0, 0.33, 0]);
+    }
+    return root;
+  }
+
+  /**
+   * Hubschrauber als Quader mit Lichtkegel. Die Lage meldet der Server nur grob und selten,
+   * die Darstellung gleitet dorthin. Der Kegel zeigt nur, wo er ist, nicht wen er sucht.
+   */
+  private showHelicopter(record: HelicopterRecord | null, nowMs: number): void {
+    if (!record) {
+      if (this.helicopter) {
+        this.helicopter.root.dispose();
+        this.helicopter = null;
+      }
+      return;
+    }
+    const x = dequantizePos(record.x);
+    const y = dequantizePos(record.y);
+    const z = dequantizePos(record.z);
+    const yaw = yawToRadians(unpackYaw8(record.yaw));
+    let view = this.helicopter;
+    if (!view) {
+      view = this.createHelicopter(x, y, z, yaw, nowMs);
+      this.helicopter = view;
+    }
+    const dt = Math.max(0, Math.min(250, nowMs - view.lastMs));
+    view.lastMs = nowMs;
+    const far = Math.hypot(x - view.x, y - view.y, z - view.z) > HELICOPTER_JUMP;
+    const k = far ? 1 : 1 - Math.exp(-dt / HELICOPTER_SMOOTH_MS);
+    view.x += (x - view.x) * k;
+    view.y += (y - view.y) * k;
+    view.z += (z - view.z) * k;
+    let turn = yaw - view.yaw;
+    turn = Math.atan2(Math.sin(turn), Math.cos(turn));
+    view.yaw += turn * k;
+    view.root.position.set(view.x, view.y, view.z);
+    view.root.rotation.y = view.yaw;
+    view.rotor.rotation.y = (nowMs / 60) % (Math.PI * 2);
+    // Kegel bis zum Boden (Höhe 0 des Levels): Länge aus der Flughöhe.
+    const height = Math.max(1, view.y);
+    view.cone.scaling.y = height;
+    view.cone.position.y = view.y - height / 2;
+    view.cone.position.x = view.x;
+    view.cone.position.z = view.z;
+  }
+
+  private createHelicopter(
+    x: number,
+    y: number,
+    z: number,
+    yaw: number,
+    nowMs: number,
+  ): HelicopterView {
+    const root = new TransformNode('helicopter', this.scene);
+    const material = this.props.heli;
+    this.part('heli-body', root, material, [2.4, 1.6, 4.6], [0, 0, 0]);
+    this.part('heli-cockpit', root, this.darkMaterial, [2, 0.9, 1.2], [0, 0.2, 2.5]);
+    this.part('heli-tail', root, material, [0.35, 0.35, 4.2], [0, 0.35, -4.3]);
+    this.part('heli-fin', root, material, [0.1, 1.1, 0.6], [0, 0.9, -6.2]);
+    this.part('heli-skid-l', root, this.darkMaterial, [0.1, 0.1, 3.6], [-1, -1.05, 0]);
+    this.part('heli-skid-r', root, this.darkMaterial, [0.1, 0.1, 3.6], [1, -1.05, 0]);
+    const rotor = this.part('heli-rotor', root, this.darkMaterial, [10, 0.06, 0.32], [0, 1.0, 0]);
+    // Der Kegel hängt nicht am Rumpf: Er bleibt senkrecht, auch wenn der Rumpf dreht.
+    const cone = CreateCylinder(
+      'heli-cone',
+      {
+        height: 1,
+        diameterTop: 0.6,
+        diameterBottom: HELICOPTER_CONE_RADIUS * 2,
+        tessellation: 20,
+        cap: Mesh.NO_CAP,
+      },
+      this.scene,
+    );
+    cone.material = this.props.cone;
+    cone.isPickable = false;
+    return { root, rotor, cone, x, y, z, yaw, lastMs: nowMs };
+  }
+
+  /**
+   * Säulen über den Extraction-Punkten, die der Server gerade nennt (Self.Extract). Ohne Beute
+   * ist die Liste leer, und es gibt keine Säule.
+   */
+  private showZones(zones: readonly ZoneMarkView[]): void {
+    for (const [id, mesh] of this.zoneMarks) {
+      if (zones.some((zone) => zone.id === id)) continue;
+      mesh.dispose();
+      this.zoneMarks.delete(id);
+    }
+    for (const zone of zones) {
+      let mesh = this.zoneMarks.get(zone.id);
+      if (!mesh) {
+        mesh = CreateCylinder(
+          'extract-zone',
+          { height: ZONE_COLUMN_HEIGHT, diameter: 2, tessellation: 32, cap: Mesh.NO_CAP },
+          this.scene,
+        );
+        mesh.material = this.props.zone;
+        mesh.isPickable = false;
+        this.zoneMarks.set(zone.id, mesh);
+      }
+      const radius = Math.max(0.5, zone.radius);
+      mesh.scaling.set(radius, 1, radius);
+      mesh.position.set(zone.x, ZONE_COLUMN_HEIGHT / 2 - 2, zone.z);
+    }
+  }
+
+  /** Schutzzonen am Spawn als helle Fläche am Boden, Tag und Nacht. */
+  private buildSafeZones(zones: readonly SafeZoneDef[]): void {
+    if (zones.length === 0) return;
+    const tones: Record<SafeZoneDef['side'], Color3> = {
+      crew: new Color3(0.95, 0.55, 0.3),
+      police: new Color3(0.35, 0.55, 0.95),
+    };
+    for (const zone of zones) {
+      const material = glowMaterial(this.scene, `safe-${zone.side}`, tones[zone.side], 0.1);
+      material.backFaceCulling = true;
+      const mesh = CreateBox(
+        'safe-zone',
+        { width: zone.halfExtents[0] * 2, height: 0.02, depth: zone.halfExtents[2] * 2 },
+        this.scene,
+      );
+      mesh.position.set(
+        zone.center[0],
+        zone.center[1] - zone.halfExtents[1] + 0.05,
+        zone.center[2],
+      );
+      mesh.material = material;
+      mesh.isPickable = false;
+      mesh.freezeWorldMatrix();
+    }
   }
 
   /**

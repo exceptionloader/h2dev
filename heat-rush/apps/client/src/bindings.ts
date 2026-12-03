@@ -24,6 +24,10 @@ export const ACTIONS = [
   'slot4',
   'slotNext',
   'slotPrev',
+  // Seit M4: Beute nehmen und ablegen, Kleidung wechseln.
+  'take',
+  'dropLoot',
+  'outfit',
 ] as const;
 export type Action = (typeof ACTIONS)[number];
 
@@ -59,6 +63,11 @@ export const DEFAULT_BINDINGS: Bindings = Object.freeze({
   slot4: ['Digit4'],
   slotNext: ['WheelDown'],
   slotPrev: ['WheelUp'],
+  // Q nimmt das nächste Stück aus der offenen Liste, G legt die ganze Beute ab (Entwurf M4,
+  // Abschnitt 6), T wechselt die Kleidung. Alle drei sind nur Wünsche an den Server.
+  take: ['KeyQ'],
+  dropLoot: ['KeyG'],
+  outfit: ['KeyT'],
 });
 
 /** Aktionen, die beim Drücken einmal wirken. Alle anderen gelten, solange die Taste unten ist. */
@@ -69,6 +78,9 @@ const EDGE_ACTIONS: ReadonlySet<Action> = new Set([
   'slot4',
   'slotNext',
   'slotPrev',
+  'take',
+  'dropLoot',
+  'outfit',
 ]);
 
 export function isEdgeAction(action: Action): boolean {
@@ -207,6 +219,9 @@ export const ACTION_LABELS: Readonly<Record<Action, Message>> = Object.freeze({
   slot4: msg('action.slot', { number: 4 }),
   slotNext: msg('action.slotNext'),
   slotPrev: msg('action.slotPrev'),
+  take: msg('loot.take'),
+  dropLoot: msg('loot.drop'),
+  outfit: msg('interact.hintOutfit'),
 });
 
 const NAMED_CODES: Readonly<Record<string, Message>> = Object.freeze({

@@ -21,6 +21,8 @@ import {
   dequantizePos,
   emptySelfState,
   encodeClientMessage,
+  isBagId,
+  isHelicopterId,
   mergeSelf,
   type ActionMessage,
   type ActionResultMessage,
@@ -163,6 +165,8 @@ export class FogClient {
       for (const handle of message.removed) {
         this.entities.delete(handle);
         this.team.delete(handle);
+        // Seit M4 stehen hier auch verschwundene Taschen und der Hubschrauber.
+        if (isBagId(handle) || isHelicopterId(handle)) this.objects.delete(handle);
       }
       for (const record of message.entities) {
         this.entities.set(

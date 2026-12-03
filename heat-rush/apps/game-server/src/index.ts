@@ -15,7 +15,7 @@ export * from './systems/history';
 export * from './systems/lifecycle';
 export * from './systems/movement';
 export * from './systems/system';
-export * from './systems/wanted';
+export * from './systems/heat';
 export * from './telemetry';
 export * from './visibility/backend';
 export * from './visibility/pvs';

@@ -47,6 +47,8 @@ export const SOUND_KIND_KEYS: Readonly<Record<SoundKind, TextKey>> = Object.free
   [SoundKind.Taser]: 'sound.taser',
   [SoundKind.Door]: 'sound.door',
   [SoundKind.Hide]: 'sound.hide',
+  [SoundKind.Alarm]: 'sound.alarm',
+  [SoundKind.Helicopter]: 'sound.helicopter',
 });
 
 export const SOUND_RANGE_KEYS: Readonly<Record<SoundRange, TextKey>> = Object.freeze({
@@ -62,6 +64,8 @@ export const SOUND_ICONS: Readonly<Record<SoundKind, IconName>> = Object.freeze(
   [SoundKind.Taser]: 'taser',
   [SoundKind.Door]: 'door',
   [SoundKind.Hide]: 'hideSpot',
+  [SoundKind.Alarm]: 'alarm',
+  [SoundKind.Helicopter]: 'helicopter',
 });
 
 export interface SoundMark {

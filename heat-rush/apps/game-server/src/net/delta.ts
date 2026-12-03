@@ -263,4 +263,8 @@ export function applySentSelf(sent: SelfState, mask: number, update: SelfState):
     sent.hideSpot = update.hideSpot;
     sent.hidePhase = update.hidePhase;
   }
+  // Seit Protokoll 4. carry und extract werden wie state nur ersetzt, nie verändert.
+  if ((mask & SelfField.Carry) !== 0) sent.carry = update.carry;
+  if ((mask & SelfField.Extract) !== 0) sent.extract = update.extract;
+  if ((mask & SelfField.Gear) !== 0) sent.charges = update.charges;
 }

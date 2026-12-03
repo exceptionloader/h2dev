@@ -32,7 +32,7 @@ import {
   type MovementApi,
   type Player,
   type RandomSource,
-  type WantedSystem,
+  type HeatSystem,
   type WorldObject,
 } from '../src/index';
 import type { InterestSystem } from '../src/systems/interest';
@@ -948,7 +948,7 @@ describe('Wächter gegen unsichtbaren Schaden (Prompt 8.4)', () => {
 
     // Der Schuss selbst hellt die Figur auf (Mündungsfeuer). Für den Wächter zählt, wie weit
     // sie vor dem Schuss zu sehen war.
-    h.system<WantedSystem>('wanted').onShot(dark, true);
+    h.system<HeatSystem>('heat').onShot(dark, true);
     interest.auditDamage(dark, victim);
     expect(counter('invisible_damage_env_total')).toBe(1);
     expect(counter('invisible_damage_total')).toBe(0);
@@ -1185,7 +1185,7 @@ describe('Stufen, Sichtkontakt, Zähler, Protokoll', () => {
     const robber = join('r');
     const crew = join('k');
     const cop = join('c', { side: 'police' });
-    h.system<WantedSystem>('wanted').setHeat(robber, 3);
+    h.system<HeatSystem>('heat').setHeat(robber, 3);
     run(3);
     expect(conn(robber).lastSnapshot()!.self.heat).toBe(3);
     expect(h.seen(conn(crew), robber)!.heat).toBe(0);

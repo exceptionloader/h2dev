@@ -15,19 +15,24 @@ im Spiel entscheidet der Server.
 | `packages/protocol` | Binäre Nachrichten, Konstanten, strikte Validierung | Client und Server |
 | `packages/sim` | Reine, deterministische Regeln: Bewegung, Kamera, Waffenwerte, Trefferzonen, schaltbare Verdecker (Türen), Reichweiten der Interaktionen, Sichtweiten, später Fahrzeuge | Client und Server |
 | `packages/content` | Level-Daten (Geometrie, Türen, Verstecke), Namen für Waffen, Items, Outfits und Container, Sprachdateien (`i18n/de.json`, `i18n/en.json`). Nichts Geheimes | Client und Server |
-| `packages/session` | Signierte Tickets | nur Server |
+| `packages/session` | Signierte Tickets und Sitzungs-Token (API) | nur Server |
 | `packages/anticheat` | Telemetrie-Schema, Schuss-Aufzeichnung, später Scoring | nur Server |
+| `packages/ledger` | Seit M4: Ledger in PostgreSQL (Schema, Migrationen, Trigger), `LedgerClient` mit `PgLedger` und `MemoryLedger` (dieselben Regeln im Speicher), `verifyLedger`. Shard und API buchen beide darüber, mit getrennten Datenbank-Rollen | nur Server |
 | `packages/client-core` | Netzwerk-Client ohne Grafik: Vorhersage, Abgleich, Entitäten, Ereignisse | Client und Tests |
 | `apps/game-server` | Shard: Welt, Systeme, Netz | Server |
 | `apps/api` | Anmeldung, später Matchmaking, Inventar, Economy, Reports | Server |
 | `apps/client` | Darstellung, Eingabe, Oberfläche | Browser |
 | `tools/redteam` | Feindliche Test-Clients | nur Tests |
+| `tools/pgtest` | Seit M4: PostgreSQL 16 für Tests mit Datenbank (Vitest-Projekt `db`, `pnpm test:db`), in einem Temp-Verzeichnis oder über `HR_TEST_DATABASE_URL` | nur Tests |
 
-Server-Pakete (`session`, `anticheat`, `game-server`, `api`) dürfen nie in den Client gelangen. Dafür
-sorgen eine ESLint-Regel, das Vite-Plugin `forbid-server-imports` und `pnpm check:bundle`. Wer ein neues
-Server-Paket anlegt, trägt es an allen drei Stellen ein. Seit M3 stehen dort zusätzlich beim Namen:
-`apps/game-server/src/visibility/`, `apps/game-server/src/content/` und jede Datei `*.pvs`
-(Sichtbarkeits-Tabellen, Container, Beute-Tabellen).
+Server-Pakete (`session`, `anticheat`, `ledger`, `game-server`, `api`) und `tools/pgtest` dürfen nie in
+den Client gelangen. Dafür sorgen eine ESLint-Regel, das Vite-Plugin `forbid-server-imports` und
+`pnpm check:bundle`. Wer ein neues Server-Paket anlegt, trägt es an allen drei Stellen ein. Seit M3 stehen
+dort zusätzlich beim Namen: `apps/game-server/src/visibility/`, `apps/game-server/src/content/` und jede
+Datei `*.pvs` (Sichtbarkeits-Tabellen, Container, Beute-Tabellen). Seit M4 kommen `packages/ledger/`,
+`apps/game-server/src/ledger/` und `tools/pgtest/` dazu, `check:bundle` sucht außerdem nach Namen aus
+dem Server-Teil des Kioskviertels und des Ledgers (`LOOP_SERVER`, `silentAlarmPct`, `restockTick`,
+`factor_bp`, `city_round`, `hr_shard`).
 
 **Schaltbare Verdecker (seit M3):** `SimWorld` kennt neben der festen Geometrie die Türen aus
 `level.doors`. `setOccluder(id, active)` schaltet eine Tür: Aktiv blockiert sie Bewegung, Schüsse und
@@ -53,7 +58,9 @@ apps/game-server/src/
     api.ts          Schnittstellen der Systeme seit M3 (interest, interact, hide, objects, ...)
     movement.ts     Eingabe pro Tick, Bewegung (M1), seit M3 detach/attach/resetTo/near
     lifecycle.ts    Leben, Status, Tod, Respawn, Spawn-Schutz
-    wanted.ts       Heat-Vorstufe (M2), ab M4 heat.ts mit gleicher Schnittstelle
+    heat.ts         Heat (seit M4, vorher wanted.ts mit derselben Schnittstelle)
+    round.ts        Runde: Phasen, Beitritt, feste Seite, Buchung enter (M4)
+    cameras.ts, engagement.ts, crime.ts, loot.ts, extraction.ts, dispatch.ts, bounty.ts   (M4)
     interest.ts     wer bekommt wen: Handles, Team-Plätze, erzwungene Einträge (M3)
     interact.ts, hide.ts, objects.ts, sound.ts, env.ts   (M3)
     <name>.ts       je ein System pro Spielmechanik (combat, arrest, heat, ...)
@@ -66,7 +73,15 @@ apps/game-server/src/
     types.ts        VisibilityBackend, VisFrame, VisRow, Pvs, OpenPvs, OpenVisibility
     backend.ts      createVisibility(): im Haupt-Thread (Tests) oder im Worker (Produktion)
     pvs.ts          loadPvs(): gebackene Tabelle "welche Zelle kann welche sehen"
-  content/          Server-Daten der Level (M3): Container, Beute-Tabellen, Höhenlagen
+  content/          Server-Daten der Level (M3): Container, Beute-Tabellen, Höhenlagen,
+                    seit M4 das Kioskviertel (loop.server.ts): Delikt-Ziele, Kameras, Extraction-Punkte
+  ledger/           Ledger-Warteschlange des Shards (M4). Nur Server
+    types.ts        LedgerQueue (für Systeme), ShardLedgerQueue (für Shard und server.ts), LedgerOutcome
+    queue.ts        die Warteschlange zwischen Tick und LedgerClient
+```
+
+```
+tools/pgtest/       PostgreSQL 16 für Tests mit Datenbank (seit M4): globales Setup des Vitest-Projekts db
 ```
 
 Der Worker der Sichtbarkeitsberechnung liest nie die `World`. Er bekommt pro Tick einen `VisFrame`
@@ -96,6 +111,8 @@ interface World {
   readonly visibility: VisibilityBackend;
   readonly stats: StatCounters;     // Zähler, im Tick nur hochzählen
   violate(player, kind, weight, detail?): void;    // Verstoß aus einem System an den Shard melden
+  // seit M4:
+  readonly ledger: LedgerQueue;     // Buchungen einreihen, nie warten (siehe 2.3, Schritt 0)
 }
 ```
 
@@ -103,7 +120,10 @@ Regeln:
 - Spielzeit wird **nur in Ticks** gerechnet (`TICK_RATE` = 30). Keine Timer, kein `Date.now()` in Systemen.
 - Kein `Math.random()` im Server und in `packages/sim` (ESLint-Regel). Zufall kommt aus `world.random`.
 - Kein Datenbank- oder Netzwerkzugriff innerhalb eines Ticks. Was gespeichert werden muss, geht in eine
-  Warteschlange und wird außerhalb des Ticks verarbeitet (ab M4, Prompt Kapitel 10).
+  Warteschlange und wird außerhalb des Ticks verarbeitet (Prompt Kapitel 10). Seit M4 ist das
+  `world.ledger`: `submit(owner, op, tag)` reiht eine Buchung ein und liefert ihre `opSeq`, `busy(player)`
+  sagt, ob für den Spieler schon eine aussteht, `healthy()` meldet Rückstau. Eine Wirkung, die vom Ledger
+  abhängt (Gutschrift, Extraction, Prämie), tritt erst ein, wenn das Ergebnis da ist (Prompt 8.6).
 
 ### 2.2 Player und Komponenten
 
@@ -116,8 +136,8 @@ Seit M3 gehören drei Kernfelder dazu:
   aus einer Nachricht des Clients.
 - `detached`: Die Figur ist absichtlich nicht Teil der Welt (Versteck, Zelle, tot): keine Bewegung,
   kein Treffer, keine Übertragung an Fremde. Nur `movement` setzt das Feld (`detach`, `attach`).
-- `visSlot`: fester Platz der Figur in der Sichtbarkeitsberechnung (0 bis 127). Ein Shard hat deshalb
-  höchstens 128 Figuren.
+- `visSlot`: fester Platz der Figur in der Sichtbarkeitsberechnung (0 bis 127, seit M4 0 bis 79, siehe
+  3.3). Ein Shard hat deshalb höchstens 128 Figuren, seit M4 höchstens 80.
 
 Alles Weitere liegt in **Komponenten**. Jedes System erklärt seine Komponente per Typ-Erweiterung und legt
 sie in `onJoin` an:
@@ -149,6 +169,7 @@ interface System {
   tick?(tick: number): void;                      // einmal pro Tick, in fester Reihenfolge
   writeSelf?(player: Player, out: SelfState): void;            // eigener Zustand für den Snapshot
   writeEntity?(viewer: Player, target: Player, out: PlayerEntity): void;  // was andere von diesem Spieler sehen
+  onLedger?(outcome: LedgerOutcome): void;         // seit M4: Ergebnis einer eigenen Buchung (Schritt 0)
 }
 ```
 
@@ -157,9 +178,13 @@ volle Munition). Ohne den Aufruf müsste jedes System Statuswechsel selbst beoba
 
 Reihenfolge pro Tick (in `shard.ts` festgelegt, neue Systeme werden dort eingetragen):
 
+0. Seit M4: Ledger-Ergebnisse – alle Buchungen, die seit dem letzten Tick fertig sind, gehen nach `opSeq`
+   sortiert an `onLedger` des Systems, das sie eingereiht hat (`owner`). Erst hier ändert sich der
+   Zustand, der von einer Buchung abhängt.
 1. `movement` – Eingabe dieses Ticks bestimmen (echt oder Ersatz), Bewegung simulieren
-2. Spielsysteme in fester Reihenfolge (`lifecycle`, `wanted`, `combat`, `arrest`, seit M3 `env`, `interact`,
-   `hide`, `objects`, `sound`, später `heat`, `loot`, ...), eingetragen in `createSystems()` in `shard.ts`
+2. Spielsysteme in fester Reihenfolge, eingetragen in `createSystems()` in `shard.ts`. Seit M4:
+   `round`, `lifecycle`, `heat`, `cameras`, `engagement`, `combat`, `arrest`, `env`, `interact`, `hide`,
+   `objects`, `crime`, `loot`, `extraction`, `dispatch`, `bounty`, `sound`
 3. `net` – zuerst geht der Frame mit dem Stand nach allen Systemen an die Sichtbarkeitsberechnung
    (`visibility.submit`), dann entscheidet `interest.update(tick)`, wer in diesem Tick wen bekommt, dann
    gehen Snapshots und Ereignisse an die Clients. `interest` steht als letztes System in der Liste und hat
@@ -167,6 +192,17 @@ Reihenfolge pro Tick (in `shard.ts` festgelegt, neue Systeme werden dort eingetr
 
 Ein System darf in `tick` nichts über die Reihenfolge anderer Systeme annehmen, außer dass `movement` schon
 gelaufen ist.
+
+Zwischen zwei Ticks ruft `server.ts` (in Tests `ticks()` aus `test/helpers.ts`) `shard.pumpLedger()`: Die
+Warteschlange gibt neue Buchungen an den `LedgerClient` und sammelt Antworten, ohne zu warten. Jede
+Buchung hat den Schlüssel `<roundId>:<opSeq>` und wird nach einer Zeitüberschreitung mit demselben
+Schlüssel wiederholt, nie aufgegeben. Eine Antwort kommt deshalb frühestens im nächsten Tick an.
+`createHarness()` und die Entwicklung benutzen `MemoryLedger` (`LEDGER=memory`) mit denselben Regeln.
+
+**Anmeldung seit M4:** Vor `Welcome` prüft `round`, ob die Figur beitreten darf (bis Minute 25, feste
+Seite für die ganze Runde, sonst Kick `RoundClosed` oder `SideLocked`). `Welcome` kommt erst, wenn die
+Buchung `enter` bestätigt ist, direkt danach die Nachricht `Round` (Phase, Ende, Punktetafel). Ohne
+Bestätigung nach 300 Ticks folgt Kick `ServerError`.
 
 ### 2.4 Ereignisse an Clients
 
@@ -217,6 +253,17 @@ durch das Zeitbudget, wird vom zuständigen System gegen dessen Zustandsautomate
 Aktion, die im aktuellen Zustand nicht erlaubt ist, ist kein Protokollfehler, sondern wird mit einem
 Fehlercode beantwortet und gezählt.
 
+Seit Protokoll 4 (M4) gilt zusätzlich:
+- `a` und `b` werden pro Art im Decoder geprüft (`isValidActionParams`). Eine Art ohne Parameter
+  (`Respawn`, `DropLoot`) braucht `a = b = 0`, sonst ist es ein Protokollfehler.
+- Neben dem allgemeinen Zeitbudget hat jede Figur ein Budget pro Art: `Take` 4 pro Sekunde, `DropLoot`,
+  `Extract` und `ChangeOutfit` zusammen 1 pro Sekunde. Was darüber liegt, bekommt keine Antwort und zählt
+  als Verstoß `rate_limit`. Ein Reconnect füllt das Budget nicht auf.
+- Aktionen mit Dauer, aber ohne gehaltene Taste (Extraction, Kleidungswechsel, Aufbrechen nach dem
+  Start), laufen über `interact.startAction(player, target, { ticks, activity, range }, onDone, onCancel)`.
+  Es gelten alle Prüfungen aus M3 außer „Taste gehalten“: Reichweite, Sichtlinie, Status, Abbruch durch
+  Statuswechsel. Der Server zählt die Dauer in Ticks, der Client zeigt nur den Fortschritt.
+
 ### 3.3 Snapshot
 
 Seit Protokoll 3 (M3) ist jeder Snapshot ein Delta gegen den zuletzt gesendeten Stand dieses Clients:
@@ -224,6 +271,15 @@ Kopf (`tick`, `lead`), eigener Zustand als Maske mit den geänderten Feldern (`s
 vier Abschnitte: `Removed` (Entitäten, die er ab sofort nicht mehr bekommt), `Entities` (`EntityRecord`,
 voll oder als Delta einzelner Felder), `Objects` (Türen und Container) und `Team` (Marker für
 Teammitglieder ohne Sichtkontakt). Der Stand hängt nur am Gesendeten, nie an Bestätigungen des Clients.
+
+Seit Protokoll 4 (M4) stehen in `Objects` auch Delikt-Ziele, Kameras und die beweglichen Objekte: Taschen
+(zufällige IDs ab `BAG_ID_BASE`, nie Besitzer, Inhalt, Wert oder Restzeit) und der Hubschrauber
+(`HELICOPTER_ID`). Bewegliche Objekte tragen ihre Lage in jedem Datensatz und verschwinden über `Removed`
+wie Entitäten. Ob ein Betrachter eine Tasche oder den Hubschrauber bekommt, entscheidet die
+Sichtbarkeitsberechnung: Die Slots 0 bis 79 des `VisFrame` gehören den Figuren, die Slots 80 bis 127 sind
+Welt-Ziele mit einem Zielpunkt (`interest.addWorldTarget`, `moveWorldTarget`, `removeWorldTarget`,
+`seesObject`). Ohne freien Slot gilt für eine Tasche das PVS bis 30 m (Zähler
+`world_target_overflow_total`). Ein Shard hat deshalb seit M4 höchstens 80 Figuren.
 
 Andere Spieler bekommen nur, was für die Darstellung nötig ist, und unter einem Handle, das nur für
 diesen Betrachter gilt: 1 bis 15 sind feste Plätze des eigenen Teams, 256 bis 49151 zufällige Handles

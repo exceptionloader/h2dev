@@ -17,9 +17,11 @@
     "@dimforge/rapier3d-deterministic-compat": "0.21.0",
     "@heatrush/anticheat": "workspace:*",
     "@heatrush/content": "workspace:*",
+    "@heatrush/ledger": "workspace:*",
     "@heatrush/protocol": "workspace:*",
     "@heatrush/session": "workspace:*",
     "@heatrush/sim": "workspace:*",
+    "pg": "8.23.1",
     "ws": "^8.18.0"
   },
   "devDependencies": {

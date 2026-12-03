@@ -1,5 +1,6 @@
 /**
- * Alle Nachrichten zwischen Client und Server (Protokoll Version 3, siehe docs/design/M3.md).
+ * Alle Nachrichten zwischen Client und Server (Protokoll Version 4, siehe docs/design/M3.md und
+ * docs/design/M4.md).
  * Der Snapshot steht in snapshot.ts.
  *
  * Wichtig für den Anti-Cheat: Es gibt eine feste, kleine Liste von Nachrichtentypen.
@@ -18,35 +19,56 @@ import {
   MAX_EVENTS_PER_MESSAGE,
   MAX_NAME_CHARS,
   MAX_TICKET_BYTES,
+  MAX_CARRY_ITEMS,
+  MAX_HEAT,
+  EXTRACTION_POINTS,
   MOVE_AXIS_MAX,
+  PAYOUT_FLAG_MASK,
   PITCH_LIMIT,
+  SEEN_AGE_NONE,
   SOUND_SECTORS,
   SOUND_VOLUME_MAX,
   WEAPON_SLOTS,
   isActionCode,
   isActionKind,
   isArrestKind,
+  isBookingCode,
+  isBookingOp,
   isContainerId,
+  isCrimeKind,
+  isCrimeTargetId,
   isEntityId,
   isFaction,
   isFeedKind,
   isHitZone,
+  isIncidentState,
   isInputDevice,
   isKickReason,
+  isLootLostReason,
+  isPayoutReason,
+  isRoundPhase,
   isShotImpact,
   isSoundKind,
   isSoundRange,
   isTargetId,
   isTeamSlot,
+  isValidActionParams,
   isValidEnv,
   type ActionCode,
   type ActionKind,
   type ArrestKind,
+  type BookingCode,
+  type BookingOp,
+  type CrimeKind,
   type Faction,
   type FeedKind,
   type HitZone,
+  type IncidentState,
   type InputDevice,
   type KickReason,
+  type LootLostReason,
+  type PayoutReason,
+  type RoundPhase,
   type ShotImpact,
   type SoundKind,
   type SoundRange,
@@ -67,6 +89,8 @@ export const ServerOp = {
   Kick: 0x84,
   Events: 0x85,
   ActionResult: 0x86,
+  /** Seit M4: Phase und Ende der Runde. */
+  Round: 0x87,
 } as const;
 
 // ---------------------------------------------------------------------------
@@ -244,6 +268,9 @@ export function decodeClientMessage(bytes: Uint8Array): ClientMessage {
       const b = reader.u32();
       reader.expectEnd();
       if (!isActionKind(kind)) throw new ProtocolError('Unbekannte Aktion');
+      if (!isValidActionParams(kind, a, b)) {
+        throw new ProtocolError('Parameter außerhalb des Bereichs der Aktion');
+      }
       return { type: 'action', requestId, kind, a, b };
     }
     default:
@@ -357,11 +384,15 @@ export interface SoundEvent {
   volume: number;
 }
 
-/** Inhalt eines Containers. Geht nur an den Spieler, der ihn geöffnet hat. */
+/**
+ * Inhalt eines Containers oder (seit M4) eines offenen Delikt-Ziels. Geht nur an den Spieler, der
+ * ihn geöffnet oder aus Reichweite angewählt hat. Ein genommener Platz hat item = 0, die Plätze
+ * verschieben sich nicht (Take nennt den Platz).
+ */
 export interface ContentsEvent {
   type: typeof EventType.Contents;
   object: number;
-  /** Höchstens MAX_CONTENTS_ITEMS Einträge (ITEMS in packages/content). */
+  /** Höchstens MAX_CONTENTS_ITEMS Einträge (ITEMS in packages/content), 0 = leerer Platz. */
   items: number[];
 }
 
@@ -373,6 +404,54 @@ export interface FeedEvent {
   subject: string;
 }
 
+/**
+ * Seit M4: Lagebild eines Einsatzes. Geht nur an zugeteilte Polizisten (to: player). Nennt den
+ * Ort des Alarms und die letzte erlaubte Sichtung, nie Zahl oder Position der Täter (Prompt 8.2).
+ * Orte in 0,5 m (quantizeMarker).
+ */
+export interface IncidentEvent {
+  type: typeof EventType.Incident;
+  state: IncidentState;
+  crime: CrimeKind;
+  heat: number;
+  x: number;
+  z: number;
+  seenX: number;
+  seenZ: number;
+  /** Alter der Sichtung in Sekunden, SEEN_AGE_NONE = keine Sichtung. */
+  seenAge: number;
+  /** Gemeldeter Extraction-Punkt 1..6, 0 = keiner. */
+  extract: number;
+  exX: number;
+  exZ: number;
+}
+
+/** Seit M4: Gutschrift nach dem Commit. Geht nur an den Empfänger. */
+export interface PayoutEvent {
+  type: typeof EventType.Payout;
+  reason: PayoutReason;
+  cash: number;
+  rep: number;
+  rank: number;
+  /** Bitmaske aus PayoutFlag. */
+  flags: number;
+}
+
+/** Seit M4: getragene Beute verloren. Geht nur an den früheren Träger. */
+export interface LootLostEvent {
+  type: typeof EventType.LootLost;
+  reason: LootLostReason;
+  items: number;
+  value: number;
+}
+
+/** Seit M4: Stand einer Buchung, die der Spieler ausgelöst hat. */
+export interface BookingEvent {
+  type: typeof EventType.Booking;
+  op: BookingOp;
+  code: BookingCode;
+}
+
 export type ServerEvent =
   | ShotEvent
   | HitConfirmEvent
@@ -382,7 +461,11 @@ export type ServerEvent =
   | StunnedEvent
   | SoundEvent
   | ContentsEvent
-  | FeedEvent;
+  | FeedEvent
+  | IncidentEvent
+  | PayoutEvent
+  | LootLostEvent
+  | BookingEvent;
 
 export interface EventsMessage {
   type: 'events';
@@ -400,13 +483,30 @@ export interface ActionResultMessage {
   code: ActionCode;
 }
 
+/**
+ * Seit M4: Phase der Runde. Geht an jeden nach Welcome und an alle bei einem Phasenwechsel.
+ * crew und police (Punktetafel) erneuert der Server höchstens alle 300 Ticks: Von der Gegenseite
+ * gibt es nur die Anzahl (Prompt 8.2), träge und ohne Namen oder Status.
+ */
+export interface RoundMessage {
+  type: 'round';
+  phase: RoundPhase;
+  /** Tick, an dem die Runde endet. */
+  endTick: number;
+  /** true: Ein Beitritt ist noch möglich (bis Minute 25). */
+  joinOpen: boolean;
+  crew: number;
+  police: number;
+}
+
 export type ServerMessage =
   | WelcomeMessage
   | SnapshotMessage
   | PlayerInfoMessage
   | KickMessage
   | EventsMessage
-  | ActionResultMessage;
+  | ActionResultMessage
+  | RoundMessage;
 
 /** Opcode, Tick und Anzahl eines Events-Pakets. */
 export const EVENTS_HEADER_BYTES = 6;
@@ -457,6 +557,52 @@ export function eventSize(event: ServerEvent): number {
       return 4 + event.items.length * 2;
     case EventType.Feed:
       return 6 + textEncoder.encode(event.actor).length + textEncoder.encode(event.subject).length;
+    case EventType.Incident:
+      return 18;
+    case EventType.Payout:
+      return 11;
+    case EventType.LootLost:
+      return 7;
+    case EventType.Booking:
+      return 3;
+  }
+}
+
+function isU8(value: number): boolean {
+  return Number.isInteger(value) && value >= 0 && value <= 0xff;
+}
+
+function isU16(value: number): boolean {
+  return Number.isInteger(value) && value >= 0 && value <= 0xffff;
+}
+
+function isU32(value: number): boolean {
+  return Number.isInteger(value) && value >= 0 && value <= 0xffffffff;
+}
+
+function isI16(value: number): boolean {
+  return Number.isInteger(value) && value >= -0x8000 && value <= 0x7fff;
+}
+
+function checkIncident(event: IncidentEvent): void {
+  if (!isIncidentState(event.state)) throw new ProtocolError('Unbekannter Zustand eines Einsatzes');
+  if (!isCrimeKind(event.crime)) throw new ProtocolError('Unbekannte Art eines Delikts');
+  if (!Number.isInteger(event.heat) || event.heat < 0 || event.heat > MAX_HEAT) {
+    throw new ProtocolError('Heat außerhalb des Bereichs');
+  }
+  for (const value of [event.x, event.z, event.seenX, event.seenZ, event.exX, event.exZ]) {
+    if (!isI16(value)) throw new ProtocolError('Ort außerhalb des Bereichs');
+  }
+  if (!isU8(event.seenAge)) throw new ProtocolError('Alter der Sichtung außerhalb des Bereichs');
+  // Ohne Sichtung und ohne Punkt stehen die Orte auf 0: Ein leeres Feld trägt nichts.
+  if (event.seenAge === SEEN_AGE_NONE && (event.seenX !== 0 || event.seenZ !== 0)) {
+    throw new ProtocolError('Ort einer Sichtung ohne Sichtung');
+  }
+  if (!Number.isInteger(event.extract) || event.extract < 0 || event.extract > EXTRACTION_POINTS) {
+    throw new ProtocolError('Unbekannter Extraction-Punkt');
+  }
+  if (event.extract === 0 && (event.exX !== 0 || event.exZ !== 0)) {
+    throw new ProtocolError('Ort eines Extraction-Punkts ohne Punkt');
   }
 }
 
@@ -490,16 +636,40 @@ function checkEvent(event: ServerEvent): void {
       }
       break;
     case EventType.Contents:
-      if (!isContainerId(event.object)) throw new ProtocolError('Inhalt ohne Container');
+      if (!isContainerId(event.object) && !isCrimeTargetId(event.object)) {
+        throw new ProtocolError('Inhalt ohne Behälter');
+      }
       if (event.items.length > MAX_CONTENTS_ITEMS) throw new ProtocolError('Zu viele Einträge');
       for (const item of event.items) {
-        if (!Number.isInteger(item) || item < 1 || item > 0xffff) {
-          throw new ProtocolError('Ungültiger Gegenstand');
-        }
+        // 0 ist ein genommener Platz (seit M4).
+        if (!isU16(item)) throw new ProtocolError('Ungültiger Gegenstand');
       }
       break;
     case EventType.Feed:
       if (!isFeedKind(event.kind)) throw new ProtocolError('Unbekannte Art einer Meldung');
+      break;
+    case EventType.Incident:
+      checkIncident(event);
+      break;
+    case EventType.Payout:
+      if (!isPayoutReason(event.reason)) throw new ProtocolError('Unbekannter Grund einer Zahlung');
+      if (!isU32(event.cash) || !isU16(event.rep) || !isU16(event.rank)) {
+        throw new ProtocolError('Betrag außerhalb des Bereichs');
+      }
+      if (!isU8(event.flags) || (event.flags & ~PAYOUT_FLAG_MASK) !== 0) {
+        throw new ProtocolError('Unbekannte Flags einer Zahlung');
+      }
+      break;
+    case EventType.LootLost:
+      if (!isLootLostReason(event.reason)) throw new ProtocolError('Unbekannter Grund');
+      if (!Number.isInteger(event.items) || event.items < 0 || event.items > MAX_CARRY_ITEMS) {
+        throw new ProtocolError('Zu viele Stücke');
+      }
+      if (!isU32(event.value)) throw new ProtocolError('Wert außerhalb des Bereichs');
+      break;
+    case EventType.Booking:
+      if (!isBookingOp(event.op)) throw new ProtocolError('Unbekannte Buchung');
+      if (!isBookingCode(event.code)) throw new ProtocolError('Unbekannter Stand einer Buchung');
       break;
   }
 }
@@ -547,6 +717,29 @@ function writeEvent(writer: ByteWriter, event: ServerEvent): void {
         .u8(event.kind)
         .string(event.actor, NAME_MAX_BYTES)
         .string(event.subject, NAME_MAX_BYTES);
+      break;
+    case EventType.Incident:
+      writer
+        .u8(event.state)
+        .u8(event.crime)
+        .u8(event.heat)
+        .i16(event.x)
+        .i16(event.z)
+        .i16(event.seenX)
+        .i16(event.seenZ)
+        .u8(event.seenAge)
+        .u8(event.extract)
+        .i16(event.exX)
+        .i16(event.exZ);
+      break;
+    case EventType.Payout:
+      writer.u8(event.reason).u32(event.cash).u16(event.rep).u16(event.rank).u8(event.flags);
+      break;
+    case EventType.LootLost:
+      writer.u8(event.reason).u8(event.items).u32(event.value);
+      break;
+    case EventType.Booking:
+      writer.u8(event.op).u8(event.code);
       break;
   }
 }
@@ -616,6 +809,43 @@ function readEvent(reader: ByteReader): ServerEvent {
       event = { type, kind, actor, subject };
       break;
     }
+    case EventType.Incident: {
+      const state = reader.u8() as IncidentState;
+      const crime = reader.u8() as CrimeKind;
+      const heat = reader.u8();
+      const x = reader.i16();
+      const z = reader.i16();
+      const seenX = reader.i16();
+      const seenZ = reader.i16();
+      const seenAge = reader.u8();
+      const extract = reader.u8();
+      const exX = reader.i16();
+      const exZ = reader.i16();
+      event = { type, state, crime, heat, x, z, seenX, seenZ, seenAge, extract, exX, exZ };
+      break;
+    }
+    case EventType.Payout: {
+      const reason = reader.u8() as PayoutReason;
+      const cash = reader.u32();
+      const rep = reader.u16();
+      const rank = reader.u16();
+      const flags = reader.u8();
+      event = { type, reason, cash, rep, rank, flags };
+      break;
+    }
+    case EventType.LootLost: {
+      const reason = reader.u8() as LootLostReason;
+      const items = reader.u8();
+      const value = reader.u32();
+      event = { type, reason, items, value };
+      break;
+    }
+    case EventType.Booking: {
+      const op = reader.u8() as BookingOp;
+      const code = reader.u8() as BookingCode;
+      event = { type, op, code };
+      break;
+    }
     default:
       throw new ProtocolError(`Unbekannter Ereignistyp ${type}`);
   }
@@ -673,6 +903,26 @@ export function encodeServerMessage(message: ServerMessage): Uint8Array {
         .u16(message.requestId)
         .u8(message.code)
         .finish();
+    case 'round':
+      checkRound(message);
+      return new ByteWriter(ROUND_MESSAGE_BYTES)
+        .u8(ServerOp.Round)
+        .u8(message.phase)
+        .u32(message.endTick)
+        .u8(message.joinOpen ? 1 : 0)
+        .u8(message.crew)
+        .u8(message.police)
+        .finish();
+  }
+}
+
+export const ROUND_MESSAGE_BYTES = 9;
+
+function checkRound(message: RoundMessage): void {
+  if (!isRoundPhase(message.phase)) throw new ProtocolError('Unbekannte Phase der Runde');
+  if (!isU32(message.endTick)) throw new ProtocolError('Ende der Runde außerhalb des Bereichs');
+  if (!isU8(message.crew) || !isU8(message.police)) {
+    throw new ProtocolError('Zahl der Spieler außerhalb des Bereichs');
   }
 }
 
@@ -743,6 +993,17 @@ export function decodeServerMessage(bytes: Uint8Array): ServerMessage {
       reader.expectEnd();
       if (!isActionCode(code)) throw new ProtocolError('Unbekannter Ergebniscode');
       return { type: 'actionResult', requestId, code };
+    }
+    case ServerOp.Round: {
+      const phase = reader.u8() as RoundPhase;
+      const endTick = reader.u32();
+      const joinOpen = readFlag(reader, 'joinOpen');
+      const crew = reader.u8();
+      const police = reader.u8();
+      reader.expectEnd();
+      const message: RoundMessage = { type: 'round', phase, endTick, joinOpen, crew, police };
+      checkRound(message);
+      return message;
     }
     default:
       throw new ProtocolError(`Unbekannter Nachrichtentyp 0x${op.toString(16)}`);

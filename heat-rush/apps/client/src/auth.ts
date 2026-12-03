@@ -5,9 +5,15 @@ import { discordSdk } from './discord';
 import { UserError, inDiscord, postJson } from './net';
 import { askName } from './ui';
 
-export interface LoginResult {
-  /** Einmal-Ticket für den Game-Server. Gilt nur kurz, deshalb vor jedem Verbinden neu holen. */
-  ticket: string;
+/**
+ * Ergebnis einer Anmeldung (seit M4). Die Sitzung gilt 30 Minuten für die Routen der API
+ * (account.ts). Das Ticket für den Game-Server holt der Client davon getrennt vor jedem Einstieg
+ * über POST /api/join: Es gilt nur einmal und nur kurz.
+ */
+export interface SignInResult {
+  session: string;
+  /** Spielname, wie der Server ihn führt. */
+  name: string;
   /** Verbindung zum Discord-Client, null außerhalb von Discord. */
   discord: DiscordSDK | null;
 }
@@ -22,7 +28,16 @@ function readString(body: unknown, key: string): string {
   throw new UserError('error.unexpectedResponse');
 }
 
-async function discordLogin(side: Side): Promise<LoginResult> {
+function readName(body: unknown): string {
+  try {
+    return readString(body, 'name');
+  } catch {
+    // Der Name ist nur Anzeige. Fehlt er, bleibt das Feld leer.
+    return '';
+  }
+}
+
+async function discordLogin(): Promise<SignInResult> {
   const clientId = import.meta.env.VITE_DISCORD_CLIENT_ID;
   if (!clientId) throw new UserError('error.configMissing', { name: 'VITE_DISCORD_CLIENT_ID' });
 
@@ -42,11 +57,12 @@ async function discordLogin(side: Side): Promise<LoginResult> {
     throw new UserError('error.discordLogin');
   }
 
-  // Unser API-Server tauscht den Code bei Discord ein und stellt das Ticket aus.
-  // Die Instanz-ID nennt die laufende Activity. Der Server prüft bei Discord, ob es sie gibt
-  // und ob dieser Spieler darin sitzt. Die Seite ist ein Wunsch, der ins Ticket übernommen wird.
-  const body = await postJson('/api/token', { code, instance_id: discord.instanceId, side });
-  const ticket = readString(body, 'ticket');
+  // Unser API-Server tauscht den Code bei Discord ein und stellt die Sitzung aus. Die
+  // Instanz-ID nennt die laufende Activity. Der Server prüft bei Discord, ob es sie gibt und ob
+  // dieser Spieler darin sitzt, und schreibt sie signiert in die Sitzung. Die Seite wählt der
+  // Spieler erst im Menü, sie geht mit /api/join ins Ticket.
+  const body = await postJson('/api/token', { code, instance_id: discord.instanceId });
+  const session = readString(body, 'session');
   const accessToken = readString(body, 'access_token');
 
   try {
@@ -57,7 +73,7 @@ async function discordLogin(side: Side): Promise<LoginResult> {
   } catch {
     throw new UserError('error.discordLogin');
   }
-  return { ticket, discord };
+  return { session, name: readName(body), discord };
 }
 
 /**
@@ -73,13 +89,11 @@ export function devSideFromUrl(): Side | null {
 }
 
 /**
- * Holt ein frisches Ticket: in Discord über OAuth2, sonst nur in Entwicklungs-Builds.
- *
- * @param side gewünschte Seite. Der API-Server übernimmt sie ins Ticket, der Game-Server liest
- *   sie nur von dort.
+ * Meldet an und liefert eine frische Sitzung: in Discord über OAuth2, sonst nur in
+ * Entwicklungs-Builds. Eine neue Anmeldung beendet jede ältere Sitzung desselben Kontos.
  */
-export async function login(side: Side): Promise<LoginResult> {
-  if (inDiscord()) return discordLogin(side);
+export async function signIn(): Promise<SignInResult> {
+  if (inDiscord()) return discordLogin();
   // Vite ersetzt import.meta.env.DEV im Produktions-Build durch false. Der ganze Block
   // (und damit die Anmeldung ohne Discord) verschwindet dann aus dem Bundle.
   if (import.meta.env.DEV) {
@@ -93,10 +107,9 @@ export async function login(side: Side): Promise<LoginResult> {
     const party = Number(new URLSearchParams(location.search).get('party') ?? '');
     const body = await postJson('/api/dev-login', {
       name: devName,
-      side,
       ...(Number.isInteger(party) && party > 0 && party <= 0xffff ? { party } : {}),
     });
-    return { ticket: readString(body, 'ticket'), discord: null };
+    return { session: readString(body, 'session'), name: readName(body), discord: null };
   }
   throw new UserError('error.discordOnly');
 }

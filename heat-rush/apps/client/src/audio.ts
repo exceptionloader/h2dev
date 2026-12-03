@@ -20,6 +20,10 @@ const TONES: Readonly<Record<SoundKind, Tone>> = Object.freeze({
   [SoundKind.Taser]: { wave: 'sawtooth', from: 1250, to: 900, ms: 240, level: 0.35 },
   [SoundKind.Door]: { wave: 'triangle', from: 260, to: 170, ms: 110, level: 0.5 },
   [SoundKind.Hide]: { wave: 'sine', from: 340, to: 210, ms: 170, level: 0.4 },
+  // Seit M4: Alarm hoch und hart, der Hubschrauber tief und schnarrend. Der Server schickt
+  // beide höchstens einmal pro Sekunde, der Ton ist deshalb länger.
+  [SoundKind.Alarm]: { wave: 'square', from: 940, to: 700, ms: 380, level: 0.4 },
+  [SoundKind.Helicopter]: { wave: 'sawtooth', from: 72, to: 58, ms: 420, level: 0.45 },
 });
 
 /** Mehr Töne klingen nicht gleichzeitig: Ein Feuergefecht soll den Browser nicht überlasten. */
@@ -56,6 +60,8 @@ export class AudioOut {
     [SoundKind.Taser]: 0,
     [SoundKind.Door]: 0,
     [SoundKind.Hide]: 0,
+    [SoundKind.Alarm]: 0,
+    [SoundKind.Helicopter]: 0,
   };
 
   constructor(private readonly target: Window) {

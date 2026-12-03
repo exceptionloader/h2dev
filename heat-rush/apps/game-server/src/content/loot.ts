@@ -1,10 +1,17 @@
 import type { LootTable } from './types';
 
 /**
- * Beute-Tabellen. Sie stehen nur im Server: Der Inhalt eines Containers entsteht erst beim
- * Öffnen aus world.random und geht nur an den Spieler, der geöffnet hat.
+ * Beute-Tabellen der Container. Sie stehen nur im Server: Der Inhalt eines Containers entsteht
+ * erst beim Öffnen aus world.random und geht nur an den Spieler, der geöffnet hat.
+ *
+ * Eine Tabelle bestimmt nur, welche Gegenstände wie oft vorkommen: Das Gewicht eines Eintrags ist
+ * seine Seltenheit. Wert, Kategorie, Gewicht und Volumen eines Stücks kommen aus LOOT_TYPES in
+ * loop.server.ts (seit M4): systems/loot.ts würfelt den Wert beim Herausnehmen aus world.random
+ * zwischen minValue und maxValue, höchstens limits.crime.maxItemValue.
+ *
+ * Die Mischung der beiden Tabellen ist für die Container des Blockviertels von Hand gesetzt.
  */
-// TODO(HR) M4: echte Tabellen mit Werten und Seltenheiten. Bis dahin Platzhalter.
+// TODO(HR) M5: Tabellen der echten Stadt (Level-Editor).
 export const LOOT_TABLES: Readonly<Record<number, LootTable>> = Object.freeze({
   /** Kleinkram: Kasse, Spind */
   1: {

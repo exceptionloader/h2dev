@@ -6,6 +6,7 @@ import {
   Button,
   EntityFlag,
   EventType,
+  Faction,
   FeedKind,
   PlayerStatus,
   SelfFlag,
@@ -15,11 +16,20 @@ import {
   type CharacterState,
   type SelfState,
 } from '@heatrush/protocol';
+import { ROUND, inZone } from '@heatrush/sim';
 import { sameTeam, type Player, type PlayerComponents } from '../world/player';
 import type { World } from '../world/world';
-import type { EntityView, HideSystem, InteractSystem, InterestSystem, MovementApi } from './api';
+import type {
+  EntityView,
+  HeatApi,
+  HideSystem,
+  InteractSystem,
+  InterestSystem,
+  LootApi,
+  MovementApi,
+  RoundApi,
+} from './api';
 import type { LeaveReason, System } from './system';
-import type { WantedSystem } from './wanted';
 
 /** Lebenspunkte einer frischen Figur. */
 export const MAX_HEALTH = 100;
@@ -27,7 +37,11 @@ export const MAX_HEALTH = 100;
 export const RESPAWN_WAIT_TICKS = 60 * TICK_RATE;
 /** So lange nach Ablauf der Wartezeit steigt der Server ohne Aktion selbst ein (M2.md 1.1). */
 export const AUTO_RESPAWN_DELAY_TICKS = 10 * TICK_RATE;
-/** Spawn-Schutz (Prompt Kapitel 6, Schutzzonen): 8 Sekunden, endet beim ersten Schuss. */
+/**
+ * Spawn-Schutz (Prompt Kapitel 6, Schutzzonen): 8 Sekunden. Er gilt nur in einer Schutzzone, mit
+ * Heat 0 und ohne Beute, und endet beim ersten Schuss, beim Aufheben von Beute und beim
+ * Verlassen der Zone (endProtection).
+ */
 export const SPAWN_PROTECTION_TICKS = 8 * TICK_RATE;
 /** Zellenzeit nach einer Verhaftung (Prompt Kapitel 6): nach Ergeben 20 s, nach Taser 45 s. */
 export const JAIL_TICKS: Readonly<Record<ArrestKind, number>> = {
@@ -89,13 +103,21 @@ export interface DamageResult {
  * Ergebene, Gefesselte und Tote als unverwundbar). Aus Dead und Jailed führt nur respawn().
  */
 const TRANSITIONS: Readonly<Record<PlayerStatus, readonly PlayerStatus[]>> = {
-  [PlayerStatus.Alive]: [PlayerStatus.Dead, PlayerStatus.Stunned, PlayerStatus.Surrendering],
+  [PlayerStatus.Alive]: [
+    PlayerStatus.Dead,
+    PlayerStatus.Stunned,
+    PlayerStatus.Surrendering,
+    PlayerStatus.Extracted,
+  ],
   [PlayerStatus.Dead]: [],
   [PlayerStatus.Stunned]: [PlayerStatus.Alive, PlayerStatus.Cuffed, PlayerStatus.Dead],
   [PlayerStatus.Surrendering]: [PlayerStatus.Surrendered, PlayerStatus.Dead],
   [PlayerStatus.Surrendered]: [PlayerStatus.Cuffed],
   [PlayerStatus.Cuffed]: [PlayerStatus.Jailed],
   [PlayerStatus.Jailed]: [],
+  // Seit M4: extraction setzt Extracted nach dem Commit der Buchung extract, nur aus Alive.
+  // Hinaus führt nur respawn nach dem Wiedereinstieg (Respawn -> round.reenter -> Commit).
+  [PlayerStatus.Extracted]: [],
 };
 
 /** Ob der Übergang from -> to über setStatus erlaubt ist. Gleicher Status ist kein Übergang. */
@@ -132,6 +154,11 @@ type Penalty = {
       /** Nur nach einem Gefecht: Die Figur kehrt dorthin zurück, wo sie die Welt verließ. */
       place: { state: CharacterState; yaw: number; pitch: number } | null;
     }
+  | {
+      /** Extrahiert: Die Wartezeit bis zum Wiedereinstieg läuft weiter. */
+      status: typeof PlayerStatus.Extracted;
+      remainingTicks: number;
+    }
 );
 
 /**
@@ -151,6 +178,9 @@ export class LifecycleSystem implements System {
   private interact!: InteractSystem;
   private hide!: HideSystem;
   private interest!: InterestSystem;
+  private heat: HeatApi | undefined;
+  private loot: LootApi | undefined;
+  private round: RoundApi | undefined;
   private readonly spawnCount = { crew: 0, police: 0 };
   private readonly penalties = new Map<string, Penalty>();
 
@@ -160,6 +190,9 @@ export class LifecycleSystem implements System {
     this.interact = world.system<InteractSystem>('interact');
     this.hide = world.system<HideSystem>('hide');
     this.interest = world.system<InterestSystem>('interest');
+    this.heat = world.findSystem<HeatApi>('heat');
+    this.loot = world.findSystem<LootApi>('loot');
+    this.round = world.findSystem<RoundApi>('round');
     for (const spawn of world.level.spawns) this.spawnCount[spawn.side]++;
   }
 
@@ -206,6 +239,11 @@ export class LifecycleSystem implements System {
           player.lastInput = { moveX: 0, moveZ: 0, yaw: player.yaw, buttons: 0 };
         }
         break;
+      case PlayerStatus.Extracted:
+        // Sonst wäre ein provozierter Rauswurf ein Wiedereinstieg ohne Wartezeit und ohne
+        // Buchung (docs/design/M4.md 7, "Runde").
+        this.enter(player, PlayerStatus.Extracted, penalty.remainingTicks);
+        break;
     }
   }
 
@@ -219,6 +257,13 @@ export class LifecycleSystem implements System {
     // Bisher ist Respawn die einzige Aktion dieses Systems.
     if (action.kind !== ActionKind.Respawn) return ActionError.Unsupported;
     const life = player.comp.life;
+    if (life.status === PlayerStatus.Extracted) {
+      if (life.statusTicks > 0) return ActionError.TooEarly;
+      // Wiedereinstieg nach einer Extraction: erst die Buchung enter, nach dem Commit ruft round
+      // respawn. Ohne Runde (Werkzeuge, alte Tests) gibt es keinen Wiedereinstieg.
+      if (!this.round || !this.round.reenter(player)) return ActionError.Unavailable;
+      return ACTION_OK;
+    }
     if (life.status !== PlayerStatus.Dead) return ActionError.InvalidState;
     if (life.statusTicks > 0) return ActionError.TooEarly;
     this.respawn(player);
@@ -242,6 +287,11 @@ export class LifecycleSystem implements System {
           break;
         case PlayerStatus.Jailed:
           if (life.statusTicks === 0) this.respawn(player);
+          break;
+        case PlayerStatus.Alive:
+          if (life.protectedUntilTick > tick && !this.protectionHolds(player)) {
+            this.endProtection(player);
+          }
           break;
         default:
           // Surrendering, Surrendered, Cuffed: lifecycle zählt nur herunter. Was danach
@@ -285,10 +335,26 @@ export class LifecycleSystem implements System {
     return player.comp.life.status === PlayerStatus.Alive;
   }
 
-  /** Spawn-Schutz aktiv: Die Figur nimmt keinen Schaden. */
+  /**
+   * Spawn-Schutz aktiv: Die Figur nimmt keinen Schaden. Die Bedingungen (Zone, Heat 0, keine
+   * Beute) prüft tick() vor engagement und combat und beendet den Schutz, sobald eine fehlt.
+   */
   isProtected(player: Player): boolean {
     const life = player.comp.life;
     return life.status === PlayerStatus.Alive && this.world.tick < life.protectedUntilTick;
+  }
+
+  /** Steht die Figur in einer Schutzzone ihrer Seite? Ein Level ohne Zonen hat keine Bindung. */
+  private protectionHolds(player: Player): boolean {
+    if ((this.heat?.heatOf(player) ?? 0) >= 1) return false;
+    if (this.loot !== undefined && this.loot.carried(player).items > 0) return false;
+    const zones = this.world.level.safeZones;
+    // Levels aus M2 und M3 ohne Schutzzonen: Der Schutz hängt dort nur an der Zeit wie in M2.
+    if (zones === undefined || zones.length === 0) return true;
+    for (const zone of zones) {
+      if (zone.side === player.side && inZone(zone, player.state)) return true;
+    }
+    return false;
   }
 
   /** Ob applyDamage gerade Wirkung hätte. */
@@ -320,6 +386,8 @@ export class LifecycleSystem implements System {
     life.lastDamageTick = this.world.tick;
     if (life.health > 0) return { applied, killed: false };
     this.enterDead(target, source, RESPAWN_WAIT_TICKS);
+    // Ein K. o. eines Polizisten treibt die Fahndung nach dem Angreifer hoch (4.3).
+    if (source && target.faction === Faction.Police) this.heat?.raise(source, 'policeKo');
     return { applied, killed: true };
   }
 
@@ -367,9 +435,26 @@ export class LifecycleSystem implements System {
     return true;
   }
 
-  /** Beendet den Spawn-Schutz sofort (beim Schießen, später auch Fahrzeug und Beute). */
+  /** Beendet den Spawn-Schutz sofort (beim Schießen). Gleich endProtection. */
   breakProtection(player: Player): void {
+    this.endProtection(player);
+  }
+
+  /**
+   * Beendet den Spawn-Schutz sofort: Schuss (combat), Aufheben von Beute (loot), Verlassen der
+   * Zone, Heat (tick), später das Einsteigen in ein Fahrzeug (M5).
+   */
+  endProtection(player: Player): void {
     player.comp.life.protectedUntilTick = 0;
+  }
+
+  /**
+   * Die Figur hat extrahiert (extraction nach dem Commit der Buchung extract): Sie verlässt die
+   * Welt und darf nach ticks Ticks mit Respawn wieder einsteigen (über round.reenter). Gleich
+   * setStatus(player, Extracted, ticks), nur aus Alive.
+   */
+  enterExtracted(player: Player, ticks: number = ROUND.reentryTicks): boolean {
+    return this.setStatus(player, PlayerStatus.Extracted, ticks);
   }
 
   /**
@@ -433,6 +518,11 @@ export class LifecycleSystem implements System {
     // In der Zelle ist die Figur nicht Teil der Welt: nicht treffbar, niemandem übertragen.
     // Wohin sie kommt, bestimmt arrest (moveToJail). Bis dahin bleibt sie, wo sie ist.
     if (status === PlayerStatus.Jailed) this.movement.detach(player, player.state);
+    // Extrahiert: nicht mehr in der Stadt. extraction nimmt die Figur meist schon vorher heraus.
+    if (status === PlayerStatus.Extracted) {
+      life.protectedUntilTick = 0;
+      if (!player.detached) this.movement.detach(player, player.state);
+    }
   }
 
   /** announce = false: Ein früherer Tod wird nur wiederhergestellt, nicht neu gemeldet. */
@@ -449,6 +539,8 @@ export class LifecycleSystem implements System {
     life.vanishTick = tick + this.world.limits.fog.deadVisibleTicks;
     this.enter(target, PlayerStatus.Dead, waitTicks);
     if (!announce) return;
+    // K. o.: Die Beute fällt als Tasche an den Ort des Umfallens (docs/design/M4.md 4.7).
+    this.loot?.dropAll(target, 'knockout');
     this.world.emit({
       event: { type: EventType.Died, victim: target.id },
       to: { kind: 'witnesses', of: [target.id] },
@@ -495,7 +587,7 @@ export class LifecycleSystem implements System {
       jailReason: kind,
       untilTick: tick + remaining,
     });
-    const wanted = this.world.findSystem<WantedSystem>('wanted');
+    const wanted = this.heat;
     const inCombat =
       tick - life.lastDamageTick <= COMBAT_MEMORY_TICKS ||
       (wanted !== undefined && wanted.shotRecently(player));
@@ -546,6 +638,15 @@ export class LifecycleSystem implements System {
           untilTick: tick + this.world.limits.reconnectHoldTicks,
         };
       }
+      case PlayerStatus.Extracted:
+        // Wer extrahiert hat, ist nicht in der Stadt. Die Wartezeit bis zum Wiedereinstieg
+        // bleibt aber, sonst wäre ein Rauswurf ein Wiedereinstieg ohne Wartezeit.
+        if (life.statusTicks === 0) return null;
+        return {
+          status: PlayerStatus.Extracted,
+          remainingTicks: life.statusTicks,
+          untilTick: tick + this.world.limits.reconnectHoldTicks,
+        };
     }
   }
 }

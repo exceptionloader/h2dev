@@ -3,15 +3,18 @@
 Kostenlose Multiplayer-Crime-Sandbox (Räuber gegen Polizei, Extraction) als Discord Activity.
 Das vollständige Konzept steht in [`GAME_DEV_PROMPT.md`](GAME_DEV_PROMPT.md).
 
-**Stand: Meilenstein M3 (Fog-of-War).** Crew und Polizei spielen gegeneinander: Waffen mit
+**Stand: Meilenstein M4 (Crime-Loop).** Crew und Polizei spielen gegeneinander: Waffen mit
 serverseitigen Treffern und Lag Compensation, K. o. und Wiedereinstieg, Taser, Ergeben, Handschellen
 und Zelle, Reconnect innerhalb von 60 Sekunden, Touch- und Gamepad-Steuerung
 ([`docs/M2.md`](docs/M2.md)). Seit M3 bekommt ein Client nur noch, was seine Figur sehen kann: Der
 Server rechnet die Sicht selbst und überträgt alles andere gar nicht. Dazu kommen Verstecke, Türen,
-Container mit „Inhalt erst beim Öffnen“, Geräusche mit Richtung statt Ort und Schleichen. Es gibt zwei
-Testgelände: das Graybox-Gelände und das „Blockviertel“ mit Häusern, Türen und Verstecken. Was genau
-fertig ist, steht in [`docs/M3.md`](docs/M3.md). Der Beute-Kreislauf, die Stadt Port Solano und
-Heists folgen in M4 bis M6.
+Container mit „Inhalt erst beim Öffnen“, Geräusche mit Richtung statt Ort und Schleichen. Es gibt drei
+Testgelände: das Graybox-Gelände, das „Blockviertel“ mit Häusern, Türen und Verstecken
+([`docs/M3.md`](docs/M3.md)) und das „Kioskviertel“ für den Crime-Loop. Seit M4 gibt es den Beute-Kreislauf: Runden zu 40 Minuten, Kiosk,
+Tankstelle und Geldautomat aufbrechen, Beute tragen, Heat mit Kameras und Einsatzzuteilung der
+Polizei, Extraction, Schließfach, Hehler, Laden und Prämien. Jede Buchung steht in PostgreSQL, der
+Server entscheidet jede Wirkung. Gespielt wird das im Kioskviertel (Level 3). Was genau fertig ist,
+steht in [`docs/M4.md`](docs/M4.md). Die Stadt Port Solano und Heists folgen in M5 und M6.
 
 ## Schnellstart (lokal, ohne Discord)
 
@@ -48,6 +51,25 @@ gebauter Client bekommt das Level über `VITE_LEVEL_ID`. Mit `&party=7` (nur Ent
 kommen zwei Fenster derselben Seite in ein Team: Teammitglieder haben einen Namen und einen Marker,
 auch ohne Sicht.
 
+**Kioskviertel (Crime-Loop, seit M4):** In `.env` `LEVEL_ID=3` setzen und die Fenster mit `&level=3`
+öffnen. Mit `LEDGER=memory` (Standard der Entwicklung) laufen Delikte, Heat, Einsatz und Extraction,
+aber Game-Server und API haben je ein eigenes Ledger im Speicher: Das Schließfach bleibt leer, Verkauf
+und Laden lassen sich nicht spielen. Für den ganzen Loop braucht es PostgreSQL 16:
+
+```bash
+createdb heatrush                                    # leere Datenbank
+# in .env: MIGRATE_DATABASE_URL=postgres://postgres@127.0.0.1:5432/heatrush
+pnpm db:migrate                                      # Tabellen, Trigger, Rollen hr_shard und hr_api
+# in .env: LEDGER=pg und DATABASE_URL=postgres://postgres@127.0.0.1:5432/heatrush, LEVEL_ID=3
+pnpm dev
+```
+
+Lokal darf überall dieselbe Superuser-Adresse stehen. Game-Server und API wechseln beim Verbinden
+selbst in ihre Rolle (`hr_shard`, `hr_api`) und haben nur deren Rechte. Die Fenster:
+http://127.0.0.1:5173/?name=Anna&side=crew&level=3 und
+http://127.0.0.1:5173/?name=Ben&side=police&level=3. Ohne `?side=` zeigt das Spiel das Menü mit
+Kontostand, Schließfach, Hehler und Laden und tritt von dort der Runde bei.
+
 ### Steuerung
 
 | Aktion | Maus und Tastatur | Gamepad | Touch (Querformat) |
@@ -61,7 +83,12 @@ auch ohne Sicht.
 | Zielen (Kamera näher) | rechte Maustaste | linker Trigger | Knopf „Zielen“ |
 | Nachladen | R | X | Knopf „Laden“ |
 | Waffe wählen | 1 bis 4, Mausrad | Schultertasten | Knopf „Waffe“ |
-| Interagieren: Tür, Container, Versteck, Handschellen (halten, bis der Ring voll ist) | E | Y | Knopf „Aktion“ |
+| Interagieren: Tür, Container, Versteck, Handschellen, Kasse oder Geldautomat aufbrechen, Tasche aufheben oder sicherstellen (halten, bis der Ring voll ist) | E | Y | Knopf „Aktion“ |
+| Beute nehmen (nächstes Stück der offenen Liste) | Q oder „Nehmen“ in der Liste | | „Nehmen“ in der Liste |
+| Beute als Tasche ablegen | G oder Knopf im HUD | | Knopf „Ablegen“ |
+| Kleidung wechseln (danach 4 Sekunden stillstehen, Bewegung und Schaden brechen ab) | T | | |
+| Extraction starten (in der Zone eines Punkts, ohne Ziel im Blick) | E oder Knopf im HUD | Y | Knopf „Extraction starten“ |
+| Punktetafel (halten) | Tab | | |
 | Versteck verlassen | E noch einmal drücken | Y | Knopf „Verlassen“ |
 | Ergeben (2 Sekunden halten) | F | B | Knopf „Ergeben“ |
 | Einstellungen (Tasten, Sprache, Schrift, Wackeln) | Esc | | Zahnrad |
@@ -81,6 +108,15 @@ und sieht nur durch den Sehschlitz. Lass im zweiten Fenster jemanden vorbeirenne
 nicht sehen kann, erscheint er nicht, der Ring um die Bildmitte zeigt nur die Richtung der Schritte.
 Mit Strg oder C schleicht eine Figur lautlos. Fremde Figuren haben kein Namensschild.
 
+**Crime-Loop ausprobieren (Kioskviertel, `LEDGER=pg`):** Anna läuft vom Crew-Spawn im Südwesten zum
+Haus bei x = -96, z = -96 und stellt sich innen nördlich an die Theke im Südwesten des Hauses
+(Kiosk A bei x = -104, z = -111, F3 zeigt die eigene Position). E halten, bis die Kasse offen ist
+(8 Sekunden, nach 3 Sekunden geht der Alarm). Die Liste zeigt den Inhalt, Q nimmt Stück für Stück. Anna ist jetzt gesucht, Ben
+bekommt den Einsatz mit dem Ort des Alarms. Mit Beute sieht Anna am Bildrand die aktiven
+Extraction-Punkte. In der Zone eines Punkts E drücken und 20 Sekunden darin bleiben: Danach zeigt das
+Menü das Schließfach mit den Stücken und den Preisen des Hehlers. „Verkaufen“ hebt das Cash um genau
+diese Summe. Den ganzen Ablauf spielt der Rauchtest (`pnpm smoke`, Phase 4) im Browser nach.
+
 Wie du das Spiel in Discord startest, steht in [`docs/M1.md`](docs/M1.md).
 
 ## Befehle
@@ -88,15 +124,17 @@ Wie du das Spiel in Discord startest, steht in [`docs/M1.md`](docs/M1.md).
 | Befehl              | Wirkung                                                                  |
 | ------------------- | ------------------------------------------------------------------------ |
 | `pnpm dev`          | Alle drei Prozesse im Entwicklungsmodus                                  |
-| `pnpm test`         | Alle Tests (Vitest)                                                      |
+| `pnpm test`         | Alle Tests ohne Datenbank (Vitest), die beiden Lasttests zum Schluss allein |
+| `pnpm test:db`      | Tests mit PostgreSQL 16 (Ledger, API, Loop, Chaos, Absturz): Wegwerf-Server aus `HR_PG_BIN` oder Datenbank aus `HR_TEST_DATABASE_URL` |
+| `pnpm db:migrate`   | Legt das Ledger in der Datenbank aus `MIGRATE_DATABASE_URL` (sonst `DATABASE_URL`) an oder bringt es auf den neuesten Stand |
 | `pnpm typecheck`    | TypeScript-Prüfung aller Pakete                                          |
 | `pnpm lint`         | ESLint                                                                   |
 | `pnpm format:check` | Prettier-Prüfung                                                         |
 | `pnpm build`        | Produktions-Builds (Client, API, Game-Server)                            |
 | `pnpm check:bundle` | Prüft, dass kein Server-Code im Client-Bundle steckt                     |
-| `pnpm smoke`        | Rauchtest im echten Browser, auch mit nachgebautem Discord und im Blockviertel (Playwright) |
+| `pnpm smoke`        | Rauchtest im echten Browser: Login, Kampf, nachgebautes Discord, Blockviertel und seit M4 der Crime-Loop im Kioskviertel mit PostgreSQL (Playwright) |
 | `pnpm determinism`  | Vergleicht die Simulation in Node und in Browsern (Playwright)           |
-| `pnpm verify`       | Alles außer den Browser-Prüfungen: Format, Typen, Linter, Tests, Builds, Bundle-Prüfung |
+| `pnpm verify`       | Alles außer den Browser-Prüfungen: Format, Typen, Linter, Tests, Tests mit Datenbank, Builds, Bundle-Prüfung |
 | `pnpm pvs:bake`     | Backt die Sichtbarkeits-Tabellen der Level nach `apps/game-server/data` (mit `--verify` geprüft gegen die Physik) |
 | `pnpm fog:capture`  | Abnahme des Fog-of-War: 80 Bots, 10 Minuten Echtzeit, Mitschnitt und Auswertung |
 | `pnpm fog:check`    | Wertet einen vorhandenen Mitschnitt (`*.hrcap`) aus                      |
@@ -113,8 +151,12 @@ schon global installiert (`npm install -g playwright`), geht es ohne diese Ände
 suchen Playwright auch in den globalen Modulen des laufenden Node.
 
 Der Rauchtest belegt die Ports 3101, 3102 und 5273 und startet den Game-Server für Phase 3 neu mit
-dem Blockviertel (`LEVEL_ID=2`) und dem Worker. `node tools/smoke/smoke.mjs --screenshot bild.png`
-legt zusätzlich Bildschirmfotos ab, `SMOKE_VERBOSE=1` zeigt die Ausgaben der Server.
+dem Blockviertel (`LEVEL_ID=2`) und dem Worker. Für Phase 4 startet er einen Wegwerf-PostgreSQL aus
+`tools/pgtest` (Temp-Verzeichnis, freier Port, braucht PostgreSQL 16 unter `HR_PG_BIN` oder
+`/usr/lib/postgresql/16/bin`), migriert mit `pnpm db:migrate` und startet Game-Server (`LEVEL_ID=3`)
+und API mit `LEDGER=pg` neu. `node tools/smoke/smoke.mjs --only-loop` spielt nur Phase 4 (rund
+1,5 Minuten). `node tools/smoke/smoke.mjs --screenshot bild.png` legt zusätzlich Bildschirmfotos ab,
+`SMOKE_VERBOSE=1` zeigt die Ausgaben der Server.
 `pnpm determinism [ticks]` vergleicht Graybox und Blockviertel (mit schaltenden Türen).
 
 ## Betrieb
@@ -148,10 +190,22 @@ Sichtbarkeits-Tabelle seines Levels und mit dem Worker, der die Sicht rechnet:
 | `ENV_WEATHER` | Wetter des Shards: `clear` (250 m Sicht), `rain`, `fog` (je 120 m) | Standard `clear` | wie Entwicklung |
 | `ENV_NIGHT` | Nacht (`on`/`off`): unbeleuchtete Figuren nur bis 60 m | Standard `off` | wie Entwicklung |
 | `MAX_PLAYERS` | Spieler pro Shard, höchstens 128 | Standard 48 | Standard 48 |
-| `LEVEL_ID` | 1 = Graybox, 2 = Blockviertel | Standard 1 | Standard 1 |
+| `LEVEL_ID` | 1 = Graybox, 2 = Blockviertel, 3 = Kioskviertel (Crime-Loop) | Standard 1 | Standard 1 |
+| `LEDGER` | Wo gebucht wird: `memory` (nur Entwicklung, je Prozess ein eigenes Ledger) oder `pg` | Standard `memory` | Pflicht `pg` |
+| `DATABASE_URL` | PostgreSQL des Game-Servers (Login, Mitglied von `hr_shard`), ohne `API_DATABASE_URL` auch der API | bei `LEDGER=pg` | Pflicht |
+| `API_DATABASE_URL` | PostgreSQL der API (Login, Mitglied von `hr_api`) | wie `DATABASE_URL` | eigener Login |
+| `SHARD_ID` | Kennung des Shards im Ledger, für Game-Server und API gleich | Hostname | Pflicht, über Neustarts gleich |
+| `MIGRATE_DATABASE_URL` | nur für `pnpm db:migrate`: Eigentümer der Datenbank | wie `DATABASE_URL` | eigener Login |
 
 48 Spieler pro Shard ist das Ergebnis der Messung in [`docs/M3.md`](docs/M3.md): Mit 80 Spielern im
 dichtesten Bereich reicht die Rechenzeit der Sichtbarkeit auf der Build-Maschine nicht.
+
+**Ledger im Betrieb (seit M4).** Game-Server und API migrieren die Datenbank nie selbst, ihre Rollen
+haben keine Rechte dafür. Vor dem Start eines neuen Builds läuft `pnpm db:migrate` mit einem Eigentümer
+der Datenbank. Die Rollen `hr_shard` und `hr_api` können sich nicht anmelden: Für jeden Prozess gehört
+ein eigener Login als Mitglied der Rolle angelegt. Ein Shard spielt genau eine Runde und endet danach.
+Stirbt er mitten in der Runde, bricht die API die Runde nach 60 Sekunden ab und entschädigt jeden
+Teilnehmer genau einmal.
 
 ## Aufbau
 
@@ -159,12 +213,13 @@ dichtesten Bereich reicht die Rechenzeit der Sichtbarkeit auf der Build-Maschine
 apps/
   client/        Discord Activity: Babylon.js-Darstellung, Eingabe, Discord-Login
   game-server/   Autoritativer Shard: Simulation, Eingabe-Prüfung, Sichtbarkeit, Snapshots
-  api/           Anmeldung über Discord OAuth2, Sitzungs-Tickets
+  api/           Anmeldung über Discord OAuth2, Sitzungs-Tickets, Schließfach, Hehler, Laden
 packages/
   protocol/      Binäres Nachrichtenformat mit strikter Validierung
   sim/           Bewegung, Kamera, Waffen, Trefferzonen (identisch auf Server und Client)
   content/       Level-Daten und Sprachdateien (nichts Geheimes)
-  session/       Signierte Sitzungs-Tickets (nur Server)
+  session/       Signierte Sitzungs-Tickets und Sitzungs-Token der API (nur Server)
+  ledger/        Ledger in PostgreSQL: Schema, Buchungen, Prüfung der Summen (nur Server)
   anticheat/     Schuss-Datensätze für die Auswertung (nur Server)
   client-core/   Netzwerk-Client: Vorhersage, Abgleich, Interpolation, Ereignisse (ohne Grafik)
 tools/
@@ -173,6 +228,7 @@ tools/
   fogcheck/      Mitschnitt des Netzwerkverkehrs und seine Auswertung (Abnahme Fog-of-War)
   smoke/         Rauchtest im echten Browser
   determinism/   Vergleich der Simulation zwischen Node und Browsern
+  pgtest/        PostgreSQL 16 zum Wegwerfen für Tests mit Datenbank und den Rauchtest
 docs/            Anleitungen und Anti-Cheat-Dokumentation
 ```
 

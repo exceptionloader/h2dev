@@ -11,6 +11,15 @@ import type { VisStatsRow } from '../telemetry';
 
 /** So viele Figuren kennt die Sichtbarkeitsberechnung höchstens (Player.visSlot 0 bis 127). */
 export const VIS_SLOTS = 128;
+/**
+ * Seit M4 (docs/design/M4.md 4.11): Figuren belegen nur die Slots 0 bis PLAYER_VIS_SLOTS - 1, die
+ * übrigen sind Welt-Ziele (Taschen, Hubschrauber) mit einem Zielpunkt. Die Matrix bleibt 128 × 128.
+ */
+export const PLAYER_VIS_SLOTS = 80;
+/** Erster Slot eines Welt-Ziels. */
+export const WORLD_TARGET_SLOT_BASE = PLAYER_VIS_SLOTS;
+/** Zahl der Welt-Ziel-Slots. Ohne freien Slot gilt für eine Tasche PVS bis 30 m. */
+export const WORLD_TARGET_SLOTS = VIS_SLOTS - WORLD_TARGET_SLOT_BASE;
 /** Bytes des Verdecker-Bitsets: Platz für 512 Verdecker. */
 export const VIS_OCCLUDER_BYTES = 64;
 
@@ -34,6 +43,13 @@ export const VisFlag = {
   Aiming: 4,
   /** Der Betrachter sitzt in einem Versteck: Er sieht nur durch den Schlitz (hideSpot). */
   Hidden: 8,
+  /**
+   * Seit M4 (docs/design/M4.md 4.11): Der Slot ist ein Welt-Ziel, ein Zielpunkt genau an der
+   * Position, keine Wand-Beweise.
+   */
+  World: 16,
+  /** Ziel am Himmel (Hubschrauber): nur Blickpunkte Kopf und Über-Kopf, PVS gilt nicht. */
+  Sky: 32,
 } as const;
 
 /**

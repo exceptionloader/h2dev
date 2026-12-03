@@ -17,6 +17,7 @@ import {
   ObjectKind,
   ObjectState,
   PlayerStatus,
+  ROUND_MESSAGE_BYTES,
   SELF_FIELD_MASK,
   SNAPSHOT_HEADER_BYTES,
   Weather,
@@ -580,8 +581,9 @@ describe('Frame für die Sichtbarkeitsberechnung', () => {
     h.join('e');
     expect(h.player('e').visSlot).toBe(1);
     const sim = await SimWorld.create(FOGTEST_LEVEL);
-    expect(() => new Shard({ sim, sessionSecret: SECRET, maxPlayers: 129 })).toThrow(/128/);
-    expect(() => new Shard({ sim, sessionSecret: SECRET, maxPlayers: 128 })).not.toThrow();
+    // Seit M4 nur 80: Die Slots 80 bis 127 gehören den Welt-Zielen (docs/design/M4.md 4.11).
+    expect(() => new Shard({ sim, sessionSecret: SECRET, maxPlayers: 81 })).toThrow(/80/);
+    expect(() => new Shard({ sim, sessionSecret: SECRET, maxPlayers: 80 })).not.toThrow();
     sim.dispose();
   });
 
@@ -973,12 +975,15 @@ describe('Mitschnitt (CaptureSink)', () => {
     expect(lastC.targets.sort()).toEqual(['a', 'b']);
     expect(lastC.reasons).toEqual(['potential', 'potential']);
     // Jede Nachricht ab dem ersten Tick steht im Mitschnitt: Snapshots und der Name fürs Team.
+    // Seit M4 folgt Welcome die Nachricht Round. Beide kommen vor dem ersten Interest-Protokoll
+    // und nennen keine Figur.
     for (const conn of [a, b, c]) {
       const uid = h.playerOf(conn).uid;
       const logged = sentLog.filter((entry) => entry.viewer === uid);
-      const afterWelcome = conn.sent.length - 1;
+      expect(conn.sent[1]).toMatchObject({ type: 'round' });
+      const afterWelcome = conn.sent.length - 2;
       expect(logged).toHaveLength(afterWelcome);
-      const welcomeBytes = 42;
+      const welcomeBytes = 42 + ROUND_MESSAGE_BYTES;
       expect(logged.reduce((sum, entry) => sum + entry.bytes, 0)).toBe(
         conn.totalBytes - welcomeBytes,
       );

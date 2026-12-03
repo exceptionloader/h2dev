@@ -9,11 +9,13 @@ import {
   EntityFlag,
   EventType,
   Faction,
+  BAG_ID_BASE,
   HidePhase,
   ID_SELF,
   InputDevice,
   KickReason,
   LEAD_UNKNOWN,
+  M4_OBJECTS_PER_KIND,
   MAX_CLIENT_MESSAGE_BYTES,
   MAX_TICKET_BYTES,
   PITCH_LIMIT,
@@ -26,6 +28,8 @@ import {
   TICK_DT,
   TICK_RATE,
   WEAPON_SLOTS,
+  emptyCarry,
+  emptyExtract,
   encodeClientMessage,
   isHandle,
   isPoliceOutfit,
@@ -41,6 +45,9 @@ import { LOADOUTS, MAX_INPUT_REPEATS, MOVE } from '@heatrush/sim';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { DEFAULT_LIMITS } from '../src/index';
 import { FakeConnection, SECRET, createHarness, type Harness } from './helpers';
+
+/** Höchste gültige ID in Input.target seit Protokoll 4: die letzte Taschen-ID. */
+const MAX_TARGET = BAG_ID_BASE + M4_OBJECTS_PER_KIND - 1;
 
 let h: Harness;
 
@@ -1129,8 +1136,11 @@ describe('Seite und Eingabegerät', () => {
   it('lässt die Seite durch keine Nachricht des Clients ändern', () => {
     const conn = h.join('r', 'Rita');
     h.ticks(30, (tick) => {
-      h.input(conn, { buttons: BUTTON_MASK, slot: 3, target: 0xffff, viewDelay: 255 });
-      if (tick % 5 === 0) h.action(conn, { a: Faction.Police, b: 0xffffffff });
+      // Seit Protokoll 4 ist die letzte Taschen-ID die höchste gültige Ziel-ID, und a und b
+      // einer Aktion sind je Art geprüft. Die einzige Aktion mit freiem Wert ist ChangeOutfit.
+      h.input(conn, { buttons: BUTTON_MASK, slot: 3, target: MAX_TARGET, viewDelay: 255 });
+      if (tick % 5 === 0) h.action(conn);
+      if (tick === 0) h.action(conn, { kind: ActionKind.ChangeOutfit, a: Faction.Police });
     });
     expect(conn.closed).toBe(false);
     expect(h.shard.getPlayerByUid('r')!.faction).toBe(Faction.Crew);
@@ -1210,11 +1220,13 @@ describe('Neue Eingabefelder', () => {
 
   it('nimmt die äußersten gültigen Werte an', () => {
     const conn = h.join('1');
+    // Seit Protokoll 4 sind Hubschrauber und 0xFC01..0xFFFF kein Ziel: Die höchste gültige
+    // Ziel-ID ist die letzte Taschen-ID.
     h.input(conn, {
       tick: h.shard.currentTick + 1,
       buttons: BUTTON_MASK,
       slot: WEAPON_SLOTS - 1,
-      target: 0xffff,
+      target: MAX_TARGET,
       viewDelay: 255,
       pitch: PITCH_LIMIT,
     });
@@ -1222,7 +1234,7 @@ describe('Neue Eingabefelder', () => {
     expect(h.shard.getPlayerByUid('1')!).toMatchObject({
       buttons: BUTTON_MASK,
       slot: WEAPON_SLOTS - 1,
-      target: 0xffff,
+      target: MAX_TARGET,
       viewDelay: 255,
       pitch: PITCH_LIMIT,
     });
@@ -1379,7 +1391,7 @@ describe('Snapshot Version 3', () => {
   it('schickt den eigenen Zustand mit Startwerten, Spawn-Schutz und dem gewählten Slot', () => {
     const conn = h.join('1');
     h.ticks(6, () => h.input(conn, { slot: 2, buttons: Button.Fire }));
-    // Leben, Status und Spawn-Schutz kommen aus lifecycle, Heat aus wanted, Slot und Munition
+    // Leben, Status und Spawn-Schutz kommen aus lifecycle, Heat aus heat, Slot und Munition
     // aus combat. Slot 2 der Crew ist die Schrotflinte. Nach dem Wechsel dauert das Ziehen
     // 12 Ticks: Kein Schuss in 6 Ticks, also bleibt auch der Spawn-Schutz.
     expect(conn.lastSnapshot()!.self).toEqual({
@@ -1398,6 +1410,10 @@ describe('Snapshot Version 3', () => {
       activityTarget: 0,
       hideSpot: 0,
       hidePhase: HidePhase.None,
+      // Seit M4: keine Beute, keine Extraction, keine Ladungen.
+      carry: emptyCarry(),
+      extract: emptyExtract(),
+      charges: 0,
     });
   });
 
@@ -1500,7 +1516,9 @@ describe('Aktionen', () => {
     const conn = h.join('1');
     h.ticks(3, () => h.input(conn));
     const first = h.action(conn);
-    const second = h.action(conn, { requestId: 65535, a: 0xffffffff, b: 1 });
+    // Seit Protokoll 4 müssen a und b bei Respawn 0 sein (sonst Protokollfehler, siehe
+    // "trennt bei Parametern außerhalb ihrer Art" in shard-m4.test.ts).
+    const second = h.action(conn, { requestId: 65535 });
     expect(first).toBe(1);
     // Respawn ist nur für eine tote Figur erlaubt: Die Antwort nennt den falschen Zustand.
     expect(conn.actionResults()).toEqual([
@@ -1521,7 +1539,7 @@ describe('Aktionen', () => {
     const conn = h.join('1');
     h.ticks(5, () => h.input(conn));
     const before = { ...h.shard.getPlayerByUid('1')!.state };
-    for (let i = 0; i < 10; i++) h.action(conn, { a: i, b: 1_000_000 });
+    for (let i = 0; i < 10; i++) h.action(conn, { requestId: 100 + i });
     expect(h.shard.getPlayerByUid('1')!.state).toEqual(before);
     expect(conn.actionResults()).toHaveLength(10);
   });

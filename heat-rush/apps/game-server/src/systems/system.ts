@@ -1,4 +1,5 @@
 import type { ActionCode, ActionKind, ActionMessage, SelfState } from '@heatrush/protocol';
+import type { LedgerOutcome } from '../ledger/types';
 import type { Player } from '../world/player';
 import type { World } from '../world/world';
 import type { EntityView } from './api';
@@ -43,6 +44,12 @@ export interface System {
    * eine Ausnahme für einen ungültigen Wunsch. undefined gilt als ActionError.Unsupported.
    */
   onAction?(player: Player, action: ActionMessage): ActionCode | undefined;
+  /**
+   * Schritt 0 eines Ticks (seit M4): Ergebnis einer Buchung, die dieses System mit
+   * world.ledger.submit eingereiht hat, nach opSeq sortiert. Erst hier ändert sich der
+   * Spielzustand durch eine Buchung (Prompt 8.6, Kapitel 10).
+   */
+  onLedger?(outcome: LedgerOutcome): void;
   /** Einmal pro Tick, in der festen Reihenfolge aus shard.ts. movement läuft immer zuerst. */
   tick?(tick: number): void;
   /** Eigener Zustand für den Snapshot des Spielers. */

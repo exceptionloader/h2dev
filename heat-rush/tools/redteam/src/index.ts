@@ -41,6 +41,9 @@ export * from './fog';
 export * from './fog-attacks';
 export * from './bots';
 export * from './rig';
+export * from './m4-bots';
+export * from './chaos';
+export * from './m4-attacks';
 
 export interface RawClientOptions {
   url: string;
@@ -406,3 +409,4 @@ export function brokenFrames(): MalformedSample[] {
     },
   ];
 }
+export * from './processes';

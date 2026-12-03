@@ -17,6 +17,9 @@ export function configFor(overrides: Partial<ApiConfig> = {}): ApiConfig {
     instanceCheck: false,
     discordBotToken: null,
     allowedOrigins: null,
+    ledger: 'memory',
+    databaseUrl: null,
+    shardId: null,
     ...overrides,
   };
 }

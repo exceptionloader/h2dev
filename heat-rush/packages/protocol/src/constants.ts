@@ -4,7 +4,7 @@
  */
 
 /** Wird bei jeder inkompatiblen Änderung am Nachrichtenformat erhöht. */
-export const PROTOCOL_VERSION = 3;
+export const PROTOCOL_VERSION = 4;
 
 /** Simulationsrate des Servers und der Client-Prediction. */
 export const TICK_RATE = 30;
@@ -123,6 +123,11 @@ export const PlayerStatus = {
   Surrendered: 4,
   Cuffed: 5,
   Jailed: 6,
+  /**
+   * Seit M4: Die Figur hat extrahiert und steht nicht in der Welt. statusTicks zählt bis zum
+   * erlaubten Wiedereinstieg. Nur im eigenen Zustand und in Team-Markern, nie im EntityRecord.
+   */
+  Extracted: 7,
 } as const;
 export type PlayerStatus = (typeof PlayerStatus)[keyof typeof PlayerStatus];
 export const isPlayerStatus = memberOf(PlayerStatus);
@@ -173,6 +178,16 @@ export const DOOR_ID_BASE = 0xc000;
 export const HIDE_SPOT_ID_BASE = 0xd000;
 export const CONTAINER_ID_BASE = 0xe000;
 export const OBJECTS_PER_KIND = 4096;
+/**
+ * Seit M4 (docs/design/M4.md 2.1): Delikt-Ziele, Kameras und Taschen mit je 1.024 festen
+ * Plätzen, dazu genau ein Hubschrauber. Taschen-IDs vergibt der Server zufällig: Eine laufende
+ * Nummer verriete, wie viele Taschen es gibt. Ab 0xFC01 ist alles reserviert und ein Fehler.
+ */
+export const CRIME_TARGET_ID_BASE = 0xf000;
+export const CAMERA_ID_BASE = 0xf400;
+export const BAG_ID_BASE = 0xf800;
+export const HELICOPTER_ID = 0xfc00;
+export const M4_OBJECTS_PER_KIND = 1024;
 
 export function isTeamSlot(id: number): boolean {
   return Number.isInteger(id) && id >= TEAM_SLOT_MIN && id <= TEAM_SLOT_MAX;
@@ -203,18 +218,61 @@ export function isContainerId(id: number): boolean {
   );
 }
 
+function inBlock(id: number, base: number, size: number): boolean {
+  return Number.isInteger(id) && id >= base && id < base + size;
+}
+
+export function isCrimeTargetId(id: number): boolean {
+  return inBlock(id, CRIME_TARGET_ID_BASE, M4_OBJECTS_PER_KIND);
+}
+
+export function isCameraId(id: number): boolean {
+  return inBlock(id, CAMERA_ID_BASE, M4_OBJECTS_PER_KIND);
+}
+
+export function isBagId(id: number): boolean {
+  return inBlock(id, BAG_ID_BASE, M4_OBJECTS_PER_KIND);
+}
+
+export function isHelicopterId(id: number): boolean {
+  return id === HELICOPTER_ID;
+}
+
 export function isObjectId(id: number): boolean {
-  return isDoorId(id) || isHideSpotId(id) || isContainerId(id);
+  return (
+    isDoorId(id) ||
+    isHideSpotId(id) ||
+    isContainerId(id) ||
+    isCrimeTargetId(id) ||
+    isCameraId(id) ||
+    isBagId(id) ||
+    isHelicopterId(id)
+  );
 }
 
 /**
- * Gültige Form von Input.target: nichts, eine Entität oder ein Welt-Objekt. Der Bereich 16 bis
- * 255 ist reserviert und ein Protokollfehler. Ob das Ziel dem Client je übertragen wurde,
- * entscheidet allein der Server.
+ * Objekte, die verschwinden können (Taschen, Hubschrauber), stehen dann im Abschnitt Removed
+ * neben den Entitäten. Feste Objekte (Türen, Container, Delikt-Ziele, Kameras) verschwinden nie.
+ */
+export function isRemovableId(id: number): boolean {
+  return isEntityId(id) || isBagId(id) || isHelicopterId(id);
+}
+
+/**
+ * Gültige Form von Input.target: nichts, eine Entität oder ein Welt-Objekt, mit dem man etwas
+ * tun kann (Tür, Versteck, Container, seit M4 Delikt-Ziel und Tasche). Kameras und der
+ * Hubschrauber sind nie ein Ziel, 16 bis 255 und ab 0xFC01 ist alles reserviert: Das ist ein
+ * Protokollfehler. Ob das Ziel dem Client je übertragen wurde, entscheidet allein der Server.
  */
 export function isTargetId(id: number): boolean {
   return (
-    Number.isInteger(id) && id >= 0 && id <= 0xffff && (id <= TEAM_SLOT_MAX || id >= HANDLE_MIN)
+    id === ID_NONE ||
+    isEntityId(id) ||
+    isDoorId(id) ||
+    isHideSpotId(id) ||
+    isContainerId(id) ||
+    isCrimeTargetId(id) ||
+    isBagId(id)
   );
 }
 
@@ -270,6 +328,12 @@ export const SelfField = {
   Flags: 64,
   Activity: 128,
   Hide: 256,
+  /** Seit M4: getragene Beute (Anzahl, Gewicht, Volumen, Wert, Flags). */
+  Carry: 512,
+  /** Seit M4: eigene Extraction und die bekannten aktiven Punkte. */
+  Extract: 1024,
+  /** Seit M4: Ladungen des Brecheisens. */
+  Gear: 2048,
 } as const;
 export const SELF_FIELD_MASK = maskOf(SelfField);
 
@@ -306,11 +370,11 @@ export function isEntityKind(value: number): boolean {
 }
 
 /**
- * Status, den eine fremde Entität haben kann: alles außer Jailed. Wer in der Zelle sitzt, wird
- * nicht übertragen (Prompt 8.4).
+ * Status, den eine fremde Entität haben kann: alles außer Jailed und Extracted. Wer in der Zelle
+ * sitzt oder extrahiert hat, steht nicht in der Welt und wird nicht übertragen (Prompt 8.4).
  */
 export function isEntityStatus(value: number): value is PlayerStatus {
-  return isPlayerStatus(value) && value !== PlayerStatus.Jailed;
+  return isPlayerStatus(value) && value !== PlayerStatus.Jailed && value !== PlayerStatus.Extracted;
 }
 
 /** Übertragungsstufe einer Entität: 30, 15, 10 oder 5 Aktualisierungen pro Sekunde. */
@@ -372,7 +436,7 @@ export function unpackPose(pose: number): Pose {
   };
 }
 
-/** Getragene Beute, wie man sie einer Figur ansieht (ab M4, M3 sendet immer None). */
+/** Getragene Beute, wie man sie einer Figur ansieht (seit M4, lootTier in packages/sim). */
 export const LootTier = {
   None: 0,
   Bag: 1,
@@ -468,6 +532,16 @@ export const Activity = {
   Cuff: 2,
   Open: 3,
   LeaveHide: 4,
+  /** Seit M4: Delikt-Ziel aufbrechen. */
+  Break: 5,
+  /** Seit M4: ein Stück Beute nehmen. */
+  Take: 6,
+  /** Seit M4: Tasche aufheben oder sicherstellen. */
+  Bag: 7,
+  /** Seit M4: Kleidung wechseln. */
+  Outfit: 8,
+  /** Seit M4: Extraction. Fremde bekommen sie nie (docs/design/M4.md 2.4), nur das eigene Team. */
+  Extract: 9,
 } as const;
 export type Activity = (typeof Activity)[keyof typeof Activity];
 export const isActivity = memberOf(Activity);
@@ -494,6 +568,13 @@ export const isHidePhase = memberOf(HidePhase);
 export const ObjectKind = {
   Door: 1,
   Container: 2,
+  /** Seit M4: Kiosk-Kasse, Tankstellen-Kasse, Geldautomat. */
+  CrimeTarget: 3,
+  Camera: 4,
+  /** Seit M4: abgelegte Beute. Verschwindet über den Abschnitt Removed. */
+  Bag: 5,
+  /** Seit M4: der Hubschrauber-Spotter. Verschwindet über den Abschnitt Removed. */
+  Helicopter: 6,
 } as const;
 export type ObjectKind = (typeof ObjectKind)[keyof typeof ObjectKind];
 
@@ -504,6 +585,42 @@ export const ObjectState = {
 } as const;
 export type ObjectState = (typeof ObjectState)[keyof typeof ObjectState];
 export const isObjectState = memberOf(ObjectState);
+
+/** Art eines Delikt-Ziels (CrimeTargetRecord.targetType, CRIME_TARGET_TYPES in packages/content). */
+export const CrimeTargetType = {
+  Kiosk: 1,
+  GasStation: 2,
+  Atm: 3,
+} as const;
+export type CrimeTargetType = (typeof CrimeTargetType)[keyof typeof CrimeTargetType];
+export const isCrimeTargetType = memberOf(CrimeTargetType);
+
+/** Zustand eines Delikt-Ziels in CrimeTargetRecord.state, Bits 0..1. */
+export const CrimeTargetPhase = {
+  Ready: 0,
+  Breaking: 1,
+  Open: 2,
+  Empty: 3,
+} as const;
+export type CrimeTargetPhase = (typeof CrimeTargetPhase)[keyof typeof CrimeTargetPhase];
+/** CrimeTargetRecord.state Bit 2: Der Alarm läuft (hörbar und sichtbar, der stille nie). */
+export const CRIME_TARGET_ALARM = 4;
+const CRIME_TARGET_PHASE_MASK = 0x03;
+export const CRIME_TARGET_STATE_MASK = CRIME_TARGET_PHASE_MASK | CRIME_TARGET_ALARM;
+
+export function packCrimeTargetState(phase: CrimeTargetPhase, alarm: boolean): number {
+  return (phase & CRIME_TARGET_PHASE_MASK) | (alarm ? CRIME_TARGET_ALARM : 0);
+}
+
+export function unpackCrimeTargetState(state: number): { phase: CrimeTargetPhase; alarm: boolean } {
+  return {
+    phase: (state & CRIME_TARGET_PHASE_MASK) as CrimeTargetPhase,
+    alarm: (state & CRIME_TARGET_ALARM) !== 0,
+  };
+}
+
+/** BagRecord.state Bit 0: Dieser Betrachter darf die Tasche aufheben oder sicherstellen. */
+export const BAG_STATE_REACHABLE = 1;
 
 /** Wetter eines Shards (Welcome.env, Bits 0..1). */
 export const Weather = {
@@ -552,6 +669,10 @@ export const SoundKind = {
   Taser: 3,
   Door: 4,
   Hide: 5,
+  /** Seit M4: Alarm eines Delikt-Ziels, höchstens einer pro Sekunde und Quelle. */
+  Alarm: 6,
+  /** Seit M4: Hubschrauber, höchstens einer pro Sekunde. */
+  Helicopter: 7,
 } as const;
 export type SoundKind = (typeof SoundKind)[keyof typeof SoundKind];
 export const isSoundKind = memberOf(SoundKind);
@@ -580,13 +701,63 @@ export const isFeedKind = memberOf(FeedKind);
 /** Mehr Einträge zeigt ein geöffneter Container nicht (ContentsEvent). */
 export const MAX_CONTENTS_ITEMS = 12;
 
-/** Feste Liste der Aktionen. Unbekannte Werte sind ein Protokollfehler. */
+/**
+ * Feste Liste der Aktionen. Unbekannte Werte sind ein Protokollfehler, ebenso a und b außerhalb
+ * des Bereichs ihrer Art (checkActionParams). Keine Aktion nennt einen Wert, ein Ergebnis, eine
+ * Position oder einen anderen Spieler (docs/design/M4.md 2.2).
+ */
 export const ActionKind = {
-  /** Nach Ablauf der Wartezeit sofort wieder einsteigen. */
+  /** Nach Ablauf der Wartezeit sofort wieder einsteigen, seit M4 auch nach der Extraction. */
   Respawn: 1,
+  /** Seit M4: ein Stück aus einem offenen Behälter nehmen. a = Objekt-ID, b = Platz. */
+  Take: 2,
+  /** Seit M4: die ganze getragene Beute als Tasche ablegen. */
+  DropLoot: 3,
+  /** Seit M4: Extraction an dem Punkt beginnen, in dessen Zone die Figur steht. a = Punkt. */
+  Extract: 4,
+  /** Seit M4: Kleidung wechseln (nur Crew). a = Outfit. */
+  ChangeOutfit: 5,
 } as const;
 export type ActionKind = (typeof ActionKind)[keyof typeof ActionKind];
 export const isActionKind = memberOf(ActionKind);
+
+/** Zahl der Extraction-Punkte einer Runde (Prompt Kapitel 5). Punkte heißen 1 bis 6. */
+export const EXTRACTION_POINTS = 6;
+/** So viele davon sind pro Runde aktiv und stehen höchstens in Self.Extract. */
+export const ACTIVE_EXTRACTION_POINTS = 4;
+/** Höchste Zahl getragener Stücke und Plätze eines Behälters (CARRY.maxItems in packages/sim). */
+export const MAX_CARRY_ITEMS = 12;
+
+/**
+ * Zeitbudget pro Spieler für die Aktionen aus M4 (docs/design/M4.md 2.2): Take so oft pro
+ * Sekunde, jede andere neue Aktion (DropLoot, Extract, ChangeOutfit) so oft. Darüber verwirft der
+ * Server die Aktion ohne Antwort und zählt rate_limit. client-core bleibt mit Abstand darunter.
+ */
+export const TAKE_ACTIONS_PER_SECOND = 4;
+export const OTHER_ACTIONS_PER_SECOND = 1;
+
+/**
+ * Gültige Parameter einer Aktion. Ein Wert außerhalb ist ein Protokollfehler: So bleibt jedes
+ * unbenutzte Feld 0 und kann keine Information schmuggeln.
+ */
+export function isValidActionParams(kind: ActionKind, a: number, b: number): boolean {
+  switch (kind) {
+    case ActionKind.Respawn:
+    case ActionKind.DropLoot:
+      return a === 0 && b === 0;
+    case ActionKind.Take:
+      return (
+        (isContainerId(a) || isCrimeTargetId(a)) &&
+        Number.isInteger(b) &&
+        b >= 0 &&
+        b < MAX_CONTENTS_ITEMS
+      );
+    case ActionKind.Extract:
+      return Number.isInteger(a) && a >= 1 && a <= EXTRACTION_POINTS && b === 0;
+    case ActionKind.ChangeOutfit:
+      return Number.isInteger(a) && a >= 0 && a < POLICE_OUTFIT_MIN && b === 0;
+  }
+}
 
 /** ActionResult.code bei Erfolg. Jeder andere Wert ist ein Fehlercode aus ActionError. */
 export const ACTION_OK = 0;
@@ -599,6 +770,14 @@ export const ActionError = {
   InvalidState: 2,
   /** Eine Wartezeit läuft noch. */
   TooEarly: 3,
+  /** Seit M4: Eine Bedingung ist nicht erfüllt. Welche, sagt der Server bewusst nicht. */
+  Denied: 4,
+  /** Seit M4: Es läuft schon eine Aktion oder Buchung dieses Spielers. */
+  Busy: 5,
+  /** Seit M4: Die Grenze für getragene Beute ist erreicht. */
+  Full: 6,
+  /** Seit M4: Das Ledger ist im Rückstau, Wirtschafts-Aktionen beginnen gerade nicht. */
+  Unavailable: 7,
 } as const;
 export type ActionError = (typeof ActionError)[keyof typeof ActionError];
 export type ActionCode = typeof ACTION_OK | ActionError;
@@ -618,6 +797,14 @@ export const EventType = {
   Sound: 7,
   Contents: 8,
   Feed: 9,
+  /** Seit M4: Lagebild eines Einsatzes, nur an zugeteilte Polizisten. */
+  Incident: 10,
+  /** Seit M4: Gutschrift nach dem Commit, nur an den Empfänger. */
+  Payout: 11,
+  /** Seit M4: getragene Beute verloren, nur an den früheren Träger. */
+  LootLost: 12,
+  /** Seit M4: Stand einer Buchung, nur an den Spieler. */
+  Booking: 13,
 } as const;
 export type EventType = (typeof EventType)[keyof typeof EventType];
 
@@ -662,6 +849,132 @@ export const KickReason = {
   Timeout: 6,
   Violation: 7,
   Shutdown: 8,
+  /** Seit M4: Die Runde ist regulär zu Ende. */
+  RoundOver: 9,
+  /** Seit M4: Beitritt nach Minute 25 oder Runde nicht offen. */
+  RoundClosed: 10,
+  /** Seit M4: Das Konto spielt in dieser Runde schon auf der anderen Seite. */
+  SideLocked: 11,
+  /** Seit M4: Die Runde wurde abgebrochen oder eine Buchung kam nicht durch. */
+  ServerError: 12,
 } as const;
 export type KickReason = (typeof KickReason)[keyof typeof KickReason];
 export const isKickReason = memberOf(KickReason);
+
+// ---------------------------------------------------------------------------
+// Runde, Beute, Extraction und Wirtschaft (seit M4, docs/design/M4.md 2.3)
+// ---------------------------------------------------------------------------
+
+/** Round.phase */
+export const RoundPhase = {
+  Running: 1,
+  /** Die letzten 5 Minuten (Prompt Kapitel 3). */
+  Final: 2,
+  Ended: 3,
+  Aborted: 4,
+} as const;
+export type RoundPhase = (typeof RoundPhase)[keyof typeof RoundPhase];
+export const isRoundPhase = memberOf(RoundPhase);
+
+/** Self.Carry.flags */
+export const CarryFlag = {
+  /** Heiße Ware (Prompt Kapitel 3): Andere Räuber dürfen den Träger angreifen. */
+  Hot: 1,
+  /** Eine Buchung über diese Beute steht aus (Extraction, Sicherstellung). */
+  Locked: 2,
+} as const;
+export const CARRY_FLAG_MASK = maskOf(CarryFlag);
+
+/** Self.Extract.phase */
+export const ExtractPhase = {
+  None: 0,
+  Running: 1,
+  /** Zeit abgelaufen, die Buchung steht aus. */
+  Booking: 2,
+} as const;
+export type ExtractPhase = (typeof ExtractPhase)[keyof typeof ExtractPhase];
+export const isExtractPhase = memberOf(ExtractPhase);
+
+/** KnownPoint.flags */
+export const ExtractPointFlag = {
+  /** Nur zu Fuß (ab M5 mit Fahrzeugen wirksam). */
+  FootOnly: 1,
+  /** Nur mit wenig Beute (Punkt 6: höchstens 10 kg und 30 l). */
+  SmallOnly: 2,
+} as const;
+export const EXTRACT_POINT_FLAG_MASK = maskOf(ExtractPointFlag);
+
+/** Incident.state */
+export const IncidentState = {
+  New: 1,
+  Changed: 2,
+  Ended: 3,
+} as const;
+export type IncidentState = (typeof IncidentState)[keyof typeof IncidentState];
+export const isIncidentState = memberOf(IncidentState);
+
+/** Incident.crime (CRIME_KINDS in packages/content). Art 6 (Behälter) gibt es nur im Ledger. */
+export const CrimeKind = {
+  Kiosk: 1,
+  GasStation: 2,
+  Atm: 3,
+  Shots: 4,
+  AssaultOnPolice: 5,
+} as const;
+export type CrimeKind = (typeof CrimeKind)[keyof typeof CrimeKind];
+export const isCrimeKind = memberOf(CrimeKind);
+/** Incident.seenAge, wenn es keine Sichtung gibt. */
+export const SEEN_AGE_NONE = 255;
+
+/** Payout.reason */
+export const PayoutReason = {
+  Extraction: 1,
+  Arrest: 2,
+  Knockout: 3,
+  Seizure: 4,
+  Salary: 5,
+} as const;
+export type PayoutReason = (typeof PayoutReason)[keyof typeof PayoutReason];
+export const isPayoutReason = memberOf(PayoutReason);
+
+/** Payout.flags */
+export const PayoutFlag = {
+  /** Gekürzt (wiederholte Paarung, Prompt 8.10a). */
+  Reduced: 1,
+  /** Kein Anspruch auf eine Prämie. */
+  NoBounty: 2,
+} as const;
+export const PAYOUT_FLAG_MASK = maskOf(PayoutFlag);
+
+/** LootLost.reason */
+export const LootLostReason = {
+  Knockout: 1,
+  Arrested: 2,
+  RoundEnd: 3,
+  Dropped: 4,
+  BagExpired: 5,
+} as const;
+export type LootLostReason = (typeof LootLostReason)[keyof typeof LootLostReason];
+export const isLootLostReason = memberOf(LootLostReason);
+
+/** Booking.op */
+export const BookingOp = {
+  Take: 1,
+  Break: 2,
+  Extract: 3,
+  Enter: 4,
+} as const;
+export type BookingOp = (typeof BookingOp)[keyof typeof BookingOp];
+export const isBookingOp = memberOf(BookingOp);
+
+/** Booking.code */
+export const BookingCode = {
+  Booked: 0,
+  Rejected: 1,
+  Pending: 2,
+} as const;
+export type BookingCode = (typeof BookingCode)[keyof typeof BookingCode];
+export const isBookingCode = memberOf(BookingCode);
+
+/** Self.Carry: Gewicht in 0,1 kg und Volumen in 0,1 l (CARRY in packages/sim rechnet so). */
+export const CARRY_UNITS_PER_KG = 10;

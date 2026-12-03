@@ -108,6 +108,12 @@ const HELD_BITS: Readonly<Partial<Record<Action, number>>> = Object.freeze({
   surrender: Button.Surrender,
 });
 
+/** Einmalige Wünsche aus dem Crime-Loop (M4). main.ts holt sie ab und schickt die Aktion. */
+export type LoopRequest = 'take' | 'dropLoot' | 'outfit';
+const LOOP_REQUESTS: ReadonlySet<Action> = new Set<Action>(['take', 'dropLoot', 'outfit']);
+/** Mehr Wünsche bleiben nicht liegen: Wer zehnmal drückt, meint nicht zehn Aktionen. */
+const MAX_LOOP_REQUESTS = 4;
+
 const SLOT_ACTIONS: Readonly<Partial<Record<Action, number>>> = Object.freeze({
   slot1: 0,
   slot2: 1,
@@ -136,6 +142,7 @@ export class InputState {
   private readonly latch = new InteractLatch();
   private selectedSlot = 0;
   private slotCount = WEAPON_SLOTS;
+  private loopRequests: LoopRequest[] = [];
 
   /** Gewählter Waffen-Slot (0 bis slotCount - 1). */
   get slot(): number {
@@ -169,8 +176,14 @@ export class InputState {
     else this.held.delete(action);
   }
 
-  /** Einmalige Aktion (Waffe wählen oder weiterschalten). */
+  /** Einmalige Aktion (Waffe wählen oder weiterschalten, seit M4 auch Beute und Kleidung). */
   trigger(action: Action): void {
+    if (LOOP_REQUESTS.has(action)) {
+      if (this.loopRequests.length < MAX_LOOP_REQUESTS) {
+        this.loopRequests.push(action as LoopRequest);
+      }
+      return;
+    }
     const slot = SLOT_ACTIONS[action];
     if (slot !== undefined) this.selectSlot(slot);
     else if (action === 'slotNext') this.cycleSlot(1);
@@ -211,8 +224,16 @@ export class InputState {
     this.releaseAll();
   }
 
+  /** Holt die Wünsche aus dem Crime-Loop ab, die seit dem letzten Aufruf gedrückt wurden. */
+  takeLoopRequests(): LoopRequest[] {
+    const requests = this.loopRequests;
+    this.loopRequests = [];
+    return requests;
+  }
+
   /** Lässt alle Tasten und Sticks los. Blickrichtung und Waffen-Slot bleiben. */
   releaseAll(): void {
+    this.loopRequests = [];
     this.held.clear();
     this.pad = NO_SOURCE;
     this.touch = NO_SOURCE;

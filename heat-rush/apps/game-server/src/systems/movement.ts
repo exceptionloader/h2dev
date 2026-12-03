@@ -1,15 +1,30 @@
-import { TICK_DT, type CharacterState } from '@heatrush/protocol';
+import {
+  ExtractPhase,
+  PlayerStatus,
+  RoundPhase,
+  TICK_DT,
+  type CharacterState,
+} from '@heatrush/protocol';
 import {
   CONTROLLER,
+  FULL_SPEED_SCALE,
   MAX_INPUT_REPEATS,
   MOVE,
+  loadSpeedScale,
   substituteInput,
   type SimInput,
+  type StepMods,
   type Vec3,
 } from '@heatrush/sim';
-import { neutralInput, type Player } from '../world/player';
+import { neutralInput, type Player, type PlayerComponents } from '../world/player';
 import type { World } from '../world/world';
-import type { MovementApi } from './api';
+import type { LootApi, MovementApi, RoundApi } from './api';
+import type { System } from './system';
+
+/** Was movement von lifecycle liest. */
+interface StatusSource extends System {
+  statusOf(player: Player): PlayerStatus;
+}
 
 /** Kantenlänge einer Zelle des Rasters für Umkreis-Abfragen in Metern (Prompt Kapitel 10). */
 export const GRID_CELL_SIZE = 32;
@@ -23,6 +38,10 @@ export const GRID_CELL_SIZE = 32;
  * Seit M3 versetzt nur dieses System Figuren und nimmt sie aus der Welt (detach, attach,
  * resetTo). Eine Figur mit detached wird nicht simuliert. Dazu führt es ein 32-m-Raster für
  * Umkreis-Abfragen (near).
+ *
+ * Seit M4 (docs/design/M4.md 4.11) bremst getragene Beute über StepMods (loadSpeedScale aus dem
+ * Gewicht, wie die Vorhersage in client-core). In der Buchung der Extraction, extrahiert und
+ * nach dem Ende der Runde steht die Figur ganz still, ohne Schwerkraft, wie dort vorhergesagt.
  */
 export class MovementSystem implements MovementApi {
   readonly name = 'movement';
@@ -32,18 +51,38 @@ export class MovementSystem implements MovementApi {
   /** Leere Felder zum Wiederverwenden, damit das Raster im Tick nichts anlegt. */
   private readonly spare: Player[][] = [];
   private readonly nearResult: Player[] = [];
+  /** Wiederverwendet: step liest die Werte nur während des Aufrufs. */
+  private readonly mods: StepMods = { speedScale: FULL_SPEED_SCALE };
+  private life: StatusSource | undefined;
+  private loot: LootApi | undefined;
+  private round: RoundApi | undefined;
 
   init(world: World): void {
     this.world = world;
+    this.life = world.findSystem<StatusSource>('lifecycle');
+    this.loot = world.findSystem<LootApi>('loot');
+    this.round = world.findSystem<RoundApi>('round');
   }
 
   tick(tick: number): void {
+    const phase = this.round?.phase();
+    const roundStopped = phase === RoundPhase.Ended || phase === RoundPhase.Aborted;
     for (const player of this.world.players.values()) {
       this.selectInput(player, tick);
       // Wer nicht Teil der Welt ist, steht an seinem Platz: keine Bewegung, keine Schwerkraft.
-      if (!player.detached) this.simulate(player);
+      if (!player.detached && !roundStopped && !this.standsStill(player)) this.simulate(player);
     }
     this.rebuildGrid();
+  }
+
+  /**
+   * Buchung der Extraction ausstehend oder extrahiert: Die Figur bewegt sich nicht, auch nicht
+   * durch Schwerkraft (gleiche Regel wie client-core, sonst korrigierte der Server in jedem Tick).
+   */
+  private standsStill(player: Player): boolean {
+    const comp: Partial<PlayerComponents> = player.comp;
+    if (comp.extract?.phase === ExtractPhase.Booking) return true;
+    return this.life?.statusOf(player) === PlayerStatus.Extracted;
   }
 
   /** Die Figur verlässt die Welt endgültig: Sie steht ab sofort in keiner Umkreis-Abfrage mehr. */
@@ -220,7 +259,15 @@ export class MovementSystem implements MovementApi {
   private applyStep(player: Player, input: SimInput): void {
     const world = this.world;
     const before = player.state;
-    let after = world.sim.step(before, input);
+    // Beute bremst: dasselbe Gewicht, das der Client in Self.Carry bekommt, dieselbe Rechnung.
+    const scale = this.loot ? loadSpeedScale(this.loot.weightOf(player)) : FULL_SPEED_SCALE;
+    let after: CharacterState;
+    if (scale === FULL_SPEED_SCALE) {
+      after = world.sim.step(before, input);
+    } else {
+      this.mods.speedScale = scale;
+      after = world.sim.step(before, input, this.mods);
+    }
 
     // Prüfung als Stolperdraht: Die Simulation darf physikalische Grenzen nie verletzen.
     // Passiert es doch, liegt ein Server-Fehler vor. Die Figur bleibt dann stehen.

@@ -21,7 +21,7 @@ export const TARGET_RANGE = 2.2;
  */
 export const OBJECT_RANGE_MARGIN = 0.05;
 
-export type ObjectTargetKind = 'door' | 'hideSpot' | 'container';
+export type ObjectTargetKind = 'door' | 'hideSpot' | 'container' | 'crimeTarget' | 'bag';
 export type TargetKind = 'player' | ObjectTargetKind;
 
 /** Ein Welt-Objekt, das sich anwählen lässt. */
@@ -47,6 +47,9 @@ const PICK_RADIUS: Readonly<Record<ObjectTargetKind, number>> = Object.freeze({
   door: 0.9,
   hideSpot: 0.8,
   container: 0.6,
+  // Seit M4: Kasse und Automat sind größer als ein Container, eine Tasche liegt am Boden.
+  crimeTarget: 0.7,
+  bag: 0.6,
 });
 /** Der Strahl zur Tür endet an ihr selbst. So viel früher darf er treffen (Meter). */
 const DOOR_HIT_SLACK = 0.1;

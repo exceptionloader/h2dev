@@ -2,17 +2,19 @@ import type { HideSpotDef } from '@heatrush/content';
 import {
   HANDLE_MAX,
   HANDLE_MIN,
+  HELICOPTER_ID,
   PlayerStatus,
   StateFlag,
   TEAM_SLOT_MAX,
   TEAM_SLOT_MIN,
+  isBagId,
   isEntityId,
   isHideSpotId,
   isObjectId,
   isTeamSlot,
   type CharacterState,
 } from '@heatrush/protocol';
-import { VIEW_RANGE, inSlit, inZone, weatherRange } from '@heatrush/sim';
+import { VIEW_RANGE, inSlit, inZone, weatherRange, type Vec3 } from '@heatrush/sim';
 import {
   EMPTY_INTEREST_VIEW,
   type InterestEntry,
@@ -20,11 +22,24 @@ import {
   type InterestTeamEntry,
   type InterestView,
 } from '../net/interest';
-import { VisBit } from '../visibility/types';
+import {
+  VisBit,
+  VisFlag,
+  WORLD_TARGET_SLOTS,
+  WORLD_TARGET_SLOT_BASE,
+  type VisFrame,
+} from '../visibility/types';
+import {
+  WorldTargetFlag,
+  supportsWorldTargets,
+  type WorldTargetWriter,
+} from '../visibility/world-targets';
 import { sameTeam, type Player } from '../world/player';
 import type { World } from '../world/world';
 import type {
+  BagObject,
   ContainerObject,
+  CrimeTargetObject,
   DoorObject,
   EnvSystem,
   HideSystem,
@@ -34,6 +49,33 @@ import type {
   WorldObject,
 } from './api';
 import type { LeaveReason } from './system';
+
+/** Was interest von loot braucht, um die ID einer Tasche aufzulösen. */
+interface BagSource {
+  bagOf?(id: number): BagObject | undefined;
+}
+
+/** Ein Welt-Ziel (Tasche, Hubschrauber) mit seinem Zielpunkt. */
+interface WorldTarget {
+  x: number;
+  y: number;
+  z: number;
+  /** Platz ab WORLD_TARGET_SLOT_BASE in der Sichtbarkeitsberechnung, -1: keiner frei. */
+  slot: number;
+  /** Am Himmel (Hubschrauber): PVS gilt nicht, gesehen wird vom Kopf und über Deckung. */
+  sky: boolean;
+  /** Steht in einer beleuchteten Zone: nachts so weit zu sehen wie am Tag. */
+  lit: boolean;
+  /** Tick, ab dem eine Zeile der Berechnung dieses Ziel kennt (Anmeldung). */
+  since: number;
+}
+
+/**
+ * Ein freigegebener Platz wird erst nach so vielen Ticks neu vergeben: Dazwischen steht er in
+ * einem Frame leer, und die Berechnung vergisst alles über das alte Ziel (wie VIS_SLOT_REUSE_TICKS
+ * für Figuren).
+ */
+const WORLD_SLOT_REUSE_TICKS = 2;
 
 interface PooledEntry extends InterestEntry {
   /** Letzter Tick, in dem das Ziel diesem Betrachter übertragen wurde (-1 = nie). */
@@ -68,9 +110,14 @@ export interface InterestState {
   forced: Map<number, number>;
   /**
    * Objekt-ID -> letzter Tick, in dem das Objekt für den Betrachter auflösbar war. Ein Eintrag
-   * heißt zugleich: Diese ID wurde der Figur je gemeldet (siehe wasKnown).
+   * heißt zugleich: Diese ID wurde der Figur je gemeldet (siehe wasKnown). Gilt auch für Taschen
+   * und den Hubschrauber.
    */
   objectTicks: Map<number, number>;
+  /** IDs der Welt-Ziele (Taschen, Hubschrauber), die der Betrachter in diesem Tick bekommt. */
+  worldTargets: number[];
+  /** Welt-Ziel -> letzter Tick mit eigenem Grund (Sichtprüfung). Danach gilt der Nachlauf. */
+  worldSeen: Map<number, number>;
   entities: InterestEntry[];
   team: InterestTeamEntry[];
   objects: WorldObject[];
@@ -109,7 +156,7 @@ interface StatusSource {
 
 /** Eine Tür oder ein Container mit dem, was sich an ihm nie ändert. */
 interface ObjectInfo {
-  object: DoorObject | ContainerObject;
+  object: DoorObject | ContainerObject | CrimeTargetObject;
   /** Steht in einer beleuchteten Zone: nachts so weit zu sehen wie am Tag. */
   lit: boolean;
 }
@@ -152,7 +199,7 @@ const PLACE_INVALID = 2;
  * Hier wird kein Strahl gerechnet: Sichtlinien kommen fertig aus world.visibility. Fehler heißen
  * immer "sichtbar", nie "unsichtbar" (Prompt 8.4 Regel 2).
  */
-export class InterestSystem implements InterestApi {
+export class InterestSystem implements InterestApi, WorldTargetWriter {
   readonly name = 'interest';
   private world!: World;
   private life: StatusSource | undefined;
@@ -161,6 +208,17 @@ export class InterestSystem implements InterestApi {
   private movement: MovementApi | undefined;
   /** Türen und Container nach Objekt-ID. Verstecke haben keinen Datensatz. */
   private readonly records = new Map<number, ObjectInfo>();
+  /** Welt-Ziele (M4) nach Objekt-ID. */
+  private readonly worldTargets = new Map<number, WorldTarget>();
+  /** Die Sichtbarkeitsberechnung prüft Welt-Ziele per Strahl (sonst PVS bis 30 m). */
+  private worldSlots = false;
+  private readonly slotUsed = new Uint8Array(WORLD_TARGET_SLOTS);
+  /** Ab diesem Tick ist ein freigegebener Platz wieder zu haben. */
+  private readonly slotFreeAt = new Int32Array(WORLD_TARGET_SLOTS);
+  /** Sichtweite von Objekten in diesem Tick (computeRanges). */
+  private litRange = 0;
+  private unlitRange = 0;
+  private bags: BagSource | undefined;
   /** Ziele, die alle Beobachter im nächsten update() neu als vollen Datensatz bekommen. */
   private readonly refreshed = new Set<number>();
   /** Tick des letzten update(): Nur Einträge mit diesem Tick gelten als übertragen. */
@@ -181,6 +239,11 @@ export class InterestSystem implements InterestApi {
     this.env = world.findSystem<EnvSystem>('env');
     this.hide = world.findSystem<HideSystem>('hide');
     this.movement = world.findSystem<MovementApi>('movement');
+    this.bags = world.findSystem<BagSource & { name: string }>('loot');
+    if (supportsWorldTargets(world.visibility)) {
+      world.visibility.setWorldTargetWriter(this);
+      this.worldSlots = true;
+    }
     const zones = world.level.lightZones ?? [];
     for (const object of world.objects.values()) {
       if (object.kind === 'hideSpot') continue;
@@ -201,6 +264,8 @@ export class InterestSystem implements InterestApi {
         teamSlots: new Map(),
         forced: new Map(),
         objectTicks: new Map(),
+        worldTargets: [],
+        worldSeen: new Map(),
         entities: [],
         team: [],
         objects: [],
@@ -337,6 +402,7 @@ export class InterestSystem implements InterestApi {
         }
         if (forcing) this.expireForced(state, tick);
         this.finish(state, 0, 0);
+        state.worldTargets.length = 0;
         continue;
       }
       if (state.seeingSince < 0) state.seeingSince = tick;
@@ -480,6 +546,14 @@ export class InterestSystem implements InterestApi {
       }
 
       const objects = this.collectObjects(viewer, state, spot, tick);
+      this.collectWorldTargets(
+        viewer,
+        state,
+        spot,
+        rowState === ROW_OK ? row.tick : -1,
+        bits,
+        tick,
+      );
       if (forcing) this.expireForced(state, tick);
       this.finish(state, sent, objects);
     }
@@ -509,6 +583,80 @@ export class InterestSystem implements InterestApi {
     if (state.team.length !== state.markerCount) state.team.length = state.markerCount;
   }
 
+  addWorldTarget(id: number, position: Vec3): void {
+    if (this.worldTargets.has(id)) throw new Error(`Welt-Ziel ${id} ist schon angemeldet`);
+    const slot = this.worldSlots ? this.takeSlot() : -1;
+    // Ohne freien Platz gilt für eine Tasche PVS bis 30 m (4.11). Das soll selten sein.
+    if (this.worldSlots && slot < 0) this.world.stats.add('world_target_overflow_total');
+    this.worldTargets.set(id, {
+      x: position.x,
+      y: position.y,
+      z: position.z,
+      slot,
+      sky: id === HELICOPTER_ID,
+      lit: this.isLit(position),
+      since: this.world.tick,
+    });
+  }
+
+  moveWorldTarget(id: number, position: Vec3): void {
+    const target = this.worldTargets.get(id);
+    if (target === undefined) return;
+    target.x = position.x;
+    target.y = position.y;
+    target.z = position.z;
+    if (!target.sky) target.lit = this.isLit(position);
+  }
+
+  removeWorldTarget(id: number): void {
+    const target = this.worldTargets.get(id);
+    if (target === undefined) return;
+    this.worldTargets.delete(id);
+    if (target.slot >= 0) {
+      this.slotUsed[target.slot] = 0;
+      this.slotFreeAt[target.slot] = this.world.tick + WORLD_SLOT_REUSE_TICKS;
+    }
+    for (const player of this.world.players.values()) {
+      player.comp.interest.worldSeen.delete(id);
+    }
+  }
+
+  /**
+   * Bekam der Betrachter das Welt-Ziel im letzten update()? Taschen und der Hubschrauber werden
+   * per Strahl geprüft wie Figuren (Slots ab 80), mit demselben Nachlauf. Ohne Platz in der
+   * Berechnung gilt für eine Tasche PVS bis 30 m.
+   */
+  seesObject(viewer: Player, id: number): boolean {
+    if (!this.worldTargets.has(id)) return false;
+    const state = viewer.comp.interest as InterestState | undefined;
+    return state !== undefined && state.objectTicks.get(id) === this.updatedTick;
+  }
+
+  /** WorldTargetWriter: die Welt-Ziele in die Slots ab 80, direkt vor der Berechnung. */
+  writeWorldTargets(frame: VisFrame): void {
+    if (this.worldTargets.size === 0) return;
+    this.computeRanges();
+    const lit = this.litRange;
+    const unlit = this.unlitRange;
+    for (const target of this.worldTargets.values()) {
+      if (target.slot < 0) continue;
+      const slot = WORLD_TARGET_SLOT_BASE + target.slot;
+      frame.flags[slot] =
+        VisFlag.Target | WorldTargetFlag.World | (target.sky ? WorldTargetFlag.Sky : 0);
+      frame.x[slot] = target.x;
+      frame.y[slot] = target.y;
+      frame.z[slot] = target.z;
+      frame.yaw[slot] = 0;
+      frame.pitch[slot] = 0;
+      frame.reach[slot] = 0;
+      frame.hideSpot[slot] = 0;
+      // Eine Tasche ist so weit zu sehen wie ein Objekt am selben Ort, der Hubschrauber mit
+      // seinem Scheinwerfer immer so weit wie bei Tag.
+      frame.viewRange[slot] = target.sky || target.lit ? lit : unlit;
+      if (slot >= frame.count) frame.count = slot + 1;
+    }
+  }
+
   view(viewer: Player): InterestView {
     const state = viewer.comp.interest as InterestState | undefined;
     return state ?? EMPTY_INTEREST_VIEW;
@@ -532,6 +680,11 @@ export class InterestSystem implements InterestApi {
       return undefined;
     }
     if (!isObjectId(id)) return undefined;
+    if (isBagId(id)) {
+      // Taschen führt loot. Wer sie anwählen darf (Team, Polizei), entscheidet loot selbst.
+      const bag = this.bags?.bagOf?.(id);
+      return bag !== undefined && this.seesObject(viewer, id) ? bag : undefined;
+    }
     const object = this.world.objects.get(id);
     if (!object) return undefined;
     if (isHideSpotId(id)) return this.canReachSpot(viewer, object) ? object : undefined;
@@ -552,6 +705,10 @@ export class InterestSystem implements InterestApi {
     }
     // Verstecke stehen in den öffentlichen Level-Daten: Jede echte ID ist dem Client bekannt.
     if (isHideSpotId(id)) return this.world.objects.has(id);
+    // Taschen und der Hubschrauber: objectTicks merkt sich jede ID, die der Betrachter bekam.
+    // Der Client hält den Datensatz, bis Removed kommt, und nennt ihn danach höchstens noch mit
+    // einer Eingabe, die schon unterwegs war.
+    if (isBagId(id) || id === HELICOPTER_ID) return state.objectTicks.has(id);
     // Türen und Container: Der Client behält jeden gemeldeten Datensatz für die ganze
     // Verbindung, kein Paket nimmt ihm ein Objekt wieder weg. Eine ID, die er je bekam, nennt
     // er deshalb auch viel später ehrlich, zum Beispiel mit einer Eingabe, die beim
@@ -730,9 +887,9 @@ export class InterestSystem implements InterestApi {
     }
     const ids = world.pvs.objectsFrom(world.pvs.cellOf(x, y, z));
     if (ids.length === 0) return 0;
-    const env = this.env?.current();
-    const lit = env ? weatherRange(env.weather) : VIEW_RANGE.clear;
-    const unlit = env?.night === true ? Math.min(lit, VIEW_RANGE.nightUnlit) : lit;
+    this.computeRanges();
+    const lit = this.litRange;
+    const unlit = this.unlitRange;
     const objects = state.objects;
     let count = 0;
     for (let index = 0; index < ids.length; index++) {
@@ -750,6 +907,96 @@ export class InterestSystem implements InterestApi {
       state.objectTicks.set(id, tick);
     }
     return count;
+  }
+
+  /** Sichtweite von Objekten bei Wetter und Tageszeit: beleuchtet und unbeleuchtet. */
+  private computeRanges(): void {
+    const env = this.env?.current();
+    const lit = env ? weatherRange(env.weather) : VIEW_RANGE.clear;
+    this.litRange = lit;
+    this.unlitRange = env?.night === true ? Math.min(lit, VIEW_RANGE.nightUnlit) : lit;
+  }
+
+  private isLit(position: Vec3): boolean {
+    return (this.world.level.lightZones ?? []).some((zone) => inZone(zone, position));
+  }
+
+  /** Freier Platz für ein Welt-Ziel (0 bis WORLD_TARGET_SLOTS - 1), -1: keiner. */
+  private takeSlot(): number {
+    const tick = this.world.tick;
+    for (let slot = 0; slot < WORLD_TARGET_SLOTS; slot++) {
+      if (this.slotUsed[slot] === 0 && this.slotFreeAt[slot]! <= tick) {
+        this.slotUsed[slot] = 1;
+        return slot;
+      }
+    }
+    return -1;
+  }
+
+  /**
+   * Welt-Ziele des Betrachters in diesem Tick (4.11). Mit Platz in der Berechnung entscheidet die
+   * Zeile (VisBit.Potential), danach gilt der Nachlauf wie bei Figuren. Ohne Platz oder ohne
+   * frische Zeile gilt für eine Tasche PVS bis 30 m und für den Hubschrauber seine Sichtweite.
+   *
+   * @param rowTick Tick der Zeile des Betrachters, -1: zu alt
+   */
+  private collectWorldTargets(
+    viewer: Player,
+    state: InterestState,
+    spot: HideSpotDef | undefined,
+    rowTick: number,
+    bits: Uint8Array,
+    tick: number,
+  ): void {
+    const list = state.worldTargets;
+    let count = 0;
+    if (this.worldTargets.size > 0) {
+      const world = this.world;
+      const pvs = world.pvs;
+      const linger = world.limits.fog.lingerTicks;
+      const bagRange = world.limits.loot.bagPvsRange;
+      const x = spot !== undefined ? spot.slit.origin[0] : viewer.state.x;
+      const y = spot !== undefined ? spot.slit.origin[1] : viewer.state.y;
+      const z = spot !== undefined ? spot.slit.origin[2] : viewer.state.z;
+      let cell = -2;
+      this.computeRanges();
+      for (const [id, target] of this.worldTargets) {
+        let seen: boolean;
+        // Eine Zeile, die älter ist als die Anmeldung, gilt noch für das vorige Ziel am Platz.
+        if (target.slot >= 0 && rowTick >= target.since) {
+          seen = (bits[WORLD_TARGET_SLOT_BASE + target.slot]! & VisBit.Potential) !== 0;
+        } else {
+          const dx = target.x - x;
+          const dy = target.y - y;
+          const dz = target.z - z;
+          const distSq = dx * dx + dy * dy + dz * dz;
+          if (target.sky) {
+            // Laut und groß: im Zweifel sichtbar, so weit wie bei Tag.
+            seen = distSq <= this.litRange * this.litRange;
+          } else if (target.slot >= 0 && rowTick >= 0) {
+            // Die Zeile ist frisch, kennt das Ziel aber noch nicht: im nächsten Tick.
+            seen = false;
+          } else {
+            if (cell === -2) cell = pvs.cellOf(x, y, z);
+            seen = false;
+            if (distSq <= bagRange * bagRange && cell >= 0) {
+              const at = pvs.cellOf(target.x, target.y, target.z);
+              seen = at >= 0 && pvs.canSee(cell, at);
+            }
+          }
+          if (seen && spot !== undefined && !inSlit(spot, target)) seen = false;
+        }
+        if (seen) {
+          state.worldSeen.set(id, tick);
+        } else {
+          const last = state.worldSeen.get(id);
+          if (last === undefined || tick - last > linger) continue;
+        }
+        list[count++] = id;
+        state.objectTicks.set(id, tick);
+      }
+    }
+    if (list.length !== count) list.length = count;
   }
 
   /**

@@ -3,6 +3,7 @@ import {
   Activity,
   EntityField,
   EntityFlag,
+  HELICOPTER_ID,
   HidePhase,
   LEAD_MAX,
   LEAD_MIN,
@@ -20,6 +21,8 @@ import {
   TEAM_MARKER_BYTES,
   TEAM_SLOT_MAX,
   diffSelf,
+  emptyCarry,
+  emptyExtract,
   emptySelfState,
   encodeServerMessage,
   isTeamSlot,
@@ -35,9 +38,17 @@ import {
   type SelfState,
   type TeamMarker,
 } from '@heatrush/protocol';
-import type { EntityView, InterestSystem, ObjectsSystem, WorldObject } from '../systems/api';
+import type {
+  BagObject,
+  EntityView,
+  InterestSystem,
+  ObjectsSystem,
+  WorldObject,
+} from '../systems/api';
+import { isLoopContent, type CameraDef } from '../content/loop.server';
+import type { HelicopterView } from '../systems/dispatch';
 import type { System } from '../systems/system';
-import type { Player } from '../world/player';
+import { sameTeam, type Player } from '../world/player';
 import type { World } from '../world/world';
 import type { Connection } from './connection';
 import {
@@ -60,6 +71,12 @@ export * from './capture';
 export * from './delta';
 export * from './priority';
 
+/**
+ * Leere Beute und keine Extraction, für jeden Snapshot geteilt: Systeme ersetzen die Objekte in
+ * writeSelf und ändern sie nie (diffSelf vergleicht Felder, mergeSelf übernimmt Verweise).
+ */
+const EMPTY_CARRY = Object.freeze(emptyCarry());
+const EMPTY_EXTRACT = Object.freeze(emptyExtract());
 /** Eine Figur, die der Client unter einem Handle hält. */
 interface HeldEntity {
   handle: number;
@@ -119,6 +136,10 @@ interface ViewerNet {
   objects: Map<number, ObjectState>;
   /** Es gibt Objekte in Sicht, deren Datensatz noch nicht gepasst hat. */
   objectsPending: boolean;
+  /** Welt-Ziel (Tasche, Hubschrauber), das der Client hält -> zuletzt gesendeter Stand. */
+  world: Map<number, number>;
+  /** Zahl der Kameras, die der Client schon kennt. */
+  cameras: number;
   /** Team-Platz -> Marker, den der Client hält. */
   markers: Map<number, SentMarker>;
   /** Team-Platz -> Shard-ID des Mitglieds, dessen Namen der Client für diesen Platz kennt. */
@@ -187,6 +208,13 @@ export class SnapshotWriter {
   private readonly viewers = new WeakMap<Player, ViewerNet>();
   private readonly interest: InterestSystem;
   private readonly objects: ObjectsSystem | undefined;
+  private readonly crime: CrimeStates | undefined;
+  private readonly loot: BagSource | undefined;
+  private readonly dispatch: HelicopterSource | undefined;
+  /** Delikt-Ziele: Ihren Zustand führt crime, nicht objects. */
+  private readonly crimeIds = new Set<number>();
+  /** Kameras des Levels (fest, wie Container) mit ihrer Zelle im PVS. */
+  private readonly cameras: { def: CameraDef; cell: number }[] = [];
   /** Systeme, die etwas zum eigenen Zustand und zum Bild einer Figur beitragen (in Tick-Reihenfolge). */
   private readonly selfWriters: System[];
   private readonly entityWriters: System[];
@@ -212,11 +240,21 @@ export class SnapshotWriter {
   constructor(private readonly world: World) {
     this.interest = world.system<InterestSystem>('interest');
     this.objects = world.findSystem<ObjectsSystem>('objects');
+    this.crime = world.findSystem<CrimeStates>('crime');
+    this.loot = world.findSystem<BagSource>('loot');
+    this.dispatch = world.findSystem<HelicopterSource>('dispatch');
+    if (isLoopContent(world.content)) {
+      for (const def of world.content.cameras) {
+        const at = def.position;
+        this.cameras.push({ def, cell: world.pvs.cellOf(at[0], at[1], at[2]) });
+      }
+    }
     this.selfWriters = world.systems.filter((system) => system.writeSelf !== undefined);
     this.entityWriters = world.systems.filter((system) => system.writeEntity !== undefined);
     if (this.objects) {
       for (const object of world.objects.values()) {
         if (object.kind !== 'hideSpot') this.objectStates.set(object.id, OBJECT_UNKNOWN);
+        if (object.kind === 'crimeTarget') this.crimeIds.add(object.id);
       }
     }
   }
@@ -277,7 +315,8 @@ export class SnapshotWriter {
     const selfMask = net.selfSent
       ? diffSelf(net.self, self, tick - net.statusTick)
       : SELF_FIELD_MASK;
-    let room = MAX_SNAPSHOT_BYTES - reserved - SNAPSHOT_HEADER_BYTES - selfFieldsSize(selfMask);
+    let room =
+      MAX_SNAPSHOT_BYTES - reserved - SNAPSHOT_HEADER_BYTES - selfFieldsSize(selfMask, self);
     let deferred = 0;
 
     // Was hält der Client schon? Ein Durchgang über die Liste. Danach steht für jeden Eintrag
@@ -345,6 +384,16 @@ export class SnapshotWriter {
         if ((teamEntities & (1 << slot)) !== 0) continue;
         net.markers.delete(slot);
         if (removed.length < MAX_SNAPSHOT_ENTITIES && !removed.includes(slot)) removed.push(slot);
+      }
+    }
+    // Taschen und Hubschrauber, die der Betrachter nicht mehr bekommt (aufgehoben, außer Sicht).
+    const worldIds = view.worldTargets;
+    if (net.world.size > 0) {
+      for (const id of net.world.keys()) {
+        if (worldIds.includes(id)) continue;
+        if (removed.length >= MAX_SNAPSHOT_ENTITIES) break;
+        removed.push(id);
+        net.world.delete(id);
       }
     }
     if (removed.length > 0) room -= 1 + removed.length * 2;
@@ -431,6 +480,59 @@ export class SnapshotWriter {
         objects.push(record);
         net.objects.set(object.id, state as ObjectState);
       }
+    }
+
+    // 3a'. Kameras: fest im Level und nie entfernt, wie Container. Neue kommen alle paar Ticks,
+    // wenn sie laut PVS in Sicht und näher als die Rückfallregel (fog.nearRange) sind.
+    if (slowTick && net.cameras < this.cameras.length && !viewer.detached) {
+      const pvs = world.pvs;
+      const cell = pvs.cellOf(viewer.state.x, viewer.state.y, viewer.state.z);
+      const near = limits.fog.nearRange;
+      let newBytes = 0;
+      for (let index = 0; cell >= 0 && index < this.cameras.length; index++) {
+        const camera = this.cameras[index]!;
+        const def = camera.def;
+        if (camera.cell < 0 || net.objects.has(def.id)) continue;
+        const dx = def.position[0] - viewer.state.x;
+        const dy = def.position[1] - viewer.state.y;
+        const dz = def.position[2] - viewer.state.z;
+        if (dx * dx + dy * dy + dz * dz > near * near) continue;
+        if (!pvs.canSee(cell, camera.cell)) continue;
+        const record = cameraRecord(def);
+        const bytes = objectRecordSize(record);
+        const size = bytes + (objects.length === 0 ? 1 : 0);
+        if (size > room || objects.length >= MAX_SNAPSHOT_ENTITIES) break;
+        if (newBytes + bytes > NEW_OBJECT_BYTES_PER_TICK) break;
+        if (objects === NO_OBJECTS) objects = [];
+        newBytes += bytes;
+        room -= size;
+        objects.push(record);
+        net.objects.set(def.id, 0 as ObjectState);
+        net.cameras++;
+      }
+    }
+
+    // 3c. Taschen und der Hubschrauber (Welt-Ziele): neu sofort, eine Änderung der Tasche (wer sie
+    // aufheben darf) sofort, die Bewegung des Hubschraubers alle paar Ticks.
+    for (let index = 0; index < worldIds.length; index++) {
+      const id = worldIds[index]!;
+      const heli = id === HELICOPTER_ID ? (this.dispatch?.helicopter() ?? null) : null;
+      const bag = heli === null ? this.loot?.bagOf(id) : undefined;
+      if (heli === null && bag === undefined) continue;
+      const known = net.world.get(id);
+      const signature = heli !== null ? heliSignature(heli) : this.loot!.bagState(viewer, id);
+      if (known === signature || (known !== undefined && heli !== null && !slowTick)) continue;
+      const record = heli !== null ? heliRecord(heli) : bagRecord(bag!, signature);
+      const bytes = objectRecordSize(record);
+      const size = bytes + (objects.length === 0 ? 1 : 0);
+      if (size > room || objects.length >= MAX_SNAPSHOT_ENTITIES) {
+        deferred++;
+        continue;
+      }
+      if (objects === NO_OBJECTS) objects = [];
+      room -= size;
+      objects.push(record);
+      net.world.set(id, signature);
     }
 
     // 3b. Team-Marker für Mitglieder ohne Sichtkontakt: ein neuer sofort, danach alle paar
@@ -625,6 +727,10 @@ export class SnapshotWriter {
       activityTarget: 0,
       hideSpot: 0,
       hidePhase: HidePhase.None,
+      // Seit Protokoll 4: Beute, Extraction und Ladungen. Systeme ersetzen die Objekte.
+      carry: EMPTY_CARRY,
+      extract: EMPTY_EXTRACT,
+      charges: 0,
     };
     for (const system of this.selfWriters) system.writeSelf!(player, out);
     return out;
@@ -655,6 +761,16 @@ export class SnapshotWriter {
     for (let index = 0; index < writers.length; index++) {
       writers[index]!.writeEntity!(viewer, target, out);
     }
+    // Wer gerade extrahiert, verrät das nur seinem Team (4.11): Fremde sähen sonst, welcher der
+    // 6 Punkte aktiv ist.
+    if (
+      (out.activity as number) === Activity.Extract &&
+      viewer !== target &&
+      !sameTeam(viewer, target)
+    ) {
+      out.activity = NO_ACTIVITY;
+      out.activityTicks = 0;
+    }
     return out;
   }
 
@@ -672,6 +788,8 @@ export class SnapshotWriter {
         handles: new Map(),
         objects: new Map(),
         objectsPending: true,
+        world: new Map(),
+        cameras: 0,
         markers: new Map(),
         named: new Map(),
       };
@@ -689,7 +807,8 @@ export class SnapshotWriter {
     const objects = this.objects;
     if (!objects) return;
     for (const [id, known] of this.objectStates) {
-      const state = objects.stateOf(id) ?? OBJECT_UNKNOWN;
+      const state =
+        (this.crimeIds.has(id) ? this.crime?.stateOf(id) : objects.stateOf(id)) ?? OBJECT_UNKNOWN;
       if (state === known) continue;
       this.objectStates.set(id, state);
       this.objectsChangedTick = tick;
@@ -761,6 +880,19 @@ function objectRecord(object: WorldObject, state: ObjectState): ObjectRecord | n
         yaw: packYaw8(object.def.yaw),
       };
     }
+    case 'crimeTarget': {
+      const at = object.def.position;
+      return {
+        id: object.id,
+        kind: ObjectKind.CrimeTarget,
+        state,
+        targetType: object.def.type,
+        x: quantizePos(at[0]),
+        y: Math.max(I16_MIN, Math.min(I16_MAX, quantizePos(at[1]))),
+        z: quantizePos(at[2]),
+        yaw: packYaw8(object.def.yaw),
+      };
+    }
     default:
       // Verstecke haben keinen Datensatz.
       return null;
@@ -783,5 +915,63 @@ function blankView(): EntityView {
     heat: 0,
     activity: Activity.None,
     activityTicks: 0,
+  };
+}
+
+/** Was net von crime braucht: den gepackten Zustand eines Delikt-Ziels (Art 3). */
+interface CrimeStates extends System {
+  stateOf(id: number): number | undefined;
+}
+
+/** Was net von loot braucht, um eine Tasche zu beschreiben (Art 5). */
+interface BagSource extends System {
+  bagOf(id: number): BagObject | undefined;
+  bagState(viewer: Player, id: number): number;
+}
+
+/** Was net von dispatch braucht (Art 6). */
+interface HelicopterSource extends System {
+  helicopter(): HelicopterView | null;
+}
+
+/** Ändert sich, sobald der Hubschrauber eine neue Stelle auf der Leitung hat. */
+function heliSignature(heli: HelicopterView): number {
+  return quantizePos(heli.x) * 0x1000000 + quantizePos(heli.z);
+}
+
+function heliRecord(heli: HelicopterView): ObjectRecord {
+  return {
+    id: heli.id,
+    kind: ObjectKind.Helicopter,
+    state: 0,
+    x: quantizePos(heli.x),
+    y: Math.max(I16_MIN, Math.min(I16_MAX, quantizePos(heli.y))),
+    z: quantizePos(heli.z),
+    yaw: packYaw8(heli.yaw),
+  };
+}
+
+/** Ohne Inhalt und Wert (4.11): Wer nicht aufheben darf, erfährt nur, dass da etwas liegt. */
+function bagRecord(bag: BagObject, state: number): ObjectRecord {
+  return {
+    id: bag.id,
+    kind: ObjectKind.Bag,
+    state,
+    tier: bag.tier,
+    x: quantizePos(bag.position.x),
+    y: Math.max(I16_MIN, Math.min(I16_MAX, quantizePos(bag.position.y))),
+    z: quantizePos(bag.position.z),
+  };
+}
+
+function cameraRecord(def: CameraDef): ObjectRecord {
+  return {
+    id: def.id,
+    kind: ObjectKind.Camera,
+    state: 0,
+    x: quantizePos(def.position[0]),
+    y: Math.max(I16_MIN, Math.min(I16_MAX, quantizePos(def.position[1]))),
+    z: quantizePos(def.position[2]),
+    yaw: packYaw8(def.yaw),
   };
 }

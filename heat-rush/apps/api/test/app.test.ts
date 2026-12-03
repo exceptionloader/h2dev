@@ -105,7 +105,7 @@ describe('POST /api/token', () => {
     expect(response.statusCode).toBe(200);
     expect(response.headers['cache-control']).toBe('no-store');
     const body = response.json<{ access_token: string; ticket: string; name: string }>();
-    expect(Object.keys(body).sort()).toEqual(['access_token', 'name', 'ticket']);
+    expect(Object.keys(body).sort()).toEqual(['access_token', 'name', 'session', 'ticket']);
     expect(body.access_token).toBe(ACCESS_TOKEN);
     expect(body.name).toBe(gameNameFor(USER_ID, SECRET));
 
@@ -127,7 +127,12 @@ describe('POST /api/token', () => {
       const response = await postToken(test, payload);
       expect(response.statusCode).toBe(200);
       // Die Antwort selbst nennt die Seite nicht. Maßgeblich ist allein das signierte Ticket.
-      expect(Object.keys(response.json()).sort()).toEqual(['access_token', 'name', 'ticket']);
+      expect(Object.keys(response.json()).sort()).toEqual([
+        'access_token',
+        'name',
+        'session',
+        'ticket',
+      ]);
       const result = verifyTicket(response.json<{ ticket: string }>().ticket, SECRET);
       return result.ok ? result.claims.side : null;
     };
@@ -293,7 +298,7 @@ describe('POST /api/dev-login', () => {
     expect(response.statusCode).toBe(200);
     expect(response.headers['cache-control']).toBe('no-store');
     const body = response.json<{ ticket: string; name: string }>();
-    expect(Object.keys(body).sort()).toEqual(['name', 'ticket']);
+    expect(Object.keys(body).sort()).toEqual(['name', 'session', 'ticket']);
     expect(body.name).toBe('Alice');
 
     const result = verifyTicket(body.ticket, SECRET, now);
@@ -329,7 +334,7 @@ describe('POST /api/dev-login', () => {
     const sideOf = async (payload: object): Promise<unknown> => {
       const response = await devLogin(test, payload);
       expect(response.statusCode).toBe(200);
-      expect(Object.keys(response.json()).sort()).toEqual(['name', 'ticket']);
+      expect(Object.keys(response.json()).sort()).toEqual(['name', 'session', 'ticket']);
       const result = verifyTicket(response.json<{ ticket: string }>().ticket, SECRET);
       return result.ok ? result.claims.side : null;
     };
@@ -355,7 +360,7 @@ describe('POST /api/dev-login', () => {
       const response = await devLogin(test, payload);
       expect(response.statusCode).toBe(200);
       // Die Antwort bleibt wie in M2: Die Party steht nur im signierten Ticket.
-      expect(Object.keys(response.json()).sort()).toEqual(['name', 'ticket']);
+      expect(Object.keys(response.json()).sort()).toEqual(['name', 'session', 'ticket']);
       const result = verifyTicket(response.json<{ ticket: string }>().ticket, SECRET);
       return result.ok ? (result.claims.party ?? 0) : null;
     };

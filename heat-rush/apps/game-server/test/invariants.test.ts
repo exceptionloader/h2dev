@@ -13,7 +13,7 @@ import {
   type InterestSystem,
   type LifecycleSystem,
   type Player,
-  type WantedSystem,
+  type HeatSystem,
 } from '../src/index';
 import { createHarness, type FakeConnection, type Harness } from './helpers';
 
@@ -281,7 +281,11 @@ describe('Invarianten: wirken und unsichtbar sein schließen sich aus (Prompt 8.
     phase = 'Verhaftung';
     life.breakProtection(robber);
     // Der Taser wirkt nur auf Gesuchte: Der Räuber ist zur Fahndung ausgeschrieben.
-    h.system<WantedSystem>('wanted').setHeat(robber, 2);
+    h.system<HeatSystem>('heat').setHeat(robber, 2);
+    // Aus einer Schutzzone heraus wirkt seit M4 kein Schuss (engagement): Der Polizist tritt aus
+    // der Zone um den Spawn der Crew, der Räuber bleibt 5 m vor ihm.
+    place(cop, robber.state.x, -57);
+    place(robber, robber.state.x, -62);
     lastShooter = cop;
     for (let frame = 0; frame < 300 && life.statusOf(robber) !== PlayerStatus.Stunned; frame++) {
       const aim = aimAt(cop, robber);

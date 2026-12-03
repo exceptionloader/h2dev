@@ -12,6 +12,7 @@ import {
   type VisStats,
   type VisibilityBackend,
 } from './types';
+import type { WorldTargetHost, WorldTargetWriter } from './world-targets';
 
 export interface InlineVisibilityOptions {
   /** Die Welt des Haupt-Threads. Der Durchlauf liest sie nur. */
@@ -36,12 +37,13 @@ const EMPTY_ROW: VisRow = Object.freeze({ tick: -1, state: new Uint8Array(VIS_SL
  * rechnet WorkerVisibility denselben Durchlauf in einem eigenen Thread, damit die Strahlen
  * nicht vom Zeitbudget des Ticks abgehen.
  */
-export class InlineVisibility implements VisibilityBackend {
+export class InlineVisibility implements VisibilityBackend, WorldTargetHost {
   /** Der Durchlauf selbst, für Tests lesbar (Blickpunkte, Zähler). */
   readonly pass: VisibilityPass;
   private readonly mask: PvsMask;
   private readonly window = new StatsWindow();
   private readonly views: VisRow[] = [];
+  private worldTargets: WorldTargetWriter | null = null;
 
   constructor(options: InlineVisibilityOptions) {
     this.pass = new VisibilityPass({
@@ -58,7 +60,13 @@ export class InlineVisibility implements VisibilityBackend {
     }
   }
 
+  setWorldTargetWriter(writer: WorldTargetWriter | null): void {
+    this.worldTargets = writer;
+  }
+
   submit(frame: VisFrame): void {
+    // Die Welt-Ziele (Slots ab 80) kommen erst hier in den Frame: fillVisFrame kennt nur Figuren.
+    this.worldTargets?.writeWorldTargets(frame);
     // Die Messung dient nur der Telemetrie, am Ergebnis ändert sie nichts.
     const started = performance.now();
     this.mask.update(frame);

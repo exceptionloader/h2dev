@@ -13,11 +13,11 @@
  * (c) Die Rohbytes eines Clients enthalten keine Position einer Figur, die ihm in diesem Tick
  *     nicht übertragen wurde. Gesucht wird an jeder Byte-Stelle und in jeder Kodierung des
  *     Protokolls. Ein Treffer zählt, wenn er genau auf einem Feld liegt, das eine Position
- *     trägt (eigener Zustand, voller Datensatz, Container, Mündung eines Schusses). Ein
- *     Treffer quer über Feldgrenzen ist Zufall: Bytes anderer Felder sehen so aus, vor allem
- *     bei Figuren nahe der Koordinate 0, und er wird nur gezählt. Der Decoder ist streng,
- *     jedes Byte gehört zu einem bekannten Feld, und die Feldgrenzen werden gegen die Länge
- *     des Pakets geprüft.
+ *     trägt (eigener Zustand, voller Datensatz, Container, seit M4 Delikt-Ziel, Kamera, Tasche
+ *     und Hubschrauber, Mündung eines Schusses). Ein Treffer quer über Feldgrenzen ist Zufall:
+ *     Bytes anderer Felder sehen so aus, vor allem bei Figuren nahe der Koordinate 0, und er
+ *     wird nur gezählt. Der Decoder ist streng, jedes Byte gehört zu einem bekannten Feld, und
+ *     die Feldgrenzen werden gegen die Länge des Pakets geprüft.
  *
  * Ein Eintrag mit Grund "fallback" oder "workerDown" macht den Lauf ungültig: Dann hat der
  * Server unter Überlast oder ohne Berechnung übertragen, und der Lauf beweist nichts.
@@ -48,11 +48,13 @@ import {
   decodeServerMessage,
   entityRecordSize,
   eventSize,
+  isObjectId,
   isTeamSlot,
   objectRecordSize,
   selfFieldsSize,
   type EntityState,
   type EventsMessage,
+  type ObjectRecord,
   type ServerMessage,
   type SnapshotMessage,
 } from '@heatrush/protocol';
@@ -164,18 +166,40 @@ function hash(a: number, b: number, c: number, seed: number): number {
   return h;
 }
 
+/** Abstand der Lage (i24/i16/i24) vom Anfang eines Objekt-Datensatzes, -1: ohne Lage. */
+function objectPlaceOffset(record: ObjectRecord): number {
+  switch (record.kind) {
+    case ObjectKind.Door:
+      return -1;
+    // ID, Art, Zustand, dann ein Byte für die Unterart (Container, Ziel, Stufe der Tasche)
+    case ObjectKind.Container:
+    case ObjectKind.CrimeTarget:
+    case ObjectKind.Bag:
+      return 5;
+    // ID, Art, Zustand, dann gleich die Lage
+    case ObjectKind.Camera:
+    case ObjectKind.Helicopter:
+      return 4;
+  }
+}
+
 /**
  * Stellen in einem Paket, an denen laut Protokoll eine Position steht: Byte-Stelle mal 2, plus
  * 1 für drei f32 (sonst i24/i16/i24). null: Die Feldgrenzen passen nicht zur Länge des Pakets.
+ *
+ * Orte ohne Höhe (Punkte in Self.Extract, Orte im Incident, i16 in 0,5 m) stehen nicht in der
+ * Menge: Die Suche in (c) findet nur drei Achsen in 1/64 m oder als f32, ein Treffer dort ist
+ * immer Zufall. Ihre Längen zählen trotzdem genau mit.
  */
-function positionFields(message: ServerMessage, byteLength: number): Set<number> | null {
+export function positionFields(message: ServerMessage, byteLength: number): Set<number> | null {
   const fields = new Set<number>();
   if (message.type === 'snapshot') {
     // Opcode, Tick, Vorlauf, selfMask
     let at = 8;
     if ((message.selfMask & SelfField.State) !== 0) fields.add(at * 2 + 1);
-    // Eigene Felder, dann das Byte mit den Abschnitten
-    at += selfFieldsSize(message.selfMask) + 1;
+    // Eigene Felder, dann das Byte mit den Abschnitten. Self.Extract ist seit Protokoll 4 so lang
+    // wie die Liste seiner Punkte: Ohne self zählte selfFieldsSize keinen.
+    at += selfFieldsSize(message.selfMask, message.self) + 1;
     if (message.removed.length > 0) at += 1 + message.removed.length * 2;
     if (message.entities.length > 0) {
       at += 1;
@@ -188,8 +212,8 @@ function positionFields(message: ServerMessage, byteLength: number): Set<number>
     if (message.objects.length > 0) {
       at += 1;
       for (const record of message.objects) {
-        // ID, Art, Zustand, Art des Containers, dann die Lage
-        if (record.kind === ObjectKind.Container) fields.add((at + 5) * 2);
+        const place = objectPlaceOffset(record);
+        if (place >= 0) fields.add((at + place) * 2);
         at += objectRecordSize(record);
       }
     }
@@ -558,6 +582,15 @@ export async function checkCapture(
     }
     for (const handle of message.removed) {
       report.removed++;
+      if (isObjectId(handle)) {
+        // Seit M4: Taschen und der Hubschrauber verschwinden über Removed. Der Client muss sie
+        // gehalten haben, sonst verriete Removed eine Tasche, die er nie sah.
+        if (!state.objects.has(handle)) {
+          find('a', tick, viewer, `Removed für Objekt ${handle}, das der Client nicht hält`);
+        }
+        state.objects.delete(handle);
+        continue;
+      }
       const held = state.entities.has(handle) || state.team.has(handle);
       if (!held || !state.logged.has(handle)) {
         find('a', tick, viewer, `Removed für ${handle}, das der Client nicht hält`);

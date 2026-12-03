@@ -1,7 +1,10 @@
 import { FOGTEST_LEVEL, FOGTEST_MARKS } from '@heatrush/content';
 import {
+  BAG_ID_BASE,
   EntityKind,
   EventType,
+  LootTier,
+  ObjectKind,
   ID_SELF,
   ShotImpact,
   emptySelfState,
@@ -308,6 +311,62 @@ describe('Auswertung des Mitschnitts: Sie findet, was sie finden soll', () => {
     });
     expect(report.findingCount.c).toBe(1);
     expect(report.findings[0]!.detail).toContain('als f32');
+    scene.h.dispose();
+  });
+
+  it('(a) prüft Taschen gegen die Welt-Ziele des Betrachters, auch beim Verschwinden', async () => {
+    // Seit M4 stehen Taschen und der Hubschrauber als Objekte im Snapshot und in Removed. Der
+    // Mitschnitt nennt die Welt-Ziele des Betrachters mit den Objekten in Sicht.
+    const scene = await sealedScene();
+    scene.run(30);
+    const tick = scene.h.shard.currentTick;
+    const viewer = scene.viewerPlayer;
+    const known = BAG_ID_BASE + 17;
+    const unseen = BAG_ID_BASE + 18;
+    const snapshot = (at: number, objects: number[], removed: number[]): Uint8Array =>
+      encodeServerMessage({
+        type: 'snapshot',
+        tick: at,
+        lead: 0,
+        selfMask: 0,
+        self: emptySelfState(),
+        removed,
+        entities: [],
+        objects: objects.map((id) => ({
+          id,
+          kind: ObjectKind.Bag,
+          state: 0,
+          tier: LootTier.Bag,
+          x: quantizePos(1.5),
+          y: quantizePos(0.2),
+          z: quantizePos(-3.25),
+        })),
+        team: [],
+      });
+    const view = (worldTargets: number[]) => ({
+      entities: [],
+      objects: [],
+      worldTargets,
+      team: [],
+    });
+    // Tick 1: Die bekannte Tasche ist Welt-Ziel des Betrachters, die zweite nicht.
+    scene.recorder.interest(tick + 1, viewer, view([known]));
+    scene.recorder.sent(tick + 1, viewer, snapshot(tick + 1, [known, unseen], []));
+    // Tick 2: Beide verschwinden. Removed für die nie gemeldete Tasche verriete sie.
+    scene.recorder.interest(tick + 2, viewer, view([]));
+    scene.recorder.sent(tick + 2, viewer, snapshot(tick + 2, [], [known, BAG_ID_BASE + 19]));
+    const chunks = scene.recorder.drain();
+    const records = [...captureRecords(chunks)];
+    const logged = records.find(
+      (record) => record.kind === CaptureKind.Interest && record.tick === tick + 1,
+    );
+    expect(logged?.kind === CaptureKind.Interest ? logged.objects : null).toEqual([known]);
+    const report = await checkCapture(chunks, { level: FOGTEST_LEVEL, reference: false });
+    const details = report.findings.map((finding) => finding.detail);
+    expect(details).toEqual([
+      `Objekt ${unseen} gemeldet, ohne in Sicht zu sein`,
+      `Removed für Objekt ${BAG_ID_BASE + 19}, das der Client nicht hält`,
+    ]);
     scene.h.dispose();
   });
 

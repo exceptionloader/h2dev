@@ -8,9 +8,10 @@ import {
   SoundKind,
   SoundRange,
   StateFlag,
+  TICK_RATE,
   type SoundEvent,
 } from '@heatrush/protocol';
-import { MOVE, SNEAK_SPEED } from '@heatrush/sim';
+import { MOVE, SNEAK_SPEED, type Vec3 } from '@heatrush/sim';
 import type { SoundLimits } from '../limits';
 import type { EventRecipients } from '../net/events';
 import { VIS_SLOTS } from '../visibility/types';
@@ -67,7 +68,10 @@ interface StatusSource {
 
 /** Ein Geräusch, das auf die Verteilung wartet. Die Einträge werden wiederverwendet. */
 interface Noise {
-  source: Player;
+  /** Die Figur, null für ein Geräusch an einem Ort (Alarm, Hubschrauber). */
+  source: Player | null;
+  /** Shard-ID der Figur oder Objekt-ID des Orts (beide Bereiche überschneiden sich nicht). */
+  sourceId: number;
   kind: SoundKind;
   /** Hörweite in Metern, ohne Dämpfung. */
   range: number;
@@ -88,6 +92,10 @@ interface Noise {
 export const MAX_QUEUED_NOISES = 1024;
 
 const CELL_UNKNOWN = -2;
+/** Platz eines Geräuschs ohne Figur: Kein Hörer bekommt seine Quelle als Entität. */
+const NO_SLOT = -1;
+/** Ein Ort macht höchstens ein Geräusch pro Sekunde (docs/design/M4.md 2.3). */
+const PLACE_NOISE_TICKS = TICK_RATE;
 /** Kein Eintrag in der Tabelle "wer wird wem übertragen". Shard-IDs sind nie negativ. */
 const NOT_SEEN = -1;
 /**
@@ -144,6 +152,8 @@ export class SoundSystem implements SoundApi {
   /** Wartende Geräusche in der Reihenfolge ihres Entstehens. Nur die ersten queued gelten. */
   private readonly queue: Noise[] = [];
   private queued = 0;
+  /** Objekt-ID -> Tick des letzten Geräuschs an diesem Ort. */
+  private readonly placeTicks = new Map<number, number>();
 
   // Arbeitsfelder der Verteilung. Die inneren Schleifen rechnen nur mit Zahlen aus flachen
   // Feldern. Im Tick entsteht pro gesendetem Geräusch nur der Umschlag für world.emit.
@@ -217,7 +227,21 @@ export class SoundSystem implements SoundApi {
       kind === SoundKind.Step
         ? this.stepRange(speedSq(source) > SPRINT_STEP_SPEED_SQ)
         : this.rangeOf(kind);
-    this.push(source, kind, range);
+    this.push(source, source.id, source.state, kind, range);
+  }
+
+  /**
+   * Ein Geräusch an einem Ort ohne Figur (seit M4): Alarm eines Delikt-Ziels, Hubschrauber.
+   * sourceId ist die Objekt-ID. Höchstens eins pro Sekunde und Ort, häufigere Aufrufe verfallen.
+   * Hörer bekommen es wie jedes andere Geräusch: Sektor, Stufe, Lautstärke, nie den Ort.
+   */
+  noiseAt(sourceId: number, position: Vec3, kind: SoundKind): void {
+    if (kind !== SoundKind.Alarm && kind !== SoundKind.Helicopter) return;
+    const tick = this.world.tick;
+    const last = this.placeTicks.get(sourceId);
+    if (last !== undefined && tick - last < PLACE_NOISE_TICKS) return;
+    this.placeTicks.set(sourceId, tick);
+    this.push(null, sourceId, position, kind, this.rangeOf(kind));
   }
 
   /**
@@ -275,7 +299,7 @@ export class SoundSystem implements SoundApi {
         state.stepPhase = full;
         continue;
       }
-      this.push(player, SoundKind.Step, this.stepRange(state.stepSprint));
+      this.push(player, player.id, player.state, SoundKind.Step, this.stepRange(state.stepSprint));
       state.stepPhase = 0;
       state.stepSprint = false;
     }
@@ -298,13 +322,22 @@ export class SoundSystem implements SoundApi {
         return limits.rangeDoor;
       case SoundKind.Hide:
         return limits.rangeHide;
+      case SoundKind.Alarm:
+        return limits.alarmRange;
+      case SoundKind.Helicopter:
+        return limits.helicopterRange;
       default:
         return 0;
     }
   }
 
-  private push(source: Player, kind: SoundKind, range: number): void {
-    const at = source.state;
+  private push(
+    source: Player | null,
+    sourceId: number,
+    at: Vec3,
+    kind: SoundKind,
+    range: number,
+  ): void {
     // Die Vergleiche schließen NaN aus.
     if (!(range > 0) || !Number.isFinite(at.x + at.y + at.z)) return;
     if (this.queued >= MAX_QUEUED_NOISES) {
@@ -313,11 +346,12 @@ export class SoundSystem implements SoundApi {
     }
     let noise = this.queue[this.queued];
     if (noise === undefined) {
-      noise = { source, kind, range, x: 0, y: 0, z: 0, tick: 0, cell: CELL_UNKNOWN };
+      noise = { source, sourceId, kind, range, x: 0, y: 0, z: 0, tick: 0, cell: CELL_UNKNOWN };
       this.queue[this.queued] = noise;
     }
     this.queued++;
     noise.source = source;
+    noise.sourceId = sourceId;
     noise.kind = kind;
     noise.range = range;
     // Der Ort wird jetzt festgehalten: Wer danach im selben Tick im Versteck verschwindet, hat
@@ -363,8 +397,8 @@ export class SoundSystem implements SoundApi {
       ny[order] = noise.y;
       nz[order] = noise.z;
       reachSq[order] = reach * reach;
-      slots[order] = noise.source.visSlot & (VIS_SLOTS - 1);
-      ids[order] = noise.source.id;
+      slots[order] = noise.source ? noise.source.visSlot & (VIS_SLOTS - 1) : NO_SLOT;
+      ids[order] = noise.sourceId;
     }
 
     if (size > 0) {
@@ -448,7 +482,8 @@ export class SoundSystem implements SoundApi {
     } else if (inReach <= DIRECT_LOOKUPS) {
       for (let index = 0; index < inReach; index++) {
         const order = candOrder[index]!;
-        if (interest.handleOf(listener, queue[order]!.source) !== 0) continue;
+        const source = queue[order]!.source;
+        if (source !== null && interest.handleOf(listener, source) !== 0) continue;
         candOrder[candidates] = order;
         candDistSq[candidates] = candDistSq[index]!;
         candidates++;
@@ -463,7 +498,8 @@ export class SoundSystem implements SoundApi {
       }
       for (let index = 0; index < inReach; index++) {
         const order = candOrder[index]!;
-        if (seen[slots[order]!] === ids[order]) continue;
+        const slot = slots[order]!;
+        if (slot !== NO_SLOT && seen[slot] === ids[order]) continue;
         candOrder[candidates] = order;
         candDistSq[candidates] = candDistSq[index]!;
         candidates++;
@@ -502,7 +538,7 @@ export class SoundSystem implements SoundApi {
       // gültige Zelle gibt es keine Aussage und keine Dämpfung.
       const muffled = noise.cell >= 0 && cell >= 0 && !pvs.canSee(noise.cell, cell);
       const range = muffled ? noise.range * 0.5 : noise.range;
-      const pair = this.pairOf(state, noise.source.id, tick, spread);
+      const pair = this.pairOf(state, noise.sourceId, tick, spread);
       // Eine einzige gehörte Entfernung pro Paar: Sie entscheidet über Hörbarkeit, Stufe und
       // Lautstärke. Sonst verriete die Grenze der Hörweite die echte Entfernung auf den Meter.
       const distance = Math.sqrt(distSq) * pair.rangeFactor;

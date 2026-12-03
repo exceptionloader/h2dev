@@ -1,14 +1,16 @@
 import {
   Activity,
   Button,
+  ExtractPhase,
   HidePhase,
   PlayerStatus,
+  RoundPhase,
   packActivityLeft,
   type SelfState,
 } from '@heatrush/protocol';
 import { BODY, INTERACT, headPosition, inReach } from '@heatrush/sim';
 import type { StatName } from '../telemetry';
-import type { Player } from '../world/player';
+import type { Player, PlayerComponents } from '../world/player';
 import type { World } from '../world/world';
 import {
   isPlayerTarget,
@@ -19,8 +21,11 @@ import {
   type InteractHandler,
   type InteractKind,
   type InteractSystem as InteractApi,
+  type InteractStart,
   type InteractTarget,
   type InterestSystem,
+  type RoundApi,
+  type TargetObject,
 } from './api';
 import { pointInDoor } from './objects';
 import type { LeaveReason } from './system';
@@ -40,6 +45,11 @@ export interface InteractState {
   startX: number;
   startY: number;
   startZ: number;
+  /**
+   * Aktionen (startAction): Bis einschließlich zu diesem Tick gilt die Position nach der
+   * Bewegung als Start, weil die Eingaben aus dem Vorlauf des Clients noch ankommen.
+   */
+  anchorTick: number;
   /** Interact war im letzten Tick gedrückt: Eine Interaktion beginnt nur mit neuem Tastendruck. */
   held: boolean;
   /** Tick der letzten eigenen Wirkung (Schuss, Taser, Handschellen). */
@@ -49,6 +59,15 @@ export interface InteractState {
    * ehrlicher Client drückt selten ins Leere, ein Skript probiert.
    */
   denied: number;
+  /** Laufende Aktion ohne gehaltene Taste (startAction, seit M4), null = keine. */
+  action: RunningAction | null;
+}
+
+/** Eine Aktion aus startAction: Ziel ist optional, die Wirkung kommt vom aufrufenden System. */
+interface RunningAction {
+  target: TargetObject | null;
+  onDone: () => void;
+  onCancel: ((reason: CancelReason) => void) | undefined;
 }
 
 declare module '../world/player' {
@@ -83,6 +102,13 @@ const DENIED_STAT: Readonly<Record<DenyReason, StatName>> = {
 const DOOR_HIT_SLACK = 0.05;
 
 /**
+ * So viele Ticks nach dem Eintreffen einer Aktion darf ihre Startposition höchstens wandern:
+ * höchster angestrebter Vorlauf eines ehrlichen Clients (LEAD_TARGET_MAX = 4 in client-core)
+ * plus der Tick, falls die Aktion vor der Eingabe desselben Frames ankommt (Red-Team M4-RT6).
+ */
+const ACTION_ANCHOR_MAX_TICKS = 5;
+
+/**
  * Interaktionen als Zustandsautomat im Server (docs/design/M3.md 4.6, Prompt 8.5). Besitzt
  * player.comp.interact. Der Client sendet nur "Interact gedrückt" und ein Ziel. Ob daraus eine
  * Interaktion wird, wie lange sie dauert und ob sie endet, entscheidet nur der Server:
@@ -103,6 +129,7 @@ export class InteractSystem implements InteractApi {
   private life: StatusSource | undefined;
   private interest!: InterestSystem & PositionSource;
   private hide: HideSystem | undefined;
+  private round: RoundApi | undefined;
   private readonly handlers = new Map<InteractKind, InteractHandler>();
   /** Arbeitsfeld für die Reichweite zu einer Figur, damit der Tick nichts anlegt. */
   private readonly point = { x: 0, y: 0, z: 0 };
@@ -112,6 +139,7 @@ export class InteractSystem implements InteractApi {
     this.life = world.findSystem<StatusSource & { name: string }>('lifecycle');
     this.interest = world.system<InterestSystem & PositionSource>('interest');
     this.hide = world.findSystem<HideSystem>('hide');
+    this.round = world.findSystem<RoundApi>('round');
   }
 
   onJoin(player: Player, resumed: boolean): void {
@@ -126,9 +154,11 @@ export class InteractSystem implements InteractApi {
       startX: 0,
       startY: 0,
       startZ: 0,
+      anchorTick: 0,
       held: false,
       lastEffectTick: Number.NEGATIVE_INFINITY,
       denied: 0,
+      action: null,
     };
   }
 
@@ -155,6 +185,12 @@ export class InteractSystem implements InteractApi {
     // Nicht Teil der Welt (Versteck, Zelle, tot): Wer nicht übertragen wird, wirkt nicht
     // (Prompt 8.4 Regel 1).
     if (player.detached) return false;
+    // Seit M4: Nach dem Ende der Runde handelt niemand mehr, und solange die Buchung der
+    // Extraction aussteht, ist die Figur wie ergeben (docs/design/M4.md 4.2, 4.8).
+    const phase = this.round?.phase();
+    if (phase === RoundPhase.Ended || phase === RoundPhase.Aborted) return false;
+    const comp: Partial<PlayerComponents> = player.comp;
+    if (comp.extract?.phase === ExtractPhase.Booking) return false;
     // Beim Verlassen eines Verstecks ist die Figur schon sichtbar, aber noch wehrlos.
     if (this.hide && this.hide.phaseOf(player) !== HidePhase.None) return false;
     // Ohne gültige Position (unter der Karte, in einer Wand) wirkt niemand (Prompt 8.4 Regel 2).
@@ -163,6 +199,12 @@ export class InteractSystem implements InteractApi {
 
   cancel(player: Player, reason: CancelReason): void {
     const state = player.comp.interact;
+    const action = state.action;
+    if (action !== null) {
+      this.clear(state);
+      action.onCancel?.(reason);
+      return;
+    }
     const target = state.target;
     const kind = state.targetKind;
     if (target === null || kind === null) return;
@@ -180,12 +222,72 @@ export class InteractSystem implements InteractApi {
     return player.comp.interact.lastEffectTick;
   }
 
+  busy(player: Player): boolean {
+    const state = player.comp.interact;
+    return state.target !== null || state.action !== null;
+  }
+
+  startAction(
+    player: Player,
+    target: TargetObject | null,
+    action: InteractStart,
+    onDone: () => void,
+    onCancel?: (reason: CancelReason) => void,
+  ): DenyReason | null {
+    const state = player.comp.interact;
+    let denied: DenyReason | null = null;
+    if (this.busy(player)) denied = 'busy';
+    else if (!this.mayInteract(player)) denied = 'state';
+    else if (target !== null && !this.reaches(player, target, action.range)) denied = 'range';
+    else if (target !== null && !this.sees(player, target)) denied = 'sight';
+    if (denied !== null) {
+      this.deny(player, denied);
+      return denied;
+    }
+    state.targetKind = null;
+    state.targetId = target?.id ?? 0;
+    state.target = null;
+    state.action = { target, onDone, onCancel };
+    state.activity = action.activity;
+    state.ticksLeft = Number.isFinite(action.ticks) ? Math.max(1, Math.floor(action.ticks)) : 1;
+    state.range = action.range;
+    state.startX = player.state.x;
+    state.startY = player.state.y;
+    state.startZ = player.state.z;
+    // Die Aktion kommt zwischen zwei Ticks an, die Eingaben des Clients für die nächsten Ticks
+    // (Vorlauf) sind schon da und bewegen die Figur noch: Wer stehen bleibt und im selben Frame
+    // T drückt, liefe sonst aus seiner eigenen Startposition hinaus. Gemessen wird ab dem Tick
+    // nach seiner neuesten Eingabe, höchstens ACTION_ANCHOR_MAX_TICKS weit. Reichweite und
+    // Sicht gelten trotzdem in jedem Tick.
+    const tick = this.world.tick;
+    state.anchorTick = Math.min(
+      Math.max(player.lastReceivedTick, tick) + 1,
+      tick + ACTION_ANCHOR_MAX_TICKS,
+    );
+    return null;
+  }
+
   tick(): void {
     for (const player of this.world.players.values()) {
       const state = player.comp.interact;
       const pressed = (player.input.buttons & Button.Interact) !== 0;
       const edge = pressed && !state.held;
       state.held = pressed;
+      const action = state.action;
+      if (action !== null) {
+        // Aktionen ohne Taste: dieselben Prüfungen, nur "gehalten" und "dasselbe Ziel in der
+        // Eingabe" entfallen. Der Tick des Starts zählt mit wie bei Interaktionen.
+        const reason = this.actionInterrupted(player, state, action);
+        if (reason !== null) {
+          this.cancel(player, reason);
+          continue;
+        }
+        state.ticksLeft--;
+        if (state.ticksLeft > 0) continue;
+        this.clear(state);
+        action.onDone();
+        continue;
+      }
       if (state.target !== null) {
         const reason = this.interrupted(player, state, pressed);
         if (reason !== null) {
@@ -210,7 +312,7 @@ export class InteractSystem implements InteractApi {
 
   writeSelf(player: Player, out: SelfState): void {
     const state = player.comp.interact;
-    if (state.target === null) return;
+    if (state.target === null && state.action === null) return;
     out.activity = state.activity;
     out.activityLeft = packActivityLeft(state.ticksLeft);
     out.activityTarget = state.targetId;
@@ -218,7 +320,7 @@ export class InteractSystem implements InteractApi {
 
   writeEntity(_viewer: Player, target: Player, out: EntityView): void {
     const state = target.comp.interact;
-    if (state.target === null) return;
+    if (state.target === null && state.action === null) return;
     // Andere sehen nur, dass die Figur etwas tut und wie lange noch, nie womit.
     out.activity = state.activity;
     out.activityTicks = state.ticksLeft;
@@ -317,6 +419,33 @@ export class InteractSystem implements InteractApi {
     return null;
   }
 
+  /** Warum die laufende Aktion (startAction) in diesem Tick endet, sonst null. */
+  private actionInterrupted(
+    player: Player,
+    state: InteractState,
+    action: RunningAction,
+  ): CancelReason | null {
+    if (!this.mayInteract(player)) return 'status';
+    if (this.world.tick <= state.anchorTick) {
+      // Noch im Vorlauf: Die Startposition läuft mit (startAction).
+      state.startX = player.state.x;
+      state.startY = player.state.y;
+      state.startZ = player.state.z;
+    } else {
+      const dx = player.state.x - state.startX;
+      const dy = player.state.y - state.startY;
+      const dz = player.state.z - state.startZ;
+      if (dx * dx + dy * dy + dz * dz > INTERACT.moveCancel * INTERACT.moveCancel) return 'moved';
+    }
+    const target = action.target;
+    if (target === null) return null;
+    // Das Ziel muss dem Client weiter übertragen werden (Prompt 8.5), in Reichweite und Sicht.
+    if (this.interest.resolve(player, state.targetId) !== target) return 'target';
+    if (!this.reaches(player, target, state.range)) return 'range';
+    if (!this.sees(player, target)) return 'sight';
+    return null;
+  }
+
   private mayInteract(player: Player): boolean {
     const status = this.life ? this.life.statusOf(player) : PlayerStatus.Alive;
     return status === PlayerStatus.Alive && this.canAct(player);
@@ -378,6 +507,7 @@ export class InteractSystem implements InteractApi {
   }
 
   private clear(state: InteractState): void {
+    state.action = null;
     state.targetKind = null;
     state.targetId = 0;
     state.target = null;

@@ -4,9 +4,9 @@ import { VIEW_RANGE, inZone, weatherRange } from '@heatrush/sim';
 import type { Player } from '../world/player';
 import type { World } from '../world/world';
 import type { EnvSystem as EnvApi } from './api';
-// Der Tick des letzten Schusses gehört wanted (M2), ab M4 heat. Der Typ wird hier mit Absicht
+// Der Tick des letzten Schusses gehört heat (bis M4 wanted). Der Typ wird hier mit Absicht
 // eingebunden: Zieht das Feld um, fällt das beim Übersetzen auf und nicht erst nachts im Spiel.
-import type { WantedState } from './wanted';
+import type { HeatState } from './heat';
 
 /**
  * Wetter, Tageszeit und Sichtweite (docs/design/M3.md 4.10, Prompt 8.2 Punkt 1). In M3 ist der
@@ -70,10 +70,10 @@ export class EnvSystem implements EnvApi {
    * weit übertragen wie am Tag (Prompt 8.4 Regel 1: Wer wirkt, bleibt sichtbar).
    */
   isLit(target: Player): boolean {
-    const wanted = target.comp.wanted as WantedState | undefined;
+    const heat = target.comp.heat as HeatState | undefined;
     if (
-      wanted !== undefined &&
-      this.world.tick - wanted.lastShotTick <= this.world.limits.fog.muzzleFlashTicks
+      heat !== undefined &&
+      this.world.tick - heat.lastShotTick <= this.world.limits.fog.muzzleFlashTicks
     ) {
       return true;
     }

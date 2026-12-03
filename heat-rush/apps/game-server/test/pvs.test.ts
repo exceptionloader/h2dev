@@ -1,8 +1,9 @@
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { CONTAINER_ID_BASE, DOOR_ID_BASE, type LevelDef } from '@heatrush/content';
+import { CONTAINER_ID_BASE, DOOR_ID_BASE, LOOP_LEVEL, type LevelDef } from '@heatrush/content';
 import { afterAll, describe, expect, it } from 'vitest';
+import { LOOP_SERVER, type LoopServerLevelDef } from '../src/content/index';
 import type { ServerLevelDef } from '../src/content/types';
 import { MemoryTelemetry, startGameServer } from '../src/index';
 import {
@@ -185,6 +186,20 @@ describe('PVS-Raster und Hash', () => {
     };
     // Gebacken wird mit offenen Türen: Derselbe Bake gilt für jeden Zustand.
     expect(Buffer.from(pvsLevelHash(open, CONTENT)).toString('hex')).toBe(base);
+  });
+
+  it('der Hash des Kioskviertels hängt an den Delikt-Zielen', () => {
+    // Eine Tabelle, die ohne Delikt-Ziele gebacken wurde, muss der Server ablehnen: Mit ihr lösten
+    // Aufbrechen und Take an Kasse und Geldautomat nie auf.
+    const hashOf = (content: LoopServerLevelDef): string =>
+      Buffer.from(pvsLevelHash(LOOP_LEVEL, content)).toString('hex');
+    const base = hashOf(LOOP_SERVER);
+    const [first, ...rest] = LOOP_SERVER.crimeTargets;
+    expect(first).toBeDefined();
+    expect(hashOf({ ...LOOP_SERVER, crimeTargets: rest })).not.toBe(base);
+    const [x, y, z] = first!.position;
+    const moved = { ...first!, position: [x + 1, y, z] as const };
+    expect(hashOf({ ...LOOP_SERVER, crimeTargets: [moved, ...rest] })).not.toBe(base);
   });
 });
 

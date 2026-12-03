@@ -12,6 +12,7 @@ import {
   ACTIVITY_LEFT_UNITS_PER_SECOND,
   ANGLE_UNITS_PER_TURN,
   Activity,
+  BAG_STATE_REACHABLE,
   Button,
   HidePhase,
   ObjectKind,
@@ -20,7 +21,9 @@ import {
   TICK_MS,
   TICK_RATE,
   dequantizePos,
+  isBagId,
   isContainerId,
+  isCrimeTargetId,
   isDoorId,
   isHideSpotId,
   isPoliceOutfit,
@@ -31,6 +34,7 @@ import {
 import { INTERACT, type Vec3 } from '@heatrush/sim';
 import { msg, type Message } from './i18n';
 import type { IconName } from './icons';
+import { bagHint, crimeTargetHint, recordPoint, type GearKnowledge } from './loop-model';
 import type { ObjectTarget, Target, TargetKind } from './targeting';
 
 /*
@@ -63,6 +67,8 @@ export function targetKindOf(id: number): TargetKind | null {
   if (isDoorId(id)) return 'door';
   if (isHideSpotId(id)) return 'hideSpot';
   if (isContainerId(id)) return 'container';
+  if (isCrimeTargetId(id)) return 'crimeTarget';
+  if (isBagId(id)) return 'bag';
   return id > 0 ? 'player' : null;
 }
 
@@ -78,6 +84,7 @@ export class LevelObjects {
   private readonly doorTargets = new Map<number, ObjectTarget>();
   private readonly hideTargets: ObjectTarget[] = [];
   private readonly containerTargets = new Map<number, ObjectTarget>();
+  private readonly crimeTargets = new Map<number, ObjectTarget>();
 
   constructor(level: LevelDef) {
     const doors = new Map<number, DoorDef>();
@@ -111,9 +118,34 @@ export class LevelObjects {
     if (isHideSpotId(id)) return this.hideTargets.find((target) => target.id === id);
     const record = records.get(id);
     if (!record) return undefined;
-    return record.kind === ObjectKind.Door
-      ? this.doorTargets.get(id)
-      : this.containerTarget(record);
+    return this.targetOf(record);
+  }
+
+  private targetOf(record: ObjectRecord): ObjectTarget | undefined {
+    switch (record.kind) {
+      case ObjectKind.Door:
+        return this.doorTargets.get(record.id);
+      case ObjectKind.Container:
+        return this.containerTarget(record);
+      case ObjectKind.CrimeTarget: {
+        // Delikt-Ziele stehen fest im Level: einmal anlegen.
+        let target = this.crimeTargets.get(record.id);
+        if (!target) {
+          target = { id: record.id, kind: 'crimeTarget', point: recordPoint(record) };
+          this.crimeTargets.set(record.id, target);
+        }
+        return target;
+      }
+      case ObjectKind.Bag:
+        // Eine Tasche ist nur anwählbar, wenn der Server sagt, dass dieser Spieler sie aufheben
+        // oder sicherstellen darf. Ihre ID kann später an anderer Stelle neu vergeben werden.
+        return (record.state & BAG_STATE_REACHABLE) !== 0
+          ? { id: record.id, kind: 'bag', point: recordPoint(record) }
+          : undefined;
+      default:
+        // Kameras und der Hubschrauber sind nie ein Ziel.
+        return undefined;
+    }
   }
 
   /** Füllt `out` mit den anwählbaren Objekten in der Nähe der eigenen Figur. */
@@ -125,10 +157,7 @@ export class LevelObjects {
       return dx * dx + dz * dz <= NEAR_RADIUS * NEAR_RADIUS;
     };
     for (const record of records.values()) {
-      const target =
-        record.kind === ObjectKind.Door
-          ? this.doorTargets.get(record.id)
-          : this.containerTarget(record);
+      const target = this.targetOf(record);
       if (target && near(target.point)) out.push(target);
     }
     for (const target of this.hideTargets) {
@@ -157,6 +186,7 @@ export class LevelObjects {
   /** Neue Verbindung: Container aus der alten Sitzung vergessen. */
   reset(): void {
     this.containerTargets.clear();
+    this.crimeTargets.clear();
   }
 }
 
@@ -190,12 +220,17 @@ const HIDE_NAMES: Readonly<Record<HideSpotDef['kind'], TextKey>> = Object.freeze
   crate: 'hide.crate',
 });
 
+const UNKNOWN_GEAR: GearKnowledge = Object.freeze({ charges: 0, prybar: null });
+
 export interface HintContext {
   readonly objects: LevelObjects;
   readonly records: ReadonlyMap<number, ObjectRecord>;
   readonly remotes: readonly RemoteEntity[];
   /** Name eines Teammitglieds nach Team-Platz. Fremde haben keinen. */
   nameOf(id: number): string | undefined;
+  /** Seit M4: eigene Seite und Ausrüstung, für Delikt-Ziele und Taschen. */
+  readonly side?: Side | null;
+  readonly gear?: GearKnowledge;
 }
 
 /** Name eines Fremden: das, was man ihm ansieht (seine Kleidung). */
@@ -238,6 +273,16 @@ export function describeTarget(target: Target, context: HintContext): InteractHi
         name: msg(HIDE_NAMES[spot.kind]),
         icon: 'hideSpot',
       };
+    }
+    case 'crimeTarget': {
+      const record = context.records.get(target.id);
+      if (record?.kind !== ObjectKind.CrimeTarget) return null;
+      return crimeTargetHint(record, context.side ?? null, context.gear ?? UNKNOWN_GEAR);
+    }
+    case 'bag': {
+      const record = context.records.get(target.id);
+      if (record?.kind !== ObjectKind.Bag) return null;
+      return bagHint(record, context.side ?? null);
     }
     case 'player': {
       const entity = context.remotes.find((candidate) => candidate.id === target.id);

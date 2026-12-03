@@ -11,6 +11,7 @@ const DISCORD_ENV = {
 };
 const DEV_ENV = { SESSION_SECRET: SECRET, AUTH_MODE: 'dev' };
 const ORIGIN = 'https://112233445566778899.discordsays.com';
+const DB_URL = 'postgres://hr_api@127.0.0.1:5432/heatrush';
 
 describe('loadConfig', () => {
   it('liefert sichere Standardwerte', () => {
@@ -24,6 +25,9 @@ describe('loadConfig', () => {
       instanceCheck: true,
       discordBotToken: 'bot-token-GEHEIM',
       allowedOrigins: null,
+      ledger: 'memory',
+      databaseUrl: null,
+      shardId: null,
     });
     // Leere Einträge aus der .env zählen wie fehlende.
     const empty = loadConfig({ ...DISCORD_ENV, AUTH_MODE: '', API_HOST: '', API_PORT: '' });
@@ -149,7 +153,7 @@ describe('loadConfig', () => {
   });
 
   it('verlangt in Produktion erlaubte Origins', () => {
-    const production = { ...DISCORD_ENV, NODE_ENV: 'production' };
+    const production = { ...DISCORD_ENV, NODE_ENV: 'production', DATABASE_URL: DB_URL };
     expect(() => loadConfig(production)).toThrow(/ALLOWED_ORIGINS/);
     expect(() => loadConfig({ ...production, ALLOWED_ORIGINS: ' , ' })).toThrow(/ALLOWED_ORIGINS/);
     expect(loadConfig({ ...production, ALLOWED_ORIGINS: ORIGIN }).allowedOrigins).toEqual([ORIGIN]);
@@ -166,5 +170,52 @@ describe('loadConfig', () => {
         /ALLOWED_ORIGINS/,
       );
     }
+  });
+});
+
+describe('loadConfig, Ledger (seit M4)', () => {
+  const PROD = { ...DISCORD_ENV, NODE_ENV: 'production', ALLOWED_ORIGINS: ORIGIN };
+
+  it('bucht in der Entwicklung im Speicher, in Produktion nur in PostgreSQL', () => {
+    expect(loadConfig(DEV_ENV)).toMatchObject({ ledger: 'memory', databaseUrl: null });
+    expect(loadConfig({ ...PROD, DATABASE_URL: DB_URL })).toMatchObject({
+      ledger: 'pg',
+      databaseUrl: DB_URL,
+    });
+    expect(() => loadConfig({ ...PROD, LEDGER: 'memory', DATABASE_URL: DB_URL })).toThrow(
+      /LEDGER=memory.*Produktion/,
+    );
+    expect(() => loadConfig({ ...DEV_ENV, LEDGER: 'redis' })).toThrow(/LEDGER/);
+  });
+
+  it('verlangt bei LEDGER=pg eine PostgreSQL-Adresse und zitiert sie nicht', () => {
+    expect(() => loadConfig(PROD)).toThrow(/DATABASE_URL/);
+    const secretUrl = 'mysql://nutzer:passwortGEHEIM@host/db';
+    expect(() => loadConfig({ ...DEV_ENV, LEDGER: 'pg', DATABASE_URL: secretUrl })).toThrow(
+      /DATABASE_URL/,
+    );
+    expect(() => loadConfig({ ...DEV_ENV, LEDGER: 'pg', DATABASE_URL: secretUrl })).not.toThrow(
+      /passwortGEHEIM/,
+    );
+    expect(loadConfig({ ...DEV_ENV, LEDGER: 'PG ', DATABASE_URL: DB_URL }).ledger).toBe('pg');
+  });
+
+  it('nimmt API_DATABASE_URL vor DATABASE_URL: eigener Benutzer neben dem Game-Server', () => {
+    const own = 'postgresql://hr_api_login@db.intern:5432/heatrush';
+    const shared = 'postgres://hr_shard_login@db.intern/heatrush';
+    expect(
+      loadConfig({ ...DEV_ENV, LEDGER: 'pg', DATABASE_URL: shared, API_DATABASE_URL: own })
+        .databaseUrl,
+    ).toBe(own);
+    expect(
+      loadConfig({ ...DEV_ENV, LEDGER: 'pg', DATABASE_URL: shared, API_DATABASE_URL: ' ' })
+        .databaseUrl,
+    ).toBe(shared);
+  });
+
+  it('liest SHARD_ID für die Runde in /api/join und /api/me', () => {
+    expect(loadConfig(DEV_ENV).shardId).toBeNull();
+    expect(loadConfig({ ...DEV_ENV, SHARD_ID: ' shard-a ' }).shardId).toBe('shard-a');
+    expect(() => loadConfig({ ...DEV_ENV, SHARD_ID: 'x'.repeat(65) })).toThrow(/SHARD_ID/);
   });
 });

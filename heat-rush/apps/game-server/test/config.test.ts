@@ -6,6 +6,8 @@ import { SECRET } from './helpers';
 
 const ENV = { SESSION_SECRET: SECRET };
 const ORIGIN = 'https://112233445566778899.discordsays.com';
+/** Seit M4 bucht ein Produktionsserver in PostgreSQL und braucht dafür eine Adresse. */
+const DATABASE_URL = 'postgres://shard@127.0.0.1:5432/heatrush';
 
 describe('loadConfig (Game-Server)', () => {
   it('liefert Standardwerte und nimmt außerhalb von Produktion auch Entwickler-Tickets an', () => {
@@ -23,11 +25,14 @@ describe('loadConfig (Game-Server)', () => {
       pvsFile: null,
       visibilityWorker: false,
       env: { weather: Weather.Clear, night: false },
+      // Seit M4: Außerhalb von Produktion bucht der Shard im Speicher.
+      ledger: 'memory',
+      databaseUrl: null,
     });
   });
 
   it('verlangt in Produktion die gebackene Sichtbarkeits-Tabelle und den Worker', () => {
-    const production = { ...ENV, NODE_ENV: 'production', ALLOWED_ORIGINS: ORIGIN };
+    const production = { ...ENV, NODE_ENV: 'production', ALLOWED_ORIGINS: ORIGIN, DATABASE_URL };
     expect(loadConfig(production)).toMatchObject({
       pvsFile: 'data/1.pvs',
       visibilityWorker: true,
@@ -59,15 +64,21 @@ describe('loadConfig (Game-Server)', () => {
     expect(() => loadConfig({ ...ENV, ENV_NIGHT: 'ja' })).toThrow(/ENV_NIGHT/);
   });
 
-  it('nimmt höchstens 128 Figuren pro Shard an: so viele Plätze hat die Sichtbarkeitsberechnung', () => {
-    expect(loadConfig({ ...ENV, MAX_PLAYERS: '128' }).maxPlayers).toBe(128);
+  it('nimmt höchstens 80 Figuren pro Shard an: Die übrigen Plätze der Sichtbarkeit gehören den Welt-Zielen', () => {
     expect(loadConfig({ ...ENV, MAX_PLAYERS: '80' }).maxPlayers).toBe(80);
-    expect(() => loadConfig({ ...ENV, MAX_PLAYERS: '129' })).toThrow(/MAX_PLAYERS/);
+    expect(loadConfig({ ...ENV, MAX_PLAYERS: '48' }).maxPlayers).toBe(48);
+    expect(() => loadConfig({ ...ENV, MAX_PLAYERS: '81' })).toThrow(/MAX_PLAYERS/);
+    expect(() => loadConfig({ ...ENV, MAX_PLAYERS: '128' })).toThrow(/MAX_PLAYERS/);
   });
 
   it('verlangt in Produktion Discord-Tickets und erlaubte Origins', () => {
     expect(() => loadConfig({ ...ENV, NODE_ENV: 'production' })).toThrow(/ALLOWED_ORIGINS/);
-    const config = loadConfig({ ...ENV, NODE_ENV: 'production', ALLOWED_ORIGINS: ORIGIN });
+    const config = loadConfig({
+      ...ENV,
+      NODE_ENV: 'production',
+      ALLOWED_ORIGINS: ORIGIN,
+      DATABASE_URL,
+    });
     expect(config.requireDiscordTickets).toBe(true);
     expect(config.allowedOrigins).toEqual([ORIGIN]);
   });
@@ -75,7 +86,7 @@ describe('loadConfig (Game-Server)', () => {
   it('liest NODE_ENV unabhängig von Schreibweise und lehnt unbekannte Werte ab', () => {
     // Früher galt nur genau "production": Mit "Production" nahm der Shard jedes Ticket an.
     for (const value of ['Production', ' production ', 'PRODUCTION']) {
-      const config = loadConfig({ ...ENV, NODE_ENV: value, ALLOWED_ORIGINS: ORIGIN });
+      const config = loadConfig({ ...ENV, NODE_ENV: value, ALLOWED_ORIGINS: ORIGIN, DATABASE_URL });
       expect(config.requireDiscordTickets, JSON.stringify(value)).toBe(true);
     }
     for (const value of ['prod', 'staging', 'live']) {
@@ -83,6 +94,41 @@ describe('loadConfig (Game-Server)', () => {
     }
     for (const value of ['', 'development', 'test']) {
       expect(loadConfig({ ...ENV, NODE_ENV: value }).requireDiscordTickets, value).toBe(false);
+    }
+  });
+
+  it('bucht in Produktion immer in PostgreSQL: LEDGER=memory startet dort nicht', () => {
+    const production = { ...ENV, NODE_ENV: 'production', ALLOWED_ORIGINS: ORIGIN };
+    expect(loadConfig({ ...production, DATABASE_URL })).toMatchObject({
+      ledger: 'pg',
+      databaseUrl: DATABASE_URL,
+    });
+    expect(() => loadConfig({ ...production, DATABASE_URL, LEDGER: 'memory' })).toThrow(/LEDGER/);
+    expect(() => loadConfig({ ...production, DATABASE_URL, LEDGER: ' Memory ' })).toThrow(/LEDGER/);
+    // Ohne Adresse startet kein Produktionsserver, statt still ohne Ledger zu laufen.
+    expect(() => loadConfig(production)).toThrow(/DATABASE_URL/);
+  });
+
+  it('liest LEDGER und DATABASE_URL außerhalb von Produktion', () => {
+    expect(loadConfig({ ...ENV, LEDGER: 'memory' })).toMatchObject({
+      ledger: 'memory',
+      databaseUrl: null,
+    });
+    expect(loadConfig({ ...ENV, LEDGER: 'PG', DATABASE_URL })).toMatchObject({
+      ledger: 'pg',
+      databaseUrl: DATABASE_URL,
+    });
+    expect(
+      loadConfig({ ...ENV, LEDGER: 'pg', DATABASE_URL: 'postgresql://shard@db/heatrush' })
+        .databaseUrl,
+    ).toBe('postgresql://shard@db/heatrush');
+    for (const bad of ['', 'mysql://db/heatrush', 'db:5432', 'postgres://']) {
+      expect(() => loadConfig({ ...ENV, LEDGER: 'pg', DATABASE_URL: bad }), bad).toThrow(
+        /DATABASE_URL/,
+      );
+    }
+    for (const bad of ['sqlite', 'postgres', 'mem']) {
+      expect(() => loadConfig({ ...ENV, LEDGER: bad }), bad).toThrow(/LEDGER/);
     }
   });
 

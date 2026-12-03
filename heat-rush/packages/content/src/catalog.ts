@@ -32,7 +32,10 @@ export interface ItemDef {
   nameKey: TextKey;
 }
 
-// TODO(HR) M4: echte Gegenstände mit Werten im Server. Bis dahin Platzhalter-Namen.
+/**
+ * Gegenstände und Beute-Arten, nur mit Namen. Werte, Gewichte, Volumen und Kategorien stehen
+ * nur im Server (apps/game-server/src/content/loop.server.ts), Preise nur in der API.
+ */
 export const ITEMS: Readonly<Record<number, ItemDef>> = Object.freeze({
   1: { nameKey: 'item.cash' },
   2: { nameKey: 'item.jewelry' },
@@ -42,6 +45,11 @@ export const ITEMS: Readonly<Record<number, ItemDef>> = Object.freeze({
   6: { nameKey: 'item.goldBar' },
   7: { nameKey: 'item.documents' },
   8: { nameKey: 'item.painting' },
+  // Seit M4: Beute aus den kleinen Delikten (Prompt Kapitel 5).
+  9: { nameKey: 'item.cashBundle' },
+  10: { nameKey: 'item.cigarettes' },
+  11: { nameKey: 'item.lottoTickets' },
+  12: { nameKey: 'item.cashCassette' },
 });
 
 export type ContainerSize = 'small' | 'large';
@@ -57,4 +65,48 @@ export const CONTAINER_KINDS: Readonly<Record<number, ContainerKindDef>> = Objec
   2: { nameKey: 'container.locker', size: 'small' },
   3: { nameKey: 'container.crate', size: 'large' },
   4: { nameKey: 'container.safe', size: 'large' },
+});
+
+export interface NameDef {
+  nameKey: TextKey;
+}
+
+/**
+ * Arten der Delikt-Ziele (CrimeTargetRecord.targetType). Nur Namen: Dauer, Inhalt, Alarm und
+ * Nachfüllzeit stehen im Server.
+ */
+export const CRIME_TARGET_TYPES: Readonly<Record<number, NameDef>> = Object.freeze({
+  1: { nameKey: 'crime.targetKiosk' },
+  2: { nameKey: 'crime.targetGasStation' },
+  3: { nameKey: 'crime.targetAtm' },
+});
+
+/** Arten eines Delikts wie in Incident.crime (1 bis 5). Art 6 (Behälter) gibt es nur im Ledger. */
+export const CRIME_KINDS: Readonly<Record<number, NameDef>> = Object.freeze({
+  1: { nameKey: 'crime.kindKiosk' },
+  2: { nameKey: 'crime.kindGasStation' },
+  3: { nameKey: 'crime.kindAtm' },
+  4: { nameKey: 'crime.kindShots' },
+  5: { nameKey: 'crime.kindAssault' },
+});
+
+export type ExtractionPointId = 1 | 2 | 3 | 4 | 5 | 6;
+
+/**
+ * Namen der 6 Extraction-Punkte (Prompt Kapitel 5). Bewusst ohne Lage: Die steht nur im Server
+ * und kommt erst über Self.Extract, wenn der Spieler Beute trägt (Prompt 8.2).
+ */
+export const EXTRACTION_NAMES: Readonly<Record<ExtractionPointId, TextKey>> = Object.freeze({
+  1: 'extract.pointTunnel',
+  2: 'extract.pointBridge',
+  3: 'extract.pointBoat',
+  4: 'extract.pointTrain',
+  5: 'extract.pointHelipad',
+  6: 'extract.pointSewer',
+});
+
+/** Waren im kleinen Laden (M4). Preise und Grenzen nennt nur die API (GET /api/shop). */
+export const SHOP_SKUS: Readonly<Record<string, NameDef>> = Object.freeze({
+  'tool.prybar': { nameKey: 'shop.prybar' },
+  'tool.prybar.charge': { nameKey: 'shop.prybarCharge' },
 });

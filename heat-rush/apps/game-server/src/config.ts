@@ -1,5 +1,6 @@
 import { Weather, type Env } from '@heatrush/protocol';
 import { MIN_SECRET_LENGTH } from '@heatrush/session';
+import { PLAYER_VIS_SLOTS } from './visibility/types';
 
 export interface GameServerConfig {
   host: string;
@@ -34,7 +35,16 @@ export interface GameServerConfig {
   visibilityWorker?: boolean;
   /** Wetter und Tageszeit des Shards, fest für die ganze Runde (M3). Ohne Angabe klar und Tag. */
   env?: Env;
+  /**
+   * Wohin der Shard bucht (seit M4): 'pg' ist PostgreSQL über packages/ledger, 'memory' dieselben
+   * Regeln im Speicher, nur für Entwicklung und Tests. In Produktion immer 'pg'.
+   */
+  ledger: LedgerMode;
+  /** Verbindung zu PostgreSQL für LEDGER=pg (Rolle des Shards). Sonst null. */
+  databaseUrl: string | null;
 }
+
+export type LedgerMode = 'memory' | 'pg';
 
 /** Spieler pro Shard ohne Angabe von MAX_PLAYERS (docs/M3.md, Entscheidung M3-7). */
 export const DEFAULT_MAX_PLAYERS = 48;
@@ -91,6 +101,37 @@ function intFromEnv(
     throw new Error(`${name} muss eine ganze Zahl zwischen ${min} und ${max} sein`);
   }
   return value;
+}
+
+/**
+ * Liest LEDGER und DATABASE_URL. In Produktion bucht der Shard immer in PostgreSQL: Ein Ledger
+ * im Speicher verlöre bei jedem Neustart alle Beute und alles Cash und kennte keine Grenzen über
+ * mehrere Shards (Paar-Grenze, sinkende Erträge).
+ */
+function ledgerFromEnv(
+  env: NodeJS.ProcessEnv,
+  production: boolean,
+): { ledger: LedgerMode; databaseUrl: string | null } {
+  const raw = (env.LEDGER ?? '').trim().toLowerCase();
+  const ledger: LedgerMode = raw === '' ? (production ? 'pg' : 'memory') : (raw as LedgerMode);
+  if (ledger !== 'memory' && ledger !== 'pg') throw new Error('LEDGER muss memory oder pg sein');
+  if (ledger === 'memory') {
+    if (production) throw new Error('LEDGER=memory ist in Produktion nicht erlaubt');
+    return { ledger, databaseUrl: null };
+  }
+  const databaseUrl = (env.DATABASE_URL ?? '').trim();
+  if (!isPostgresUrl(databaseUrl)) {
+    throw new Error(
+      'DATABASE_URL fehlt oder ist keine PostgreSQL-Adresse (postgres://benutzer@host:5432/datenbank)',
+    );
+  }
+  return { ledger, databaseUrl };
+}
+
+function isPostgresUrl(value: string): boolean {
+  if (!URL.canParse(value)) return false;
+  const url = new URL(value);
+  return (url.protocol === 'postgres:' || url.protocol === 'postgresql:') && url.hostname !== '';
 }
 
 /** Liest die Konfiguration aus Umgebungsvariablen und bricht bei unsicheren Werten ab. */
@@ -155,10 +196,11 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): GameServerConf
     port: intFromEnv(env, 'GAME_PORT', 3002, 0, 65535),
     path: env.GAME_WS_PATH ?? '/ws',
     sessionSecret,
-    // Jede Figur braucht einen Platz in der Sichtbarkeitsberechnung (höchstens 128). Standard
-    // 48: Mit 80 Figuren im dichtesten Bereich hält das Zeit-Budget der Sichtbarkeit nicht
-    // (Messbericht in docs/M3.md, Entscheidung M3-7). Mehr nur nach neuer Messung.
-    maxPlayers: intFromEnv(env, 'MAX_PLAYERS', DEFAULT_MAX_PLAYERS, 1, 128),
+    // Jede Figur braucht einen Platz in der Sichtbarkeitsberechnung (seit M4 höchstens 80, die
+    // übrigen Plätze gehören den Welt-Zielen). Standard 48: Mit 80 Figuren im dichtesten Bereich
+    // hält das Zeit-Budget der Sichtbarkeit nicht (Messbericht in docs/M3.md, Entscheidung M3-7).
+    // Mehr nur nach neuer Messung.
+    maxPlayers: intFromEnv(env, 'MAX_PLAYERS', DEFAULT_MAX_PLAYERS, 1, PLAYER_VIS_SLOTS),
     levelId,
     allowedOrigins,
     requireDiscordTickets: production,
@@ -166,5 +208,6 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): GameServerConf
     pvsFile,
     visibilityWorker,
     env: { weather, night: switchFromEnv(env, 'ENV_NIGHT', false) },
+    ...ledgerFromEnv(env, production),
   };
 }

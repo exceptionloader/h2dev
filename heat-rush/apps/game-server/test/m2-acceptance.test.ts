@@ -181,14 +181,20 @@ async function startServer(options: Partial<GameServerOptions> = {}): Promise<Ru
 function drive(
   running: Running,
   uid: string,
-  options: { side?: TicketSide; delayMs?: number } = {},
+  options: { side?: TicketSide; delayMs?: number; party?: number } = {},
 ): Driven {
   const ws = new WebSocket(running.url);
   const socket = options.delayMs ? new DelayedSocket(ws, options.delayMs) : ws;
   const events: ServerEvent[] = [];
   const client = new GameClient({
     socket,
-    ticket: issueTicket({ uid, name: uid, secret: SECRET, side: options.side ?? 'crew' }),
+    ticket: issueTicket({
+      uid,
+      name: uid,
+      secret: SECRET,
+      side: options.side ?? 'crew',
+      ...(options.party === undefined ? {} : { party: options.party }),
+    }),
     world,
     onEvent: (event) => events.push(event),
   });
@@ -297,8 +303,10 @@ describe('Abnahme M2 (1): Rückstoß über echte WebSockets', () => {
       shots: new JsonLinesShotSink((chunk) => lines.push(chunk)),
       random: new ConstantRandom(),
     });
-    const shooter = drive(running, 'shooter');
-    const target = drive(running, 'target');
+    // Dieselbe Crew: Das Ziel fängt die Kugeln ab, ohne Schaden zu nehmen (seit M4 nur die
+    // eigene Crew, engagement).
+    const shooter = drive(running, 'shooter', { party: 1 });
+    const target = drive(running, 'target', { party: 1 });
     await ready(shooter, target);
     place(running, shooter, 40, 15);
     place(running, target, 40, 25);
@@ -380,8 +388,8 @@ describe('Abnahme M2 (2): Lag Compensation über verzögerte Leitung', () => {
   async function strafe(delayMs: number) {
     const shots = new MemoryShotSink();
     const running = await startServer({ shots });
-    const shooter = drive(running, 'shooter', { delayMs });
-    const target = drive(running, 'target');
+    const shooter = drive(running, 'shooter', { delayMs, party: 1 });
+    const target = drive(running, 'target', { party: 1 });
     await ready(shooter, target);
     place(running, shooter, 40, 15);
     place(running, target, 47, 25);

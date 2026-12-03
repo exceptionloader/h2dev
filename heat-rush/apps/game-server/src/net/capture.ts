@@ -84,7 +84,10 @@ export interface CaptureInterest {
     fresh: boolean;
     reason: InterestReason;
   }[];
-  /** Objekt-IDs der Türen und Container in Sicht. */
+  /**
+   * Objekt-IDs in Sicht: Türen, Container und Delikt-Ziele aus dem PVS, dahinter die Welt-Ziele
+   * (Taschen, Hubschrauber), die der Betrachter in diesem Tick bekommt.
+   */
   objects: number[];
   team: { target: number; slot: number }[];
 }
@@ -156,7 +159,7 @@ export class CaptureRecorder implements CaptureSink {
       1 +
       view.entities.length * 7 +
       2 +
-      view.objects.length * 2 +
+      (view.objects.length + view.worldTargets.length) * 2 +
       1 +
       view.team.length * 3;
     const out = this.reserve(size);
@@ -174,10 +177,16 @@ export class CaptureRecorder implements CaptureSink {
       out.setUint8(at + 6, CAPTURE_REASONS.indexOf(entry.reason) + 1);
       at += 7;
     }
-    out.setUint16(at, view.objects.length, true);
+    // Welt-Ziele stehen mit in der Objektliste: Ohne sie meldete tools/fogcheck jede Tasche und den
+    // Hubschrauber als Objekt ohne Sicht, und ein Leck dort fiele nicht auf.
+    out.setUint16(at, view.objects.length + view.worldTargets.length, true);
     at += 2;
     for (const object of view.objects) {
       out.setUint16(at, object.id, true);
+      at += 2;
+    }
+    for (const id of view.worldTargets) {
+      out.setUint16(at, id, true);
       at += 2;
     }
     out.setUint8(at, view.team.length);

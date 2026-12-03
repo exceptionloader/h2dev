@@ -3,12 +3,18 @@
 # Diese Datei ist eine Vorlage und läuft hier noch nicht. Zum Einschalten kopierst du sie nach
 # .github/workflows/heat-rush.yml im Wurzelverzeichnis des Repositorys.
 #
-# Job "pruefen":  Sichtbarkeits-Tabelle backen und gegen die Physik prüfen, dann Formatierung,
-#                 Typprüfung, Linter, alle Tests, Build aller Pakete, Bundle-Prüfung (alles in
-#                 "pnpm verify"). Die Tests enthalten die Abnahme von M3 in der Kurzfassung:
-#                 Mitschnitt mit 80 Bots über 3.600 Ticks im Zeitraffer, ESP-Client, Invarianten
-#                 und den Lasttest der Sichtbarkeit.
-# Job "browser":  Determinismus-Test in Chromium, Firefox und WebKit sowie der Rauchtest im Browser.
+# Job "pruefen":  Sichtbarkeits-Tabellen backen (Graybox, Blockviertel, seit M4 Kioskviertel) und
+#                 gegen die Physik prüfen, dann Formatierung, Typprüfung, Linter, alle Tests, Build
+#                 aller Pakete, Bundle-Prüfung (alles in "pnpm verify"). Die Tests enthalten die
+#                 Abnahme von M3 in der Kurzfassung (Mitschnitt mit 80 Bots über 3.600 Ticks im
+#                 Zeitraffer, ESP-Client, Invarianten, Lasttest der Sichtbarkeit) und seit M4 die
+#                 Tests mit Datenbank ("pnpm test:db"): Ledger, API, Loop über echte WebSockets,
+#                 Wirtschafts-Chaos mit 10.000 Buchungen und den Absturz-Test mit SIGKILL.
+#                 PostgreSQL 16 läuft dafür als Dienst neben dem Job (HR_TEST_DATABASE_URL). Ohne
+#                 diese Variable starten die Tests selbst einen Wegwerf-Server aus den lokalen
+#                 Binärdateien (tools/pgtest, HR_PG_BIN).
+# Job "browser":  Determinismus-Test in Chromium, Firefox und WebKit sowie der Rauchtest im Browser
+#                 (Phase 4 mit einem Wegwerf-PostgreSQL 16 aus den Paketen des Runners).
 # Job "nebel":    Abnahme M3 in voller Länge: 10 Minuten Echtzeit über echte WebSockets mit dem
 #                 Worker der Sichtbarkeit, danach die Auswertung des Mitschnitts (pnpm fog:capture).
 #
@@ -39,7 +45,25 @@ defaults:
 jobs:
   pruefen:
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 20
+    # PostgreSQL 16 für "pnpm test:db" (docs/design/M4.md 8.1). Jede Testdatei legt sich darin eine
+    # eigene Datenbank an und löscht sie danach. Der Dienst lebt nur so lange wie der Job.
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: postgres
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 2s
+          --health-timeout 5s
+          --health-retries 30
+    env:
+      HR_TEST_DATABASE_URL: postgres://postgres:postgres@127.0.0.1:5432/postgres
     steps:
       - uses: actions/checkout@v4
       - uses: pnpm/action-setup@v4
@@ -56,6 +80,10 @@ jobs:
       # zufällige Punktpaare mit freier Sicht müssen in erlaubten Zellen liegen.
       - name: Sichtbarkeits-Tabellen backen und prüfen
         run: pnpm pvs:bake --verify
+      # Das Kioskviertel (Level 3, M4) gehört nicht zu den Standard-Levels des Bake-Werkzeugs.
+      # Ohne seine Tabelle startet ein Produktionsserver mit LEVEL_ID=3 nicht.
+      - name: Sichtbarkeits-Tabelle für das Kioskviertel backen und prüfen
+        run: pnpm pvs:bake --level 3 --verify
       - run: pnpm verify
       # Der Server startet den Worker aus einer eigenen Datei neben main.js. Fehlt sie im
       # Paket, startet ein Produktionsserver nicht.
@@ -108,5 +136,11 @@ jobs:
         env:
           # Alle drei sind Pflicht: Fehlt einer, schlägt der Schritt fehl statt ihn zu überspringen.
           DETERMINISM_REQUIRE: chromium,firefox,webkit
+      # Phase 4 des Rauchtests (seit M4) startet einen Wegwerf-PostgreSQL 16 aus tools/pgtest
+      # (Temp-Verzeichnis, freier Port) und braucht dafür initdb, postgres und pg_isready.
+      - name: PostgreSQL 16 für den Rauchtest
+        run: sudo apt-get update && sudo apt-get install -y postgresql-16
       - name: Rauchtest im Browser
         run: pnpm smoke
+        env:
+          HR_PG_BIN: /usr/lib/postgresql/16/bin

@@ -1,26 +1,36 @@
 import { GameClient, type InputSample, type SocketLike } from '@heatrush/client-core';
-import { GRAYBOX_LEVEL } from '@heatrush/content';
+import { GRAYBOX_LEVEL, LOOP_LEVEL } from '@heatrush/content';
 import {
+  ActionKind,
   Button,
+  ExtractPhase,
   HANDLE_MIN,
   KickReason,
   PITCH_LIMIT,
   PlayerStatus,
   SNAPSHOT_RATE,
   TICK_MS,
+  type SelfState,
 } from '@heatrush/protocol';
 import { issueTicket, type TicketSide } from '@heatrush/session';
 import { SimWorld } from '@heatrush/sim';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { chaosContent, crewCenter } from '../../../tools/redteam/src/chaos-server';
+import type { CrimeTargetDef } from '../src/content/loop.server';
 import {
   MemoryTelemetry,
   SeededRandom,
   Shard,
+  SnapshotWriter,
   type Connection,
   type InterestSystem,
   type LifecycleSystem,
   type Player,
+  type ShardOptions,
 } from '../src/index';
+import type { LootSystem } from '../src/systems/loot';
+import { recordObjectIds } from '../src/visibility/pvs';
+import { OpenPvs } from '../src/visibility/types';
 import { SECRET, ScriptedVisibility } from './helpers';
 
 /**
@@ -825,6 +835,27 @@ interface Peer {
   owed: Map<number, { entities: number[]; team: number[] }>;
   /** Wie oft der Stand des Clients mit dem Interest-Set seines letzten Snapshots verglichen wurde. */
   checks: number;
+  /** Seit M4, nur mit Party.compareSelf: eigener Zustand laut Server nach Tick. */
+  selfAt: Map<number, SelfState>;
+  /** Wie oft der eigene Zustand (Beute, Extraction, Status) verglichen wurde. */
+  selfChecks: number;
+}
+
+/**
+ * Felder des eigenen Zustands, die der Client genau so halten muss wie der Server. Bewegung
+ * (Vorhersage) und Restzeit des Status (zählt der Client selbst herunter) prüfen andere Tests.
+ */
+function comparableSelf(self: Readonly<SelfState>): Partial<SelfState> {
+  return {
+    health: self.health,
+    status: self.status,
+    heat: self.heat,
+    activity: self.activity,
+    activityTarget: self.activityTarget,
+    carry: self.carry,
+    extract: self.extract,
+    charges: self.charges,
+  };
 }
 
 class Party {
@@ -837,9 +868,15 @@ class Party {
   private nextTickAt = TICK_MS;
   private nextFrameAt = 0;
 
+  /** Seit M4: Nach jedem Tick den eigenen Zustand laut Server merken und mit dem Client vergleichen. */
+  compareSelf = false;
+  private selfWriter: SnapshotWriter | null = null;
+
+  /** @param extra Weitere Angaben für den Shard (seit M4: Inhalt mit Delikten, PVS, Runde). */
   constructor(
     serverWorld: SimWorld,
     private readonly link: { delayMs: number; jitterMs: number },
+    extra: Partial<Pick<ShardOptions, 'content' | 'pvs' | 'round' | 'limits'>> = {},
   ) {
     this.shard = new Shard({
       sim: serverWorld,
@@ -849,6 +886,7 @@ class Party {
       now: () => this.now,
       random: new SeededRandom(0xfade),
       visibility: this.visibility,
+      ...extra,
     });
   }
 
@@ -874,6 +912,8 @@ class Party {
       closedByServer: false,
       owed: new Map(),
       checks: 0,
+      selfAt: new Map(),
+      selfChecks: 0,
       connection: undefined as never,
       socket: undefined as never,
       client: undefined as never,
@@ -939,6 +979,14 @@ class Party {
       [...peer.client.getTeamMarkers().keys()].sort((a, b) => a - b),
       `${peer.uid} Marker nach Snapshot ${tick}`,
     ).toEqual(owed.team);
+    const self = peer.selfAt.get(tick);
+    if (self && peer.client.self) {
+      peer.selfChecks++;
+      expect(
+        comparableSelf(peer.client.self),
+        `${peer.uid} eigener Zustand nach Snapshot ${tick}`,
+      ).toEqual(comparableSelf(self));
+    }
   }
 
   run(durationMs: number, onFrame?: () => void): void {
@@ -952,6 +1000,8 @@ class Party {
       }
       while (this.now >= this.nextTickAt) {
         this.shard.tick();
+        // Wie server.ts nach jedem Tick (seit M4): Buchungen weitergeben, Ergebnisse in Schritt 0.
+        this.shard.pumpLedger();
         this.nextTickAt += TICK_MS;
         const tick = this.shard.currentTick;
         for (const peer of this.peers) {
@@ -963,6 +1013,11 @@ class Party {
             team: view.team.map((member) => member.slot).sort((a, b) => a - b),
           });
           peer.owed.delete(tick - 600);
+          if (this.compareSelf) {
+            this.selfWriter ??= new SnapshotWriter(this.shard.world);
+            peer.selfAt.set(tick, this.selfWriter.selfOf(player));
+            peer.selfAt.delete(tick - 600);
+          }
         }
       }
       for (const peer of this.peers) {
@@ -1117,4 +1172,193 @@ describe('Delta-Stand über eine Leitung (docs/design/M3.md 8.1)', () => {
     expect(party.telemetry.violations()).toHaveLength(0);
     expect(party.telemetry.count('kick')).toBe(0);
   });
+});
+
+/** Blickrichtung: 65536 Einheiten pro Umdrehung (packages/protocol, quantize.ts). */
+const UNITS_PER_RADIAN = 32768 / Math.PI;
+
+/** Standplatz vor der Front eines Delikt-Ziels: 1 m in Blickrichtung. */
+function standOf(def: CrimeTargetDef): { x: number; z: number } {
+  const angle = (def.yaw / 65536) * 2 * Math.PI;
+  return { x: def.position[0] + Math.sin(angle), z: def.position[2] + Math.cos(angle) };
+}
+
+function yawTo(from: Player, x: number, z: number): number {
+  return Math.round(Math.atan2(x - from.state.x, z - from.state.z) * UNITS_PER_RADIAN) & 0xffff;
+}
+
+/** Setzt eine Figur auf dem Server um (der Test spart sich die Wege). */
+function place(player: Player, x: number, z: number): void {
+  player.state = { x, y: 0.05, z, vx: 0, vy: 0, vz: 0, flags: 0 };
+}
+
+describe('Beute und Wiedereinstieg über eine Leitung (docs/design/M4.md 8.3)', () => {
+  const content = chaosContent(LOOP_LEVEL);
+  let serverWorld: SimWorld;
+  const clientWorlds: SimWorld[] = [];
+
+  beforeAll(async () => {
+    serverWorld = await SimWorld.create(LOOP_LEVEL);
+    for (let i = 0; i < 2; i++) clientWorlds.push(await SimWorld.create(LOOP_LEVEL));
+  });
+
+  afterAll(() => {
+    serverWorld.dispose();
+    for (const world of clientWorlds) world.dispose();
+  });
+
+  /** Räuber und Polizist an einem Shard mit 40 Kassen (Zeitraffer-Inhalt), freie Sicht. */
+  function lootParty() {
+    const party = new Party(
+      serverWorld,
+      { delayMs: 40, jitterMs: 25 },
+      { content, pvs: new OpenPvs(LOOP_LEVEL, recordObjectIds(LOOP_LEVEL, content)) },
+    );
+    party.compareSelf = true;
+    const robber = party.join('robber', clientWorlds[0]!, { side: 'crew' });
+    const cop = party.join('cop', clientWorlds[1]!, { side: 'police' });
+    const loot = party.shard.world.system<LootSystem>('loot');
+    const until = (condition: () => boolean, maxMs: number, label: string): void => {
+      for (let waited = 0; waited < maxMs && !condition(); waited += 50) party.run(50);
+      if (!condition()) throw new Error(`${label} nach ${maxMs} ms nicht erreicht`);
+    };
+    const carried = (): number => party.player(robber).comp.loot.items.length;
+
+    /** Bricht Ziel index auf und nimmt count Stücke, wie ein ehrlicher Client. */
+    const rob = (index: number, count: number): void => {
+      const def = content.crimeTargets[index]!;
+      const spot = standOf(def);
+      const player = party.player(robber);
+      place(player, spot.x, spot.z);
+      const face = { ...NEUTRAL, yaw: yawTo(player, def.position[0], def.position[2]) };
+      // Erst loslassen: Eine abgelehnte gehaltene Taste bleibt abgelehnt bis zur neuen Flanke.
+      robber.input = face;
+      party.run(300);
+      robber.input = { ...face, buttons: Button.Interact, target: def.id };
+      until(
+        () => robber.client.getContents(def.id) !== undefined,
+        5000,
+        `Inhalt von Ziel ${index}`,
+      );
+      robber.input = face;
+      const goal = carried() + count;
+      let lastTry = -Infinity;
+      until(
+        () => {
+          if (carried() >= goal) return true;
+          if (party.now - lastTry >= 400) {
+            const slot = (robber.client.getContents(def.id) ?? []).findIndex((item) => item !== 0);
+            if (slot >= 0 && robber.client.take(def.id, slot) !== null) lastTry = party.now;
+          }
+          return false;
+        },
+        15_000,
+        `${count} Stücke aus Ziel ${index}`,
+      );
+    };
+
+    /** Der Polizist stellt die einzige Tasche sicher. Liefert ihre ID. */
+    const seizeBag = (): number => {
+      const bag = [...loot.bagObjects()][0];
+      if (!bag) throw new Error('keine Tasche');
+      const officer = party.player(cop);
+      place(officer, bag.position.x + 1, bag.position.z);
+      const face = { ...NEUTRAL, yaw: yawTo(officer, bag.position.x, bag.position.z) };
+      cop.input = face;
+      party.run(300);
+      // Erst in der Nähe kennt der Client die Tasche: Ohne sie kann er sie nicht als Ziel nennen.
+      expect(cop.client.getObjects().has(bag.id)).toBe(true);
+      cop.input = { ...face, buttons: Button.Interact, target: bag.id };
+      until(() => loot.bagOf(bag.id) === undefined, 8000, 'Tasche sichergestellt');
+      cop.input = face;
+      party.run(1000);
+      return bag.id;
+    };
+
+    party.run(1500);
+    expect(robber.client.status).toBe('playing');
+    expect(cop.client.status).toBe('playing');
+    return { party, robber, cop, loot, until, carried, rob, seizeBag };
+  }
+
+  it('der eigene Zustand gleicht dem Server mit Beute, Tasche, Extraction und nach dem Wiedereinstieg', () => {
+    const { party, robber, cop, loot, until, carried, rob, seizeBag } = lootParty();
+
+    // 1. Beute: drei Stücke. Gewicht, Volumen, Wert und die bekannten Punkte stimmen Tick für Tick.
+    rob(0, 3);
+    party.run(1000);
+    expect(robber.client.self?.carry.items).toBe(3);
+    expect(robber.client.self?.extract.points.length).toBeGreaterThan(0);
+
+    // 2. Ablegen: Die Beute ist weg, beide Clients sehen die Tasche, der Polizist stellt sie sicher.
+    expect(robber.client.dropLoot()).not.toBeNull();
+    until(() => carried() === 0 && [...loot.bagObjects()].length === 1, 3000, 'Tasche am Boden');
+    party.run(500);
+    const bagId = [...loot.bagObjects()][0]!.id;
+    expect(robber.client.self?.carry.items).toBe(0);
+    expect(robber.client.self?.extract.points).toEqual([]);
+    expect(robber.client.getObjects().has(bagId)).toBe(true);
+    seizeBag();
+
+    // 3. Neue Beute und Extraction an der Kreuzung (alle Punkte liegen dort).
+    rob(5, 2);
+    const center = crewCenter(LOOP_LEVEL);
+    place(party.player(robber), center.x + 0.5, center.z + 0.5);
+    robber.input = { ...NEUTRAL };
+    party.run(500);
+    const point = robber.client.self!.extract.points[0]!;
+    expect(robber.client.extract(point.id)).not.toBeNull();
+    until(() => robber.client.self?.extract.phase !== ExtractPhase.None, 3000, 'Extraction läuft');
+    until(
+      () => robber.client.self?.status === PlayerStatus.Extracted,
+      40_000,
+      'Status Extracted beim Client',
+    );
+    expect(party.player(robber).comp.loot.items).toHaveLength(0);
+
+    // 4. Wiedereinstieg nach der Frist: lebt, trägt nichts, kennt keine Punkte mehr.
+    let lastRespawn = -Infinity;
+    until(
+      () => {
+        const self = robber.client.self;
+        if (self?.status === PlayerStatus.Alive) return true;
+        if (self?.statusTicks === 0 && party.now - lastRespawn >= 1000) {
+          robber.client.sendAction(ActionKind.Respawn);
+          lastRespawn = party.now;
+        }
+        return false;
+      },
+      90_000,
+      'Wiedereinstieg',
+    );
+    party.run(2000);
+    const after = party.player(robber);
+    expect(robber.client.self).toMatchObject({ status: PlayerStatus.Alive, health: 100 });
+    expect(robber.client.self?.carry.items).toBe(0);
+    expect(robber.client.self?.extract.points).toEqual([]);
+    // Die Vorhersage hat sich auf die neue Figur eingestellt.
+    expect(robber.client.predictedState).toEqual(after.state);
+
+    // Verglichen wurde wirklich: in fast jedem Snapshot beider Clients.
+    expect(robber.selfChecks).toBeGreaterThan(1500);
+    expect(cop.selfChecks).toBeGreaterThan(1500);
+    expect(party.telemetry.violations()).toHaveLength(0);
+    expect(party.telemetry.count('kick')).toBe(0);
+  }, 120_000);
+
+  it('client-core löscht eine sichergestellte Tasche', () => {
+    const { party, robber, cop, loot, until, carried, rob, seizeBag } = lootParty();
+    rob(0, 1);
+    expect(robber.client.dropLoot()).not.toBeNull();
+    until(() => carried() === 0, 3000, 'Tasche am Boden');
+    party.run(500);
+    const bagId = seizeBag();
+    // Auf dem Server ist sie weg, und interest teilt sie niemandem mehr zu.
+    expect(loot.bagOf(bagId)).toBeUndefined();
+    for (const peer of [robber, cop]) {
+      expect(party.interest.view(party.player(peer)).worldTargets).not.toContain(bagId);
+    }
+    expect(cop.client.getObjects().has(bagId)).toBe(false);
+    expect(robber.client.getObjects().has(bagId)).toBe(false);
+  }, 60_000);
 });

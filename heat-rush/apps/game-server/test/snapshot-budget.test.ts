@@ -74,6 +74,23 @@ function wander(conns: readonly FakeConnection[], tick: number): void {
   });
 }
 
+/**
+ * Wie wander, dazu wechselt jede Figur in jedem Tick Waffe, Zielen und Blickhöhe: So wird jeder
+ * Datensatz größer (Look, Pose), und schon 80 Figuren passen nicht mehr in ein Paket.
+ */
+function restless(conns: readonly FakeConnection[], tick: number): void {
+  conns.forEach((conn, index) => {
+    const odd = (index + tick) % 2 === 1;
+    h.input(conn, {
+      moveZ: 127,
+      yaw: (index * 811 + tick * 600) & 0xffff,
+      pitch: odd ? 3000 : -3000,
+      buttons: Button.Sprint | (odd ? Button.Aim : 0),
+      slot: odd ? 1 : 0,
+    });
+  });
+}
+
 const shot = (shooter: number): ServerEvent => ({
   type: EventType.Shot,
   shooter,
@@ -248,28 +265,30 @@ describe('Budget von 1.000 Byte pro Tick', () => {
   });
 
   it('lässt bei dauerhafter Überlast niemanden verhungern: Jede Figur kommt mindestens jeden zweiten Tick', async () => {
-    h = await createHarness({ visible: () => true, maxPlayers: 128 });
-    const conns = Array.from({ length: 128 }, (_, i) => h.join(`o-${i}`));
+    // Seit M4 höchstens 80 Figuren (die Slots 80 bis 127 gehören den Welt-Zielen). Die
+    // Überlast kommt deshalb aus größeren Datensätzen statt aus mehr Figuren (restless).
+    h = await createHarness({ visible: () => true, maxPlayers: 80 });
+    const conns = Array.from({ length: 80 }, (_, i) => h.join(`o-${i}`));
     const probe = new SnapshotWriter(h.world);
     const interest = h.system<InterestSystem>('interest');
-    const watched = [3, 64, 120].map((index) => new Mirror(conns[index]!));
+    const watched = [3, 40, 76].map((index) => new Mirror(conns[index]!));
     const players = conns.map((conn) => h.playerOf(conn));
     /** Pro Betrachter und Handle: seit wie vielen Ticks der Client einen alten Stand hält. */
     const stale = watched.map(() => new Map<number, number>());
     let worst = 0;
     let largest = 0;
-    h.ticks(8, () => wander(conns, 0));
+    h.ticks(8, () => restless(conns, 0));
     watched.forEach((mirror) => mirror.sync());
     const deferredBefore = h.world.stats.get('snapshot_deferred_total');
     for (let tick = 1; tick <= 60; tick++) {
-      // Zwölf Schüsse pro Tick, die jeder sieht: Die Ereignisse belegen ihre 320 Byte, für 127
+      // Zwölf Schüsse pro Tick, die jeder sieht: Die Ereignisse belegen ihre 320 Byte, für 79
       // bewegte Figuren bleibt zu wenig Platz.
       for (let index = 0; index < 12; index++) {
         const shooter = players[(tick * 12 + index) % players.length]!;
         h.world.emit({ event: shot(shooter.id), to: { kind: 'witnesses', of: [shooter.id] } });
       }
       const before = conns.map((conn) => conn.totalBytes);
-      h.ticks(1, () => wander(conns, tick));
+      h.ticks(1, () => restless(conns, tick));
       conns.forEach((conn, index) => {
         largest = Math.max(largest, conn.totalBytes - before[index]!);
       });

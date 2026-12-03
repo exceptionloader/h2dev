@@ -25,6 +25,7 @@ import {
   rayVsCharacter,
   viewDirection,
   type Vec3,
+  type WeaponDef,
 } from '@heatrush/sim';
 import { afterEach, describe, expect, it } from 'vitest';
 import {
@@ -35,8 +36,12 @@ import {
   type Angles,
   type CombatAttack,
 } from '@heatrush/redteam';
-import { SeededRandom, type LifecycleSystem, type WantedSystem } from '../src/index';
+import { SeededRandom, type LifecycleSystem, type HeatSystem } from '../src/index';
 import { DRAW_TICKS, hitEffect, type CombatSystem } from '../src/systems/combat';
+import { EngagementSystem } from '../src/systems/engagement';
+import { DEFAULT_LIMITS } from '../src/limits';
+import type { Player } from '../src/world/player';
+import type { World } from '../src/world/world';
 import { HISTORY_TICKS, PoseHistory, type Pose } from '../src/systems/history';
 import { createHarness, type FakeConnection, type Harness } from './helpers';
 
@@ -87,7 +92,7 @@ class Arena {
   readonly shots = new MemoryShotSink();
   readonly combat: CombatSystem;
   readonly life: LifecycleSystem;
-  readonly wanted: WantedSystem;
+  readonly wanted: HeatSystem;
   private readonly scripts = new Map<FakeConnection, (frame: number) => Fields>();
   /** Gewählter Slot pro Client, damit fireOnce nicht versehentlich die Waffe wechselt. */
   private readonly slots = new Map<FakeConnection, number>();
@@ -96,12 +101,12 @@ class Arena {
   constructor(readonly h: Harness) {
     this.combat = h.system<CombatSystem>('combat');
     this.life = h.system<LifecycleSystem>('lifecycle');
-    this.wanted = h.system<WantedSystem>('wanted');
+    this.wanted = h.system<HeatSystem>('heat');
     this.combat.setShotSink(this.shots);
   }
 
-  join(uid: string, side: Side, x: number, z: number, yaw = NORTH, slot = 0) {
-    const conn = this.h.join(uid, uid, { side });
+  join(uid: string, side: Side, x: number, z: number, yaw = NORTH, slot = 0, party = 0) {
+    const conn = this.h.join(uid, uid, party === 0 ? { side } : { side, party });
     const player = this.h.player(uid);
     player.state = { x, y: 0.05, z, vx: 0, vy: 0, vz: 0, flags: 0 };
     this.slots.set(conn, slot);
@@ -165,10 +170,16 @@ async function arena(options: Parameters<typeof createHarness>[0] = {}): Promise
 }
 
 /** Schütze bei z = 15 mit Blick nach Norden, Ziel 10 m davor mit Blick zum Schützen. */
-async function duel(shooterSide: Side, targetSide: Side, shooterSlot = 0, distance = 10) {
+async function duel(
+  shooterSide: Side,
+  targetSide: Side,
+  shooterSlot = 0,
+  distance = 10,
+  party = 0,
+) {
   const a = await arena();
-  const shooter = a.join('shooter', shooterSide, 40, 15, NORTH, shooterSlot);
-  const target = a.join('target', targetSide, 40, 15 + distance, SOUTH);
+  const shooter = a.join('shooter', shooterSide, 40, 15, NORTH, shooterSlot, party);
+  const target = a.join('target', targetSide, 40, 15 + distance, SOUTH, 0, party);
   const witness = a.join('witness', 'crew', 30, 15, NORTH);
   a.settle();
   a.life.breakProtection(target.player);
@@ -394,13 +405,15 @@ describe('Treffer und Ereignisse', () => {
     expect(far.a.shots.shots.at(-1)).toMatchObject({ zone: 0, distance: 0 });
   });
 
-  it('beendet den Spawn-Schutz beim Schießen, Geschützte nehmen keinen Schaden', async () => {
+  it('beendet den Spawn-Schutz beim Schießen, aus der Schutzzone wirkt kein Schuss', async () => {
     const a = await arena();
-    const shooter = a.join('s', 'crew', 40, 15);
-    const target = a.join('t', 'police', 40, 25, SOUTH);
+    // Spawn-Schutz gilt seit M4 nur in der Schutzzone der eigenen Seite (GRAYBOX: Crew um 0, 0).
+    const shooter = a.join('s', 'crew', 0, 0);
+    const target = a.join('t', 'police', 0, 10, SOUTH);
     a.settle();
     expect(a.life.isProtected(shooter.player)).toBe(true);
-    expect(a.life.isProtected(target.player)).toBe(true);
+    // Außerhalb der eigenen Zone endet der Schutz von selbst.
+    expect(a.life.isProtected(target.player)).toBe(false);
     a.fireOnce(shooter.conn, aimAt(a.h.sim, shooter.player.state, at(target.player.state, CHEST)));
     expect(a.shots.shots).toHaveLength(1);
     expect(a.shots.shots[0]!.zone).toBe(HitZone.Torso);
@@ -410,11 +423,29 @@ describe('Treffer und Ereignisse', () => {
     expect(shooter.conn.lastSnapshot()!.self.flags & SelfFlag.Protected).toBe(0);
   });
 
+  it('lässt Geschützte in ihrer Schutzzone keinen Schaden nehmen', async () => {
+    const a = await arena();
+    // Polizei-Zone der GRAYBOX um 30, -30. Der Schütze steht außerhalb jeder Zone.
+    const target = a.join('t', 'police', 30, -30, NORTH);
+    const shooter = a.join('s', 'crew', 30, -20, SOUTH);
+    a.settle();
+    expect(a.life.isProtected(target.player)).toBe(true);
+    expect(a.life.isProtected(shooter.player)).toBe(false);
+    a.fireOnce(shooter.conn, aimAt(a.h.sim, shooter.player.state, at(target.player.state, CHEST)));
+    expect(a.shots.shots).toHaveLength(1);
+    expect(a.shots.shots[0]!.zone).toBe(HitZone.Torso);
+    expect(target.player.comp.life.health).toBe(100);
+    expect(eventsOf(shooter.conn, EventType.HitConfirm)).toHaveLength(0);
+    expect(a.life.isProtected(target.player)).toBe(true);
+  });
+
   it('lässt Figuren zwischen Kamera und eigener Figur den Schuss nicht ablenken', async () => {
     const a = await arena();
-    const shooter = a.join('s', 'crew', 40, 15);
+    // Dieselbe Crew: Ein Mitglied der eigenen Crew fängt Kugeln ab, ein fremder Räuber ohne
+    // heiße Ware nicht. So prüft der Test wirklich die Kamera-Regel.
+    const shooter = a.join('s', 'crew', 40, 15, NORTH, 0, 3);
     // Ein Mitspieler steht rechts hinter dem Schützen, genau im Strahl der Schulterkamera.
-    const behind = a.join('b', 'crew', 40.42, 13.9);
+    const behind = a.join('b', 'crew', 40.42, 13.9, NORTH, 0, 3);
     const target = a.join('t', 'police', 40, 25, SOUTH);
     a.settle();
     a.life.breakProtection(target.player);
@@ -495,26 +526,81 @@ describe('Schadensregeln (Prompt Kapitel 6)', () => {
   const rifle = WEAPONS[WeaponId.Rifle];
   const taser = WEAPONS[WeaponId.Taser];
 
+  /**
+   * Die Tabelle aus Kapitel 6 über die echten Einsatzregeln (engagement.mayDamage) und die
+   * Wirkung der Waffe (hitEffect). Welt ohne Schutzzonen, Runde und Extraction.
+   */
+  function effectTable() {
+    const engagement = new EngagementSystem();
+    const world = {
+      tick: 100,
+      level: {},
+      limits: DEFAULT_LIMITS,
+      players: new Map(),
+      findSystem: () => undefined,
+    } as unknown as World;
+    engagement.init(world);
+    let next = 0;
+    const figure = (faction: Faction): Player => {
+      const uid = `u${next++}`;
+      return {
+        uid,
+        faction,
+        party: 0,
+        state: { x: 0, y: 0, z: 0 },
+        comp: {
+          life: { status: PlayerStatus.Alive },
+          engage: {
+            retaliationUntil: new Map(),
+            teamKey: `u${uid}`,
+            heat: 0,
+            shotRecently: false,
+            protected: false,
+            hot: false,
+          },
+        },
+      } as unknown as Player;
+    };
+    return (weapon: WeaponDef, from: Faction, to: Faction, heat: number, shot: boolean) => {
+      const attacker = figure(from);
+      const victim = figure(to);
+      victim.comp.engage.heat = heat;
+      victim.comp.engage.shotRecently = shot;
+      return hitEffect(weapon, engagement.mayDamage(attacker, victim, weapon.id));
+    };
+  }
+
   it('erlaubt nur die Wirkungen aus Kapitel 6', () => {
     const { Crew, Police } = Faction;
-    // Eigene Seite: nie.
+    const effect = effectTable();
+    // Eigene Seite: nie (Räuber unter sich nur gegen heiße Ware oder zur Vergeltung, engagement).
     for (const weapon of Object.values(WEAPONS)) {
       for (const heat of [0, 1, 3, 5]) {
-        expect(hitEffect(weapon, Crew, Crew, heat, true)).toBe('none');
-        expect(hitEffect(weapon, Police, Police, heat, true)).toBe('none');
+        expect(effect(weapon, Crew, Crew, heat, true)).toBe('none');
+        expect(effect(weapon, Police, Police, heat, true)).toBe('none');
       }
     }
     // Räuber gegen Polizei: immer.
-    expect(hitEffect(pistol, Crew, Police, 0, false)).toBe('damage');
+    expect(effect(pistol, Crew, Police, 0, false)).toBe('damage');
     // Polizei: nichts bei Heat 0, Taser ab 1, tödlich ab 3 oder nach eigenem Schuss des Ziels.
     for (const weapon of [pistol, rifle, taser]) {
-      expect(hitEffect(weapon, Police, Crew, 0, true)).toBe('none');
+      expect(effect(weapon, Police, Crew, 0, true)).toBe('none');
     }
-    expect(hitEffect(taser, Police, Crew, 1, false)).toBe('stun');
-    expect(hitEffect(pistol, Police, Crew, 1, false)).toBe('none');
-    expect(hitEffect(rifle, Police, Crew, 2, false)).toBe('none');
-    expect(hitEffect(pistol, Police, Crew, 2, true)).toBe('damage');
-    expect(hitEffect(rifle, Police, Crew, 3, false)).toBe('damage');
+    expect(effect(taser, Police, Crew, 1, false)).toBe('stun');
+    expect(effect(pistol, Police, Crew, 1, false)).toBe('none');
+    expect(effect(rifle, Police, Crew, 2, false)).toBe('none');
+    expect(effect(pistol, Police, Crew, 2, true)).toBe('damage');
+    expect(effect(rifle, Police, Crew, 3, false)).toBe('damage');
+  });
+
+  it('übersetzt jede Regel aus engagement in die Wirkung der Waffe', () => {
+    for (const weapon of Object.values(WEAPONS)) {
+      expect(hitEffect(weapon, 'none')).toBe('none');
+      const full = weapon.stunTicks > 0 ? 'stun' : 'damage';
+      expect(hitEffect(weapon, 'full')).toBe(full);
+      // Nicht tödlich: nur Waffen ohne tödliche Wirkung (Taser).
+      expect(hitEffect(weapon, 'nonlethal')).toBe(weapon.lethal ? 'none' : full);
+    }
   });
 });
 
@@ -896,7 +982,9 @@ describe('Feindliche Kampf-Clients (M2.md 6.4)', () => {
 
   it('macht keinen Schaden an der eigenen Seite', async () => {
     for (const side of ['crew', 'police'] as const) {
-      const { a, shooter, target, aim } = await duel(side, side);
+      // Seit M4 ist die eigene Seite der Räuber die eigene Crew (Party). Ihre Körper fangen die
+      // Kugel ab, Räuber fremder Crews lässt sie durch (engagement.test.ts).
+      const { a, shooter, target, aim } = await duel(side, side, 0, 10, 7);
       a.wanted.setHeat(target.player, 5);
       a.attack(shooter.conn, rapidFire(0), () => aim(HEAD));
       a.run(40);

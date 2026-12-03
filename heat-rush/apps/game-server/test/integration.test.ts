@@ -11,11 +11,13 @@ import { GRAYBOX_LEVEL } from '@heatrush/content';
 import {
   ActionError,
   ActionKind,
+  BAG_ID_BASE,
   Button,
   EntityFlag,
   Faction,
   InputDevice,
   KickReason,
+  M4_OBJECTS_PER_KIND,
   MAX_CLIENT_MESSAGE_BYTES,
   PITCH_LIMIT,
   PROTOCOL_VERSION,
@@ -270,7 +272,10 @@ describe('Ehrlicher Client über echten WebSocket', () => {
     expect(a.client.sendAction(ActionKind.Respawn)).toBeNull();
     await waitUntil(() => a.client.status === 'playing');
     const first = a.client.sendAction(ActionKind.Respawn);
-    const second = a.client.sendAction(ActionKind.Respawn, 7, 9);
+    // Seit Protokoll 4 sendet der Client keine Aktion, deren a und b nicht zur Art passen: Der
+    // Server trennte ihn sonst wegen Protokollfehler.
+    expect(a.client.sendAction(ActionKind.Respawn, 7, 9)).toBeNull();
+    const second = a.client.sendAction(ActionKind.Respawn);
     expect([first, second]).toEqual([1, 2]);
     await waitUntil(() => results.length === 2);
     // Respawn geht nur nach dem Tod. Die Antwort nennt den Grund, und niemand fliegt raus.
@@ -389,10 +394,17 @@ describe('Feindliche Clients über echten WebSocket', () => {
     expect(await raw.waitFor(() => raw.welcome() !== undefined)).toBe(true);
     expect(raw.welcome()!.faction).toBe(Faction.Crew);
     // Ein Cheat-Menü probiert alles durch, was das Protokoll hergibt. Aktionen nur so oft, wie
-    // das Zeitbudget für Aktionen am Stück erlaubt (10), sonst verfallen sie ohne Antwort.
+    // das Zeitbudget für Aktionen am Stück erlaubt (10), sonst verfallen sie ohne Antwort. Seit
+    // Protokoll 4 ist die letzte Taschen-ID die höchste gültige Ziel-ID, und a und b einer
+    // Aktion sind je Art geprüft (Respawn: beide 0).
     for (let i = 0; i < 20; i++) {
-      raw.sendInput({ buttons: 0xff, slot: 3, target: 0xffff, viewDelay: 255 });
-      if (i % 2 === 0) raw.sendAction({ a: Faction.Police, b: 0xffffffff });
+      raw.sendInput({
+        buttons: 0xff,
+        slot: 3,
+        target: BAG_ID_BASE + M4_OBJECTS_PER_KIND - 1,
+        viewDelay: 255,
+      });
+      if (i % 2 === 0) raw.sendAction();
       await sleep(35);
     }
     expect(await raw.waitFor(() => raw.actionResults().length === 10)).toBe(true);

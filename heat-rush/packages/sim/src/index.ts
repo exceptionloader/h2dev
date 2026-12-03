@@ -5,6 +5,7 @@ export * from './hide';
 export * from './hitbox';
 export * from './interact';
 export * from './params';
+export * from './round';
 export * from './trig';
 export * from './vec';
 export * from './weapons';

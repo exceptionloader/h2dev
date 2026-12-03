@@ -14,6 +14,7 @@ import {
   ObjectState,
   PROTOCOL_VERSION,
   PlayerStatus,
+  ROUND_MESSAGE_BYTES,
   SELF_FIELD_MASK,
   SelfField,
   applyEntityRecord,
@@ -795,7 +796,8 @@ describe('Mitschnitt (net/capture.ts)', () => {
       const sent = records.filter(
         (record) => record.kind === CaptureKind.Sent && record.viewer === player.id,
       );
-      const welcomeBytes = 42;
+      // Welcome und seit M4 Round stehen nicht im Mitschnitt (vor dem ersten Interest-Protokoll).
+      const welcomeBytes = 42 + ROUND_MESSAGE_BYTES;
       const sentBytes = sent.reduce(
         (sum, record) => sum + (record.kind === CaptureKind.Sent ? record.bytes.byteLength : 0),
         0,

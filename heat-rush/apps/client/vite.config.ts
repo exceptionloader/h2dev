@@ -49,6 +49,9 @@ const SERVER_PACKAGES = [
   // Werkzeuge des Servers (M3): Bake der Sichtbarkeits-Tabellen und Auswertung der Mitschnitte.
   '@heatrush/pvs-bake',
   '@heatrush/fogcheck',
+  // Ledger (M4): Buchführung, Preise, Formeln und Datenbank-Treiber.
+  '@heatrush/ledger',
+  '@heatrush/pgtest',
 ];
 const SERVER_PATHS = [
   '/apps/game-server/',
@@ -62,6 +65,10 @@ const SERVER_PATHS = [
   '/game-server/data/',
   '/tools/pvs-bake/',
   '/tools/fogcheck/',
+  // M4: Ledger, Warteschlange und der Wegwerf-Server der Tests.
+  '/packages/ledger/',
+  '/game-server/src/ledger/',
+  '/tools/pgtest/',
 ];
 /** Gebackene Sichtbarkeits-Tabellen, egal wo sie liegen. */
 const SERVER_FILES = /\.pvs(\?.*)?$/;

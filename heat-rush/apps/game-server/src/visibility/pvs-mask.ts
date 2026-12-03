@@ -1,5 +1,6 @@
 import type { HideSpotDef, LevelDef } from '@heatrush/content';
 import { VIS_SLOTS, VisFlag, type Pvs, type VisFrame } from './types';
+import { WorldTargetFlag } from './world-targets';
 
 /** Bytes einer Zeile der Vorauswahl: ein Bit pro Ziel-Slot. */
 export const VIS_MASK_ROW_BYTES = VIS_SLOTS / 8;
@@ -51,7 +52,7 @@ export class PvsMask {
     let dirty = false;
     for (let slot = 0; slot < VIS_SLOTS; slot++) {
       const flags = slot < count ? frame.flags[slot]! : 0;
-      const role = flags & (VisFlag.Target | VisFlag.Viewer);
+      const role = flags & (VisFlag.Target | VisFlag.Viewer | WorldTargetFlag.Sky);
       let cell = -1;
       if (role !== 0) {
         let x = frame.x[slot]!;
@@ -90,8 +91,9 @@ export class PvsMask {
           target !== viewer &&
           (roles[target]! & VisFlag.Target) !== 0 &&
           from >= 0 &&
-          cells[target]! >= 0 &&
-          pvs.canSee(from, cells[target]!);
+          // Der Hubschrauber steht über jeder Zelle des PVS: Über ihn entscheiden nur Strahlen.
+          ((roles[target]! & WorldTargetFlag.Sky) !== 0 ||
+            (cells[target]! >= 0 && pvs.canSee(from, cells[target]!)));
         const index = base + (target >> 3);
         const bit = 1 << (target & 7);
         if (possible) bits[index]! |= bit;

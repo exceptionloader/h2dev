@@ -1,32 +1,45 @@
 import {
+  ActionKind,
   EventType,
+  ExtractPhase,
   HidePhase,
   InputDevice,
   LEAD_UNKNOWN,
+  OTHER_ACTIONS_PER_SECOND,
   ObjectKind,
   ObjectState,
   PROTOCOL_VERSION,
   PlayerStatus,
   ProtocolError,
+  RoundPhase,
   StateFlag,
+  TAKE_ACTIONS_PER_SECOND,
   TICK_MS,
   TICK_RATE,
   VIEW_DELAY_UNITS_PER_TICK,
   decodeServerMessage,
   encodeClientMessage,
+  isValidActionParams,
   type ActionCode,
-  type ActionKind,
   type CharacterState,
   type Faction,
   type KickReason,
   type ObjectRecord,
+  type RoundMessage,
   type SelfState,
   type ServerEvent,
   type SnapshotMessage,
   type TeamMarker,
   type WelcomeMessage,
 } from '@heatrush/protocol';
-import { substituteInput, type SimInput, type SimWorld } from '@heatrush/sim';
+import {
+  FULL_SPEED_SCALE,
+  loadSpeedScale,
+  substituteInput,
+  type SimInput,
+  type SimWorld,
+  type StepMods,
+} from '@heatrush/sim';
 import { SnapshotInterpolator, type RemoteEntity } from './interpolation';
 import { SnapshotState } from './snapshot';
 
@@ -69,6 +82,12 @@ export interface PlayerInfo {
 }
 
 export type ClientStatus = 'connecting' | 'authenticating' | 'playing' | 'closed';
+
+/**
+ * Stand der Runde aus der letzten Nachricht Round (seit M4). Der Server schickt sie nach Welcome
+ * und bei jedem Phasenwechsel. crew und police sind nur die Zahl der Figuren je Seite.
+ */
+export type RoundInfo = Omit<RoundMessage, 'type'>;
 
 export type CloseCause =
   | { kind: 'kicked'; reason: KickReason }
@@ -115,6 +134,8 @@ export interface GameClientOptions {
   onEvent?: (event: ServerEvent, tick: number) => void;
   /** Antwort des Servers auf eine Aktion aus sendAction(). */
   onActionResult?: (requestId: number, code: ActionCode) => void;
+  /** Neue Nachricht Round: nach Welcome und bei jedem Phasenwechsel der Runde. */
+  onRound?: (round: Readonly<RoundInfo>) => void;
   /** Uhr in Millisekunden. Muss dieselbe Zeitbasis sein wie nowMs in update(). Standard: performance.now(). */
   now?: () => number;
 }
@@ -181,6 +202,38 @@ const HARD_RESYNC_SNAPSHOTS = 3;
 export const VIEW_DELAY_UNKNOWN = 3 * VIEW_DELAY_UNITS_PER_TICK;
 const VIEW_DELAY_MAX = 255;
 const REQUEST_ID_MAX = 0xffff;
+/**
+ * Abstand zum Zeitbudget des Servers für Aktionen: Laufzeitschwankungen können zwei Aktionen
+ * beim Server dichter ankommen lassen, als der Client sie geschickt hat. Ein ehrlicher Client
+ * soll nie einen Verstoß rate_limit auslösen.
+ */
+const ACTION_BUDGET_MARGIN = 1.25;
+
+/** Zeitbudget für Aktionen nach der Uhr des Clients (Gegenstück zum Budget im Shard). */
+class ActionPacer {
+  private tokens: number;
+  private lastMs: number | null = null;
+  private readonly perMs: number;
+
+  constructor(
+    private readonly capacity: number,
+    perSecond: number,
+  ) {
+    this.tokens = capacity;
+    this.perMs = perSecond / 1000 / ACTION_BUDGET_MARGIN;
+  }
+
+  tryTake(nowMs: number): boolean {
+    if (this.lastMs !== null) {
+      const elapsed = Math.max(0, nowMs - this.lastMs);
+      this.tokens = Math.min(this.capacity, this.tokens + elapsed * this.perMs);
+    }
+    this.lastMs = nowMs;
+    if (this.tokens < 1) return false;
+    this.tokens -= 1;
+    return true;
+  }
+}
 
 function statesMatch(a: CharacterState, b: CharacterState): boolean {
   return (
@@ -221,7 +274,14 @@ export class GameClient {
   private closeCause: CloseCause | null = null;
   private welcome: WelcomeMessage | null = null;
   private selfState: SelfState | null = null;
+  private roundState: RoundInfo | null = null;
   private lastRequestId = 0;
+  // Ein Platz weniger als der Server erlaubt, damit Schwankungen nie über sein Budget führen.
+  private readonly takePacer = new ActionPacer(
+    Math.max(1, TAKE_ACTIONS_PER_SECOND - 1),
+    TAKE_ACTIONS_PER_SECOND,
+  );
+  private readonly otherPacer = new ActionPacer(1, OTHER_ACTIONS_PER_SECOND);
 
   /** Tick-Nummer der letzten erzeugten Eingabe. */
   private clientTick = 0;
@@ -327,6 +387,20 @@ export class GameClient {
     return this.closeCause;
   }
 
+  /** Stand der Runde aus der letzten Nachricht Round. null, bis die erste angekommen ist. */
+  get round(): Readonly<RoundInfo> | null {
+    return this.roundState;
+  }
+
+  /**
+   * Ticks bis zum Ende der Runde, gemessen am letzten Snapshot. null ohne Round. Die Uhr im HUD
+   * rechnet damit, nie mit der eigenen Systemzeit.
+   */
+  get roundTicksLeft(): number | null {
+    if (this.roundState === null) return null;
+    return Math.max(0, this.roundState.endTick - this.stats.lastSnapshotTick);
+  }
+
   /** Vorhergesagter Zustand der eigenen Figur nach dem letzten lokalen Tick. */
   get predictedState(): Readonly<CharacterState> {
     return this.predicted;
@@ -386,16 +460,56 @@ export class GameClient {
   }
 
   /**
-   * Schickt einen Wunsch außerhalb der Eingabe-Frames (z. B. Wiedereinstieg). Liefert die
-   * requestId, unter der onActionResult die Antwort meldet, oder null, wenn gerade keine
-   * Verbindung zum Spiel besteht. Ob die Aktion wirkt, entscheidet allein der Server.
+   * Schickt einen Wunsch außerhalb der Eingabe-Frames (Wiedereinstieg, seit M4 Nehmen, Ablegen,
+   * Extraction, Kleidungswechsel). Liefert die requestId, unter der onActionResult die Antwort
+   * meldet, oder null, wenn nichts gesendet wurde: keine Verbindung zum Spiel, a und b passen
+   * nicht zur Art (der Server trennte sonst wegen Protokollfehler) oder das Zeitbudget der Art
+   * ist gerade erschöpft (später erneut versuchen). Ob die Aktion wirkt, entscheidet allein der
+   * Server.
    */
   sendAction(kind: ActionKind, a = 0, b = 0): number | null {
     if (this.currentStatus !== 'playing') return null;
+    if (!isValidActionParams(kind, a, b)) return null;
+    const pacer = this.pacerFor(kind);
+    if (pacer && !pacer.tryTake(this.now())) return null;
     this.lastRequestId = this.lastRequestId >= REQUEST_ID_MAX ? 1 : this.lastRequestId + 1;
     const requestId = this.lastRequestId;
     this.socket.send(encodeClientMessage({ type: 'action', requestId, kind, a, b }));
     return requestId;
+  }
+
+  /** Ein Stück aus einem offenen Behälter oder Delikt-Ziel nehmen (Platz 0 bis 11). */
+  take(objectId: number, slot: number): number | null {
+    return this.sendAction(ActionKind.Take, objectId, slot);
+  }
+
+  /** Die ganze getragene Beute als Tasche ablegen. */
+  dropLoot(): number | null {
+    return this.sendAction(ActionKind.DropLoot);
+  }
+
+  /** Extraction an dem Punkt beginnen, in dessen Zone die Figur steht (1 bis 6). */
+  extract(point: number): number | null {
+    return this.sendAction(ActionKind.Extract, point);
+  }
+
+  /** Kleidung wechseln (nur Crew, Outfit 0 bis 31). */
+  changeOutfit(outfit: number): number | null {
+    return this.sendAction(ActionKind.ChangeOutfit, outfit);
+  }
+
+  /** Zeitbudget der Art: Take eigenes, die übrigen Arten aus M4 ein gemeinsames, Respawn keins. */
+  private pacerFor(kind: ActionKind): ActionPacer | null {
+    switch (kind) {
+      case ActionKind.Respawn:
+        return null;
+      case ActionKind.Take:
+        return this.takePacer;
+      case ActionKind.DropLoot:
+      case ActionKind.Extract:
+      case ActionKind.ChangeOutfit:
+        return this.otherPacer;
+    }
   }
 
   private finish(cause: CloseCause): void {
@@ -472,6 +586,10 @@ export class GameClient {
           this.options.onActionResult?.(message.requestId, message.code);
         }
         break;
+      case 'round':
+        if (this.currentStatus !== 'playing') break;
+        this.handleRound(message);
+        break;
     }
   }
 
@@ -504,6 +622,29 @@ export class GameClient {
     this.leadBarrierTick = this.clientTick + 1;
     this.lastSnapshotAtMs = nowMs;
     this.setStatus('playing');
+  }
+
+  private handleRound(message: RoundMessage): void {
+    const wasStopped = this.roundStopped();
+    this.roundState = {
+      phase: message.phase,
+      endTick: message.endTick,
+      joinOpen: message.joinOpen,
+      crew: message.crew,
+      police: message.police,
+    };
+    // Steht ab jetzt alles still, waren die offenen Ticks mit Bewegung vorhergesagt.
+    if (wasStopped !== this.roundStopped() && this.pending.length > 0) {
+      const confirmed = this.selfState?.state;
+      if (confirmed) this.rebase(this.stats.lastSnapshotTick, confirmed, false);
+    }
+    this.options.onRound?.(this.roundState);
+  }
+
+  /** Runde beendet oder abgebrochen: Alle Figuren stehen (docs/design/M4.md 4.2). */
+  private roundStopped(): boolean {
+    const phase = this.roundState?.phase;
+    return phase === RoundPhase.Ended || phase === RoundPhase.Aborted;
   }
 
   // -------------------------------------------------------------------------
@@ -632,6 +773,11 @@ export class GameClient {
     const self = this.selfState;
     if (self === null) return false;
     if (self.hidePhase === HidePhase.Hidden) return true;
+    // Seit M4: Steht die Buchung der Extraction aus, ist die Figur unbeweglich. Nach der
+    // Extraction ist sie aus der Welt, und nach dem Ende der Runde steht alles.
+    if (self.extract.phase === ExtractPhase.Booking) return true;
+    if (self.status === PlayerStatus.Extracted) return true;
+    if (this.roundStopped()) return true;
     if (self.status === PlayerStatus.Alive) return false;
     const state = self.state;
     return (
@@ -641,7 +787,21 @@ export class GameClient {
 
   /** Ein Tick der eigenen Figur, wie der Server ihn rechnet. */
   private predict(state: CharacterState, input: SimInput): CharacterState {
-    return this.frozen() ? state : this.world.step(state, this.effectiveInput(input));
+    if (this.frozen()) return state;
+    const mods = this.stepMods();
+    return mods
+      ? this.world.step(state, this.effectiveInput(input), mods)
+      : this.world.step(state, this.effectiveInput(input));
+  }
+
+  /**
+   * Abwandlungen der Bewegung aus dem eigenen Zustand (seit M4): Getragene Beute macht langsamer
+   * (loadSpeedScale aus packages/sim, dieselbe Rechnung wie im Server). null: volle Geschwindigkeit.
+   */
+  private stepMods(): StepMods | null {
+    const weight = this.selfState?.carry.weight ?? 0;
+    const speedScale = loadSpeedScale(weight);
+    return speedScale === FULL_SPEED_SCALE ? null : { speedScale };
   }
 
   /** Simuliert einen Tick der eigenen Figur und merkt ihn für den späteren Abgleich. */
@@ -759,6 +919,7 @@ export class GameClient {
 
     const wasAlive = this.selfState === null || this.selfState.status === PlayerStatus.Alive;
     const wasFrozen = this.frozen();
+    const wasScale = this.stepMods()?.speedScale ?? FULL_SPEED_SCALE;
     // Jeder Snapshot ist ein Delta gegen den Stand, den dieser Client hält (snapshot.ts). Passt
     // er nicht dazu, wirft apply(), und die Verbindung endet: Der Stand wäre kaputt.
     const changes = this.snapshots.apply(snapshot);
@@ -789,15 +950,16 @@ export class GameClient {
     this.stats.pendingInputs = this.pending.length;
 
     const hideChanged = wasFrozen !== this.frozen();
+    const scaleChanged = wasScale !== (this.stepMods()?.speedScale ?? FULL_SPEED_SCALE);
     if (!(expected && statesMatch(expected, self.state))) {
       // Nimmt der Server die Figur aus der Welt oder stellt er sie wieder hinein (Versteck,
       // Zelle, Tod), versetzt er sie: Das ist kein Fehler der Vorhersage.
       this.rebase(snapshot.tick, self.state, expected !== null && !hideChanged);
-    } else if ((wasAlive !== isAlive || hideChanged) && this.pending.length > 0) {
-      // Der Status hat gewechselt, oder die Figur ist jetzt aus der Welt genommen (oder wieder da):
-      // Die offenen Ticks wurden mit der falschen Annahme vorhergesagt (mit Tasten statt ohne,
-      // mit Bewegung statt ohne, oder umgekehrt). Das ist keine Korrektur der Bewegung, der
-      // bestätigte Tick stimmte ja.
+    } else if ((wasAlive !== isAlive || hideChanged || scaleChanged) && this.pending.length > 0) {
+      // Der Status hat gewechselt, die Figur ist jetzt aus der Welt genommen (oder wieder da),
+      // oder die Last hat sich geändert: Die offenen Ticks wurden mit der falschen Annahme
+      // vorhergesagt (mit Tasten statt ohne, mit Bewegung statt ohne, mit anderem Tempo). Das ist
+      // keine Korrektur der Bewegung, der bestätigte Tick stimmte ja.
       this.rebase(snapshot.tick, self.state, false);
     }
     this.steer(snapshot, nowMs);

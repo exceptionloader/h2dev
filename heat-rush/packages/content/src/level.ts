@@ -98,6 +98,15 @@ export interface ZoneDef {
   halfExtents: Vec3;
 }
 
+/**
+ * Schutzzone an den Spawns einer Seite (seit M4, Prompt Kapitel 6): Wer darin steht, macht
+ * keinen Schaden. Den Spawn-Schutz gibt es nur hier, mit Heat 0 und ohne Beute. Die Lage ist
+ * nicht geheim: Jeder sieht die Spawns ohnehin beim Einstieg.
+ */
+export interface SafeZoneDef extends ZoneDef {
+  side: Side;
+}
+
 export interface LevelDef {
   id: number;
   name: string;
@@ -118,6 +127,8 @@ export interface LevelDef {
   hideSpots?: readonly HideSpotDef[];
   /** Beleuchtete Bereiche: Wer nachts hier steht, ist so weit zu sehen wie am Tag. */
   lightZones?: readonly ZoneDef[];
+  /** Seit M4: Schutzzonen an den Spawns. Ohne Angabe: keine. */
+  safeZones?: readonly SafeZoneDef[];
 }
 
 export const IDENTITY_QUAT: Quat = [0, 0, 0, 1];

@@ -7,6 +7,7 @@ import config, {
   DEFAULT_DEV_HOST,
   devServerFsAllow,
   devServerHost,
+  isServerCode,
 } from '../vite.config';
 
 const ROOT = fileURLToPath(new URL('../../..', import.meta.url));
@@ -90,5 +91,33 @@ describe('Dev-Server: freigegebene Ordner', () => {
       expect(allowed(allow, join(ROOT, file)), file).toBe(false);
     }
     expect(allowed(allow, ROOT)).toBe(false);
+  });
+});
+
+describe('Build: serverseitiger Code (seit M4 auch das Ledger)', () => {
+  it('bricht bei Ledger, Warteschlange und Test-Datenbank ab, auch über relative Pfade', () => {
+    for (const id of [
+      '@heatrush/ledger',
+      '@heatrush/ledger/testing',
+      '@heatrush/pgtest',
+      '/repo/packages/ledger/src/index.ts',
+      'C:\\repo\\packages\\ledger\\src\\pg.ts',
+      '/repo/apps/game-server/src/ledger/queue.ts',
+      '/repo/apps/game-server/src/content/loop.server.ts',
+      '/repo/tools/pgtest/src/index.ts',
+    ]) {
+      expect(isServerCode(id), id).toBe(true);
+    }
+  });
+
+  it('lässt die Pakete des Clients durch', () => {
+    for (const id of [
+      '@heatrush/client-core',
+      '@heatrush/protocol',
+      '@heatrush/sim',
+      '/repo/packages/content/src/loop.ts',
+    ]) {
+      expect(isServerCode(id), id).toBe(false);
+    }
   });
 });

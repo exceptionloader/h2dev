@@ -467,6 +467,11 @@ export const ACTION_ERROR_KEYS: Readonly<Record<ActionError, TextKey>> = Object.
   [ActionError.Unsupported]: 'combat.errorUnsupported',
   [ActionError.InvalidState]: 'combat.errorInvalidState',
   [ActionError.TooEarly]: 'combat.errorTooEarly',
+  // Seit M4: Der Server nennt bewusst keinen Grund (docs/design/M4.md 2.2), der Text auch nicht.
+  [ActionError.Denied]: 'interact.denied',
+  [ActionError.Busy]: 'interact.busy',
+  [ActionError.Full]: 'interact.full',
+  [ActionError.Unavailable]: 'interact.unavailable',
 });
 
 export function actionErrorKey(code: ActionCode): TextKey | null {

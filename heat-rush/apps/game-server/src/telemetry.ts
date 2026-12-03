@@ -2,6 +2,9 @@
  * Telemetrie-Ereignisse des Shards. In M1 gehen sie als JSON-Zeilen nach stdout.
  * Ab M7 schreibt eine weitere Senke dieselben Ereignisse nach ClickHouse.
  */
+import type { ShardOpKind } from '@heatrush/ledger';
+import type { HeatCause } from './systems/api';
+
 export type ViolationKind =
   | 'malformed'
   | 'text_frame'
@@ -52,6 +55,15 @@ export const STAT_NAMES = [
   /** Ziel, das dem Client nie übertragen wurde, und Ziel, das gerade erst entfernt wurde. */
   'target_unknown',
   'target_stale',
+  /** Seit M4: Wiederholungen und Konflikte im Ledger (docs/design/M4.md 4.1). Konflikt soll 0 sein. */
+  'ledger_retry_total',
+  'ledger_conflict_total',
+  /** Längste Wartezeit einer offenen Buchung seit der letzten Zeile (Höchstwert, nicht Summe). */
+  'ledger_pending_max_ms',
+  /** Welt-Ziele ohne freien Platz im Sichtbarkeits-Frame: Für eine Tasche gilt dann PVS bis 30 m. */
+  'world_target_overflow_total',
+  /** Treffer unter Polizisten (ohne Schaden, docs/design/M4.md 4.9). */
+  'friendly_fire',
 ] as const;
 export type StatName = (typeof STAT_NAMES)[number];
 
@@ -66,6 +78,12 @@ export class StatCounters {
   add(name: StatName, amount = 1): void {
     const index = STAT_INDEX.get(name);
     if (index !== undefined) this.values[index]! += amount;
+  }
+
+  /** Für Höchstwerte (z. B. ledger_pending_max_ms): behält den größeren Wert bis zum Abholen. */
+  max(name: StatName, value: number): void {
+    const index = STAT_INDEX.get(name);
+    if (index !== undefined && value > this.values[index]!) this.values[index] = value;
   }
 
   get(name: StatName): number {
@@ -83,6 +101,13 @@ export class StatCounters {
     return out;
   }
 }
+
+/** Ende eines Beute-Laufs (loot_run): Was mit der getragenen Beute geschah. */
+export type LootRunEnd =
+  'extracted' | 'seized' | 'knockout' | 'dropped' | 'disconnect' | 'roundOver' | 'voided';
+
+/** Ausgang eines Einsatzes (incident) für die Paar-Statistik (8.10a). */
+export type IncidentEnd = 'arrest' | 'knockout' | 'extracted' | 'lost' | 'roundOver';
 
 /** Kennzahlen der Sichtbarkeitsberechnung seit dem letzten Abholen (siehe visibility/types.ts). */
 export interface VisStatsRow {
@@ -150,7 +175,100 @@ export type TelemetryEvent =
       vis: VisStatsRow;
     }
   | { type: 'tick_slow'; tick: number; durationMs: number }
-  | { type: 'tick_skip'; tick: number; behindMs: number };
+  | { type: 'tick_skip'; tick: number; behindMs: number }
+  // --- Seit M4 (docs/design/M4.md 4.12). Nur im Server, nie an Clients. ---
+  /**
+   * Eine Zeile pro Buchung mit Ergebnis: Art, Konto, Wert, Gegenkonto. account ist die Konto-ID
+   * im Ledger (0: keins, z. B. closeRound), counter das Gegenkonto (System-Konto oder Konto-ID).
+   */
+  | {
+      type: 'econ';
+      tick: number;
+      opSeq: number;
+      op: ShardOpKind;
+      account: number;
+      value: number;
+      counter: string;
+      ok: boolean;
+    }
+  /**
+   * Ein Beute-Lauf vom ersten Stück bis zum Ende (Messgröße aus Kapitel 6). damage: Schaden, den
+   * der Träger in den letzten 10 Sekunden vor dem Ende genommen hat (Signal aus 8.6).
+   */
+  | {
+      type: 'loot_run';
+      tick: number;
+      uid: string;
+      startTick: number;
+      items: number;
+      value: number;
+      end: LootRunEnd;
+      damage: number;
+    }
+  /** Ein Einsatz endet: Zugeteilte (Konten), Dauer und Ausgang (Paar-Statistik, 8.10a). */
+  | {
+      type: 'incident';
+      tick: number;
+      incident: number;
+      crime: number;
+      suspects: string[];
+      assigned: string[];
+      ticks: number;
+      end: IncidentEnd;
+    }
+  /** Heat hat sich geändert, mit Ursache ('decay', 'clear', 'outfit' oder eine HeatCause). */
+  | {
+      type: 'heat_change';
+      tick: number;
+      uid: string;
+      from: number;
+      to: number;
+      cause: HeatCause | 'decay' | 'clear' | 'outfit' | 'floor';
+    }
+  /** Eine Tasche entsteht: von wem, mit wie viel, warum. */
+  | {
+      type: 'bag_drop';
+      tick: number;
+      uid: string;
+      bag: number;
+      items: number;
+      value: number;
+      cause: 'knockout' | 'drop' | 'disconnect' | 'lateCommit';
+    }
+  /** Eine Tasche wird aufgehoben oder sichergestellt: von wem (Geber) an wen (Nehmer). */
+  | {
+      type: 'bag_pickup';
+      tick: number;
+      uid: string;
+      from: string;
+      bag: number;
+      items: number;
+      value: number;
+      seized: boolean;
+    }
+  /** Eine Prämie (docs/design/M4.md 4.10): Paar, Heat, Wert, Anspruch und Kürzung. */
+  | {
+      type: 'payout';
+      tick: number;
+      cop: string;
+      suspect: string;
+      kind: 'arrest' | 'surrender' | 'knockout' | 'seize';
+      heat: number;
+      value: number;
+      eligible: boolean;
+      flags: number;
+    }
+  /** Eine Buchung wird mit demselben Schlüssel wiederholt (Zeitüberschreitung, Verbindung weg). */
+  | {
+      type: 'ledger_retry';
+      tick: number;
+      opSeq: number;
+      op: ShardOpKind;
+      attempt: number;
+      error: string;
+    }
+  /** Derselbe Schlüssel mit anderem Inhalt (key_reuse) oder ein unerwarteter Zustand. Alarm. */
+  | { type: 'ledger_conflict'; tick: number; opSeq: number; op: ShardOpKind; detail: string };
 
 export interface TelemetrySink {
   emit(event: TelemetryEvent): void;

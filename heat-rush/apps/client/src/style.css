@@ -217,7 +217,7 @@ body {
 }
 
 .hud-protected {
-  top: calc(var(--safe-top) + 0.6rem);
+  top: calc(var(--safe-top) + 5.4rem);
   left: 50%;
   display: flex;
   align-items: center;
@@ -869,14 +869,16 @@ body.touch .combat-feed {
 
 /* Inhalt eines selbst geöffneten Containers. Reine Anzeige, nimmt keine Eingaben an. */
 .container-list {
-  position: absolute;
+  position: fixed;
+  z-index: 16;
+  text-shadow: 0 1px 2px rgb(0 0 0 / 70%);
   top: 28%;
   right: calc(var(--safe-right) + 1rem);
   box-sizing: border-box;
   min-width: 11rem;
   max-width: min(18rem, 40vw);
   max-height: 46vh;
-  overflow: hidden;
+  overflow-y: auto;
   padding: 0.5rem 0.8rem;
   border-radius: 6px;
   background: var(--glass);
@@ -898,7 +900,45 @@ body.touch .combat-feed {
 
 .container-items {
   margin: 0;
-  padding: 0 0 0 1.1rem;
+  padding: 0;
+  list-style: none;
+}
+
+/* Jede Zeile mindestens 44 px hoch: auch mit dem Finger sicher zu treffen (6a). */
+.container-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+  min-height: 44px;
+  border-bottom: 1px solid rgb(255 255 255 / 12%);
+}
+
+.container-row.taken .container-name {
+  opacity: 0.6;
+  text-decoration: line-through;
+}
+
+.container-take {
+  min-width: 44px;
+  min-height: 44px;
+  padding: 0 0.8rem;
+  border: 1px solid #d9482b;
+  border-radius: 4px;
+  background: #d9482b;
+  color: inherit;
+  font: inherit;
+  font-weight: 700;
+  cursor: pointer;
+  pointer-events: auto;
+  touch-action: none;
+}
+
+/* Wunsch unterwegs: gestrichelter Rand statt nur einer anderen Farbe. */
+.container-take.pending {
+  border-style: dashed;
+  border-color: #fff;
+  background: #232830;
 }
 
 .container-empty {
@@ -1214,7 +1254,8 @@ body.touch #debug {
   margin-top: 0.5rem;
 }
 
-.panel .side-button {
+.panel .side-button,
+.menu .side-button {
   display: flex;
   flex-direction: column;
   align-items: center;
@@ -1230,7 +1271,9 @@ body.touch #debug {
 }
 
 .panel .side-button:hover,
-.panel .side-button:focus-visible {
+.panel .side-button:focus-visible,
+.menu .side-button:hover,
+.menu .side-button:focus-visible {
   background: #2e3540;
   outline: 3px solid #fff;
   outline-offset: 2px;
@@ -1381,4 +1424,482 @@ body.touch #debug {
 
 .settings-reset {
   margin-top: 0.75rem;
+}
+
+/* ---------------------------------------------------------------- Crime-Loop (M4) */
+
+.loop-hud,
+.loop-marks {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+}
+
+.loop-clock,
+.loop-score,
+.loop-carry,
+.loop-extract,
+.loop-key-hint,
+.loop-incident,
+.loop-notice {
+  position: absolute;
+  padding: 0.4rem 0.7rem;
+  border-radius: 6px;
+  background: var(--glass);
+}
+
+.loop-clock {
+  top: calc(var(--safe-top) + 0.6rem);
+  left: 50%;
+  display: flex;
+  align-items: center;
+  gap: 0.4rem;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+  transform: translateX(-50%);
+}
+
+.loop-hud .icon {
+  width: 1.1rem;
+  height: 1.1rem;
+}
+
+/* Schlussphase: Balken über die ganze Breite mit Symbol und Text. */
+.loop-banner {
+  position: absolute;
+  top: calc(var(--safe-top) + 2.9rem);
+  right: 0;
+  left: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 0.5rem;
+  padding: 0.35rem calc(var(--safe-right) + 1rem) 0.35rem calc(var(--safe-left) + 1rem);
+  background: rgb(150 24 16 / 85%);
+  font-weight: 700;
+  text-align: center;
+}
+
+.loop-banner[data-kind='ended'] {
+  background: rgb(30 36 46 / 90%);
+}
+
+#hud:has(.loop-banner:not([hidden])) .combat-feed {
+  top: calc(var(--safe-top) + 5.6rem);
+}
+
+/* Punktetafel (Tab): eigenes Team mit Namen, Gegenseite nur als Zahl. */
+.loop-score {
+  top: 24%;
+  left: 50%;
+  min-width: 16rem;
+  padding: 0.8rem 1.2rem;
+  transform: translateX(-50%);
+}
+
+.loop-score h2 {
+  margin: 0 0 0.4rem;
+  font-size: 1rem;
+}
+
+.loop-score ul {
+  margin: 0 0 0.5rem;
+  padding: 0 0 0 1.1rem;
+}
+
+.loop-score-counts {
+  margin: 0;
+  font-variant-numeric: tabular-nums;
+}
+
+.loop-notices {
+  position: absolute;
+  top: 34%;
+  left: calc(var(--safe-left) + 1rem);
+  display: flex;
+  flex-direction: column;
+  gap: 0.4rem;
+  max-width: min(20rem, 36vw);
+}
+
+.loop-notice {
+  position: static;
+  border-left: 4px solid #fff;
+  font-size: 0.85rem;
+}
+
+.loop-notice p {
+  margin: 0;
+}
+
+.loop-notice p + p {
+  font-weight: 700;
+}
+
+/* Ton der Meldung: Randform und Farbe, der Text sagt das Gleiche. */
+.loop-notice-good {
+  border-left: 4px solid #4ade80;
+}
+
+.loop-notice-bad {
+  border-left: 4px double #f87171;
+}
+
+/* Beute: Stückzahl, Gewicht, Wert, dazu Symbole für heiß, gesperrt und schwer. */
+.loop-carry {
+  bottom: calc(var(--safe-bottom) + 7rem);
+  left: calc(var(--safe-left) + 1rem);
+  font-size: 0.85rem;
+}
+
+.loop-carry.hot {
+  border: 2px solid #f97316;
+}
+
+.loop-carry-head,
+.loop-flag,
+.loop-extract-head {
+  display: flex;
+  align-items: center;
+  gap: 0.35rem;
+}
+
+.loop-carry-head {
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+}
+
+.loop-carry-flags {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.2rem 0.6rem;
+}
+
+.loop-key-hint {
+  position: static;
+  display: flex;
+  align-items: center;
+  gap: 0.4rem;
+  margin-top: 0.3rem;
+  padding: 0;
+  background: none;
+}
+
+.loop-extract-hint {
+  position: absolute;
+  top: calc(50% + 7.6rem);
+  left: 50%;
+  margin: 0;
+  padding: 0.3rem 0.7rem;
+  background: var(--glass);
+  transform: translateX(-50%);
+}
+
+.loop-extract {
+  top: calc(50% + 7.6rem);
+  left: 50%;
+  width: min(22rem, 60vw);
+  transform: translateX(-50%);
+}
+
+.loop-extract-bar {
+  height: 0.5rem;
+  margin-top: 0.35rem;
+  overflow: hidden;
+  border: 1px solid rgb(255 255 255 / 60%);
+  border-radius: 3px;
+}
+
+.loop-extract-fill {
+  width: 0;
+  height: 100%;
+  background: #4ade80;
+}
+
+/* Buchung läuft: gestreifter Balken, damit der Unterschied nicht nur am Text hängt. */
+.loop-extract[data-phase='booking'] .loop-extract-fill {
+  width: 100% !important;
+  background: repeating-linear-gradient(45deg, #4ade80 0 8px, #166534 8px 16px);
+}
+
+/* Einsatz-Karte der Polizei. */
+.loop-incident {
+  top: calc(var(--safe-top) + 3.2rem);
+  left: calc(var(--safe-left) + 1rem);
+  max-width: min(20rem, 40vw);
+  font-size: 0.82rem;
+}
+
+.loop-incident.ended {
+  opacity: 0.7;
+}
+
+.loop-incident-line {
+  display: flex;
+  align-items: center;
+  gap: 0.35rem;
+  margin: 0.1rem 0;
+}
+
+.loop-mark {
+  position: absolute;
+  display: flex;
+  align-items: center;
+  gap: 0.3rem;
+  padding: 0.2rem 0.45rem;
+  border: 1px solid #4ade80;
+  border-radius: 4px;
+  background: var(--glass);
+  font-size: 0.72rem;
+  line-height: 1.15;
+  transform: translate(-50%, -50%);
+}
+
+/* Touch: Knöpfe für Ablegen und Extraction, nur wenn sie etwas tun können. Eigene Ebene über
+   der Touch-Bedienung, sonst fängt deren Fläche das Tippen ab. */
+.loop-actions {
+  position: fixed;
+  bottom: calc(var(--safe-bottom) + 1rem);
+  left: 50%;
+  z-index: 16;
+  display: flex;
+  gap: 0.8rem;
+  transform: translateX(-50%);
+  pointer-events: none;
+}
+
+.loop-button {
+  display: flex;
+  align-items: center;
+  gap: 0.4rem;
+  min-width: 44px;
+  min-height: 48px;
+  padding: 0 1rem;
+  border: 2px solid rgb(255 255 255 / 70%);
+  border-radius: 24px;
+  background: rgb(10 12 16 / 70%);
+  color: #fff;
+  font: inherit;
+  font-weight: 700;
+  pointer-events: auto;
+  touch-action: none;
+}
+
+.loop-button .icon {
+  width: 1.3rem;
+  height: 1.3rem;
+}
+
+.loop-start-extract {
+  border-color: #4ade80;
+}
+
+body.touch .loop-notices {
+  top: calc(var(--safe-top) + 7.6rem);
+  left: 50%;
+  transform: translateX(-50%);
+}
+
+body.touch .loop-carry {
+  bottom: auto;
+  top: calc(var(--safe-top) + 6.6rem);
+  left: calc(var(--safe-left) + 0.6rem);
+}
+
+body.touch .loop-incident {
+  top: calc(var(--safe-top) + 6.6rem);
+  left: calc(var(--safe-left) + 0.6rem);
+}
+
+.hud-heat-icon {
+  width: 1.1rem;
+  height: 1.1rem;
+}
+
+/* ---------------------------------------------------------------- Menü zwischen den Einsätzen */
+
+.menu {
+  position: fixed;
+  inset: 0;
+  z-index: 19;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  box-sizing: border-box;
+  padding: calc(var(--safe-top) + 0.5rem) calc(var(--safe-right) + 0.5rem)
+    calc(var(--safe-bottom) + 0.5rem) calc(var(--safe-left) + 0.5rem);
+  background: rgb(10 12 16 / 82%);
+}
+
+.menu-panel {
+  display: grid;
+  grid-template-columns: 1fr;
+  gap: 1rem 1.6rem;
+  box-sizing: border-box;
+  width: min(60rem, 100%);
+  max-height: 100%;
+  overflow: auto;
+  padding: 1rem 1.4rem;
+  border-radius: 8px;
+  background: #1a1e25;
+}
+
+/* Querformat: zwei Spalten (links Konto und Einstieg, rechts Hehler und Laden). */
+@media (orientation: landscape) and (min-width: 36rem) {
+  .menu-panel {
+    grid-template-columns: 1fr 1fr;
+  }
+}
+
+.menu-column {
+  display: flex;
+  flex-direction: column;
+  gap: 0.6rem;
+  min-width: 0;
+}
+
+.menu-title,
+.menu-section h2 {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  margin: 0;
+}
+
+.menu-title {
+  font-size: 1.5rem;
+  letter-spacing: 0.08em;
+}
+
+.menu-section h2 {
+  font-size: 1.1rem;
+}
+
+.menu .icon {
+  width: 1.4rem;
+  height: 1.4rem;
+}
+
+.menu .side-button .icon {
+  width: 3.2rem;
+  height: 3.2rem;
+}
+
+.menu .side-button {
+  width: 11rem;
+  min-height: 8rem;
+  color: inherit;
+  font: inherit;
+  cursor: pointer;
+}
+
+.menu .side-crew {
+  color: var(--crew);
+}
+
+.menu .side-police {
+  color: var(--police);
+}
+
+.menu-name {
+  margin: 0;
+  font-size: 1.15rem;
+  font-weight: 700;
+  overflow-wrap: anywhere;
+}
+
+.menu-line,
+.menu-info {
+  margin: 0;
+  font-variant-numeric: tabular-nums;
+}
+
+.menu-info {
+  font-size: 0.85rem;
+  opacity: 0.85;
+}
+
+.menu-error {
+  padding-left: 0.5rem;
+  border-left: 4px double #f87171;
+}
+
+.menu-city {
+  margin: 0;
+  padding: 0.5rem 0.7rem;
+  border: 2px dashed #f59e0b;
+  border-radius: 6px;
+}
+
+.menu-play-title {
+  margin: 0.4rem 0 0;
+  font-size: 1.1rem;
+}
+
+.menu-list {
+  margin: 0;
+  padding: 0;
+  max-height: 34vh;
+  overflow: auto;
+  list-style: none;
+}
+
+/* Zeilen mindestens 44 px hoch: per Touch sicher zu treffen. */
+.menu-row,
+.menu-row label {
+  display: flex;
+  align-items: center;
+  gap: 0.6rem;
+  min-height: 44px;
+}
+
+.menu-row {
+  border-bottom: 1px solid rgb(255 255 255 / 10%);
+}
+
+.menu-row label {
+  flex: 1;
+  cursor: pointer;
+}
+
+.menu-row input[type='checkbox'] {
+  width: 1.3rem;
+  height: 1.3rem;
+  margin: 0;
+}
+
+.menu-row-name {
+  flex: 1;
+}
+
+.menu-row-price {
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.menu-action,
+.menu-buy {
+  min-width: 44px;
+  min-height: 44px;
+  padding: 0 1rem;
+  border: 1px solid #d9482b;
+  border-radius: 4px;
+  background: #d9482b;
+  color: inherit;
+  font: inherit;
+  font-weight: 700;
+  cursor: pointer;
+}
+
+.menu-action:disabled,
+.menu-buy:disabled {
+  border-color: #5a6472;
+  background: #232830;
+  cursor: default;
+  opacity: 0.7;
+}
+
+.menu.in-city .menu-fence,
+.menu.in-city .menu-shop {
+  opacity: 0.75;
 }
