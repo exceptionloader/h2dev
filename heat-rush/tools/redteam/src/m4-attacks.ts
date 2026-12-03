@@ -144,12 +144,18 @@ export class LootVacuum {
 export class HeatOracle {
   readonly heat: { tick: number; heat: number }[] = [];
   readonly bytes = new Map<number, number>();
+  /** Seit M5: Ticks, in denen Self.Seat ein anderes Fahrzeug oder keins nannte. */
+  readonly seatChanges: number[] = [];
+  private lastSeat = -1;
 
   constructor(readonly client: FogClient) {
     const previous = client.onSnapshot;
     client.onSnapshot = (snapshot) => {
       previous?.(snapshot);
       this.heat.push({ tick: snapshot.tick, heat: client.self.heat });
+      const seat = client.self.seat.vehicle;
+      if (this.lastSeat !== -1 && seat !== this.lastSeat) this.seatChanges.push(snapshot.tick);
+      this.lastSeat = seat;
     };
   }
 
@@ -168,6 +174,16 @@ export class HeatOracle {
     let gap = Infinity;
     for (let i = 1; i < changes.length; i++) gap = Math.min(gap, changes[i]! - changes[i - 1]!);
     return gap;
+  }
+
+  /**
+   * Seit M5 (Abschnitt 7 "Heat im Fahrzeug"): Änderungen der Stufe, die höchstens window Ticks
+   * nach einem Fahrzeugwechsel kamen. Ein Wechsel als Orakel bräuchte genau diese Antwort.
+   */
+  changesAfterSeat(window: number): number[] {
+    return this.changes().filter((tick) =>
+      this.seatChanges.some((seat) => tick >= seat && tick - seat <= window),
+    );
   }
 }
 

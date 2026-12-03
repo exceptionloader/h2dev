@@ -14,7 +14,9 @@
  */
 import { performance } from 'node:perf_hooks';
 import { parentPort, workerData } from 'node:worker_threads';
-import { SimWorld } from '@heatrush/sim';
+import type { BoxDef } from '@heatrush/content';
+import type { SimWorld } from '@heatrush/sim';
+import { loadLevelWorld } from '../world/tiles';
 import { VisibilityPass } from './pass';
 import { importPvs } from './pvs';
 import { PvsMask, VIS_MASK_BYTES } from './pvs-mask';
@@ -32,9 +34,19 @@ const WARM_UP_FIGURES = 16;
  * die späteren (der Code ist noch nicht übersetzt): Ohne Aufwärmen liefe er in die Abbruchzeit,
  * und die ersten Spieler sähen sich einige Ticks zu spät. Das Ergebnis wird verworfen.
  */
-function warmUp(sim: SimWorld, data: VisibilityWorkerData, pvs: Pvs | null): void {
+function warmUp(
+  sim: SimWorld,
+  data: VisibilityWorkerData,
+  pvs: Pvs | null,
+  tileBoxes: readonly BoxDef[] | null,
+): void {
   // Kein Abbruch, keine Verdecker schalten: Die Welt bleibt, wie sie ist.
-  const pass = new VisibilityPass({ sim, fog: data.fog, ownsWorld: false });
+  const pass = new VisibilityPass({
+    sim,
+    fog: data.fog,
+    ownsWorld: false,
+    ...(tileBoxes ? { tileBoxes } : {}),
+  });
   const mask = pvs ? new PvsMask(pvs, data.level) : null;
   const open = new Uint8Array(VIS_MASK_BYTES).fill(0xff);
   const frame = createVisFrame();
@@ -67,18 +79,23 @@ async function main(): Promise<void> {
   const data = workerData as VisibilityWorkerData;
   const shared = new SharedFrame(data.frame);
   const results = new SharedResults(data.result);
-  const sim = await SimWorld.create(data.level);
+  // Seit M5 mit Kacheln, wie im Haupt-Thread: Passt das Manifest nicht, endet der Worker, und
+  // der Server startet nicht (WorkerVisibility.ready()).
+  const { sim, tileBoxes } = await loadLevelWorld(data.level, data.tilesDir);
+  // Die Quader der Kacheln gehen an die Beweise ohne Strahl (PassOptions.tileBoxes).
+  const boxes = tileBoxes ? { tileBoxes } : {};
   const pass = new VisibilityPass({
     sim,
     fog: data.fog,
     ownsWorld: true,
     clock: () => performance.now(),
+    ...boxes,
   });
   const pvs = data.pvs ? importPvs(data.pvs, data.level) : null;
   const ownMask = pvs ? new PvsMask(pvs, data.level) : null;
   const sharedMask = new Uint8Array(VIS_MASK_BYTES);
   const frame = createVisFrame();
-  warmUp(sim, data, pvs);
+  warmUp(sim, data, pvs, tileBoxes);
 
   port.postMessage({ type: 'ready' });
 

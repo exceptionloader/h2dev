@@ -1,4 +1,4 @@
-import type { Side } from '@heatrush/content';
+import type { Side, Vec3 as LevelVec3 } from '@heatrush/content';
 import {
   Activity,
   ArrestKind,
@@ -10,7 +10,7 @@ import {
   PlayerStatus,
   TICK_RATE,
 } from '@heatrush/protocol';
-import { headPosition, type Vec3 } from '@heatrush/sim';
+import { headPosition, speedOf, type Vec3 } from '@heatrush/sim';
 import type { Player, PlayerComponents } from '../world/player';
 import type { World } from '../world/world';
 import {
@@ -25,6 +25,8 @@ import {
   type InterestSystem,
   type LootApi,
   type MovementApi,
+  type StreetApi,
+  type VehiclesApi,
 } from './api';
 import { JAIL_TICKS, type LifecycleSystem } from './lifecycle';
 import type { System } from './system';
@@ -46,8 +48,30 @@ export const CUFF_RANGE = 2;
  */
 export const CUFFED_TICKS = TICK_RATE;
 
-/** Seite, an deren Spawn die Zelle liegt (Platzhalter bis zur Wache in M5). */
+/**
+ * Handschellen an einem Insassen nur, solange sein Fahrzeug höchstens so schnell ist (m/s,
+ * docs/design/M5.md 4.10). Aus einem fahrenden Auto zieht niemand einen Verdächtigen.
+ */
+export const CUFF_MAX_VEHICLE_SPEED = 2;
+
+/** Seite, an deren Spawn die Zelle liegt, wenn das Level keine Zellen nennt. */
 const JAIL_SIDE: Side = 'police';
+
+/** Eine Zelle im Zellentrakt: Fußpunkt und Blickrichtung (Protokoll-Einheiten). */
+export interface JailCellDef {
+  position: LevelVec3;
+  yaw: number;
+}
+
+declare module '../content/types' {
+  interface ServerLevelDef {
+    /**
+     * Seit M5: Zellen im Zellentrakt der Wache (Port Solano: PSPD-Hauptquartier). Ohne Angabe
+     * sitzt die Strafe wie in M2 an einem Spawn der Polizei ab.
+     */
+    jailCells?: readonly JailCellDef[];
+  }
+}
 
 /** Handschellen als Interaktion: Dauer und Reichweite gelten über die ganze Zeit. */
 const CUFFS: InteractStart = Object.freeze({
@@ -110,6 +134,8 @@ export class ArrestSystem implements System {
   private movement!: MovementApi;
   private loot: LootApi | undefined;
   private bounty: BountyApi | undefined;
+  private vehicles: VehiclesApi | undefined;
+  private street: StreetApi | undefined;
   private jailSpawns = 0;
   private nextJailSpawn = 0;
 
@@ -123,6 +149,8 @@ export class ArrestSystem implements System {
     this.movement = world.system<MovementApi>('movement');
     this.loot = world.findSystem<LootApi>('loot');
     this.bounty = world.findSystem<BountyApi>('bounty');
+    this.vehicles = world.findSystem<VehiclesApi>('vehicles');
+    this.street = world.findSystem<StreetApi>('street');
     this.interact.register('player', {
       begin: (officer, target) => this.mayCuff(officer, target),
       complete: (officer, target) => this.finishCuffs(officer, target),
@@ -234,6 +262,8 @@ export class ArrestSystem implements System {
     // Gefecht.
     if ((buttons & Button.Fire) !== 0) return false;
     if (player.faction !== Faction.Crew) return false;
+    // Im Fahrzeug gibt es kein Ergeben (docs/design/M5.md 4.2): erst aussteigen.
+    if (player.mount !== null) return false;
     if (this.wanted.heatOf(player) < 1) return false;
     // Ergeben macht unverwundbar: Aus einem Versteck heraus oder beim Verlassen geht das nicht
     // (Prompt 8.4 Regel 1).
@@ -256,6 +286,12 @@ export class ArrestSystem implements System {
     if (officer.faction !== Faction.Police || target.faction !== Faction.Crew) return DENIED_STATE;
     const status = this.life.statusOf(target);
     if (status !== PlayerStatus.Stunned && status !== PlayerStatus.Surrendered) return DENIED_STATE;
+    // Ein betäubter Insasse (docs/design/M5.md 4.10): nur, solange sein Fahrzeug fast steht. Das
+    // gilt in jedem Tick der Handschellen, ein anfahrendes Auto bricht sie ab.
+    if (target.mount !== null) {
+      const vehicle = this.vehicles?.vehicleOf(target);
+      if (!vehicle || speedOf(vehicle.state) > CUFF_MAX_VEHICLE_SPEED) return DENIED_STATE;
+    }
     return CUFFS;
   }
 
@@ -335,6 +371,10 @@ export class ArrestSystem implements System {
         ? 'surrender'
         : 'arrest';
     this.bounty?.onArrest(officer ?? undefined, suspect, claim);
+    // Diebesgut auf Rädern geht in dieselbe Buchung (street, 4.6). Erst danach steigt der
+    // Verhaftete aus: street erkennt ihn so noch auf seinem Sitz.
+    this.street?.onArrest(suspect);
+    if (suspect.mount !== null) this.vehicles?.eject(suspect, 'cuffed');
     this.world.telemetry.emit({
       type: 'arrest',
       tick: this.world.tick,
@@ -345,7 +385,7 @@ export class ArrestSystem implements System {
     });
     this.world.emit({
       event: { type: EventType.Arrested, suspect: suspect.id, kind },
-      to: { kind: 'witnesses', of: [suspect.id] },
+      to: { kind: 'witnesses', of: [{ kind: 'player', id: suspect.id }] },
     });
     // Namen nur an die Beteiligten und ihr Team, ohne Ort.
     this.life.feed(FeedKind.Arrested, officer, suspect);
@@ -359,15 +399,25 @@ export class ArrestSystem implements System {
   }
 
   /**
-   * Platzhalter für die Zelle: die Figur wird am Spawn der Polizei geführt, ist aber nicht Teil
-   * der Welt (movement.detach): nicht treffbar, niemandem übertragen, ohne Wirkung. Nach der
-   * Zellenzeit stellt lifecycle.respawn sie an einen Crew-Spawn.
+   * Die Zelle (docs/design/M5.md 4.10): Die Figur wird in einer Zelle des Levels geführt (ohne
+   * Zellen am Spawn der Polizei), ist aber nicht Teil der Welt (movement.detach): nicht treffbar,
+   * niemandem übertragen, ohne Wirkung. Nach der Zellenzeit stellt lifecycle.respawn sie an einen
+   * Crew-Spawn.
    */
   private moveToJail(player: Player): void {
-    // TODO(HR) M5: echte Zelle in der Polizeiwache statt eines Spawns der Polizei.
-    const n = this.jailSpawns > 0 ? this.nextJailSpawn++ % this.jailSpawns : 0;
-    this.movement.detach(player, this.world.sim.spawnStateFor(JAIL_SIDE, n));
-    player.yaw = this.world.sim.spawnYawFor(JAIL_SIDE, n);
+    const cells = this.world.content.jailCells;
+    if (cells !== undefined && cells.length > 0) {
+      // Zellen der Reihe nach: Zwei Verhaftete teilen sich erst eine, wenn alle belegt sind. Die
+      // Figur bleibt detached, die Gitter sind nur Bild.
+      const cell = cells[this.nextJailSpawn++ % cells.length]!;
+      const [x, y, z] = cell.position;
+      this.movement.detach(player, { x, y, z });
+      player.yaw = cell.yaw & 0xffff;
+    } else {
+      const n = this.jailSpawns > 0 ? this.nextJailSpawn++ % this.jailSpawns : 0;
+      this.movement.detach(player, this.world.sim.spawnStateFor(JAIL_SIDE, n));
+      player.yaw = this.world.sim.spawnYawFor(JAIL_SIDE, n);
+    }
     player.pitch = 0;
     const life = player.comp.life;
     this.world.telemetry.emit({

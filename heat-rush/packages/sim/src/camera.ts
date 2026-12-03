@@ -64,3 +64,39 @@ export function cameraPosition(
   const travel = hit ? Math.min(hit.distance, length) : length;
   return { x: pivotX + ux * travel, y: pivotY + uy * travel, z: pivotZ + uz * travel };
 }
+
+/**
+ * Verfolgerkamera im Fahrzeug (seit M5, Prompt Kapitel 6): back Meter hinter und up Meter über
+ * dem Drehpunkt, der pivotUp über der Fahrzeugmitte liegt. Wie die Schulterkamera rechnet der
+ * Server sie selbst (Blickpunkt b in 4.9) und übernimmt nie eine Position vom Client.
+ */
+export const CHASE = Object.freeze({
+  back: 6,
+  up: 2.5,
+  pivotUp: 1.2,
+  radius: 0.2,
+});
+
+/**
+ * Position der Verfolgerkamera zu einem Fahrzeug. viewYaw ist der Blick aus der Eingabe (ein
+ * Insasse kann sich umsehen), nicht die Richtung des Fahrzeugs. Eine Kugel wird vom Drehpunkt
+ * zur Wunschposition geschoben: Wände schieben die Kamera nach vorn, sie sieht nie durch eine
+ * Wand.
+ *
+ * @param vehiclePos Lage des Fahrzeugs (VehicleState.x, y, z: Bodenpunkt unter der Mitte)
+ */
+export function chaseCameraPosition(world: SimWorld, vehiclePos: Vec3, viewYaw: number): Vec3 {
+  const pivotX = vehiclePos.x;
+  const pivotY = vehiclePos.y + CHASE.pivotUp;
+  const pivotZ = vehiclePos.z;
+  const offsetX = -sinQ16(viewYaw) * CHASE.back;
+  const offsetY = CHASE.up - CHASE.pivotUp;
+  const offsetZ = -cosQ16(viewYaw) * CHASE.back;
+  const length = Math.sqrt(offsetX * offsetX + offsetY * offsetY + offsetZ * offsetZ);
+  const ux = offsetX / length;
+  const uy = offsetY / length;
+  const uz = offsetZ / length;
+  const hit = world.castSphere(pivotX, pivotY, pivotZ, ux, uy, uz, CHASE.radius, length);
+  const travel = hit ? Math.min(hit.distance, length) : length;
+  return { x: pivotX + ux * travel, y: pivotY + uy * travel, z: pivotZ + uz * travel };
+}

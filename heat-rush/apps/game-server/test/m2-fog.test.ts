@@ -5,10 +5,12 @@ import {
   Button,
   EventType,
   FeedKind,
+  HitZone as WireHitZone,
   PlayerStatus,
   ShotImpact,
   SoundKind,
   isHandle,
+  type HitConfirmEvent,
   type InputMessage,
   type ServerEvent,
   type ShotEvent,
@@ -18,10 +20,13 @@ import {
   CAMERA,
   LOADOUTS,
   MAX_WEAPON_RANGE,
+  SEATED,
   VIEW_RANGE,
   WEAPONS,
   WeaponId,
   cameraPosition,
+  seatPosition,
+  type VehicleModelId,
 } from '@heatrush/sim';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
@@ -36,6 +41,8 @@ import {
   type SoundSystem,
   type HeatSystem,
 } from '../src/index';
+import type { VehiclesSystem } from '../src/systems/vehicles';
+import type { Vehicle } from '../src/world/vehicle';
 import { createHarness, type FakeConnection, type Harness, type HarnessOptions } from './helpers';
 
 type Fields = Partial<Omit<InputMessage, 'type' | 'tick'>>;
@@ -551,5 +558,123 @@ describe('Wächter und Zeugen im Zusammenspiel', () => {
     expect(isHandle(h.handleOf(robber.conn, cop.player))).toBe(true);
     const interest = h.system<InterestSystem>('interest');
     expect(interest.view(robber.player).entities.map((entry) => entry.reason)).toEqual(['forced']);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Seit M5: Schüsse und Fahrzeuge (docs/design/M5.md 4.10, 8.3)
+// ---------------------------------------------------------------------------
+
+describe('combat und Fahrzeuge (docs/design/M5.md 4.10)', () => {
+  function vehicles(): VehiclesSystem {
+    return h.system<VehiclesSystem>('vehicles');
+  }
+
+  /** Fahrzeug am Boden mit Fahrtrichtung +z, gehört actor und seinem Team. */
+  function carFor(actor: Actor, model: VehicleModelId, x: number, z: number): Vehicle {
+    const car = vehicles().spawn(model, { x, y: 0, z }, 0, model === 5 ? 'service' : 'owned');
+    if (!car) throw new Error('Kein Fahrzeug');
+    car.owner = actor.player.id;
+    car.team = { faction: actor.player.faction, party: actor.player.party };
+    expect(vehicles().board(actor.player, car, 0)).toBe(true);
+    return car;
+  }
+
+  /** Zielen auf einen Punkt (Fadenkreuz der Server-Kamera), abdrücken, loslassen. */
+  function shootAtPoint(shooter: Actor, point: { x: number; y: number; z: number }): void {
+    const feet = shooter.player.state;
+    let aim = anglesTo({ x: feet.x, y: feet.y + CAMERA.pivotHeight, z: feet.z }, point);
+    for (let i = 0; i < 8; i++) {
+      aim = anglesTo(cameraPosition(h.sim, feet, aim.yaw, aim.pitch, false), point);
+    }
+    run(2, [shooter, aim]);
+    run(1, [shooter, { ...aim, buttons: Button.Fire }]);
+    run(2, [shooter, aim]);
+  }
+
+  it('macht den Schützen nach einem Treffer am Fahrzeug bei den Insassen sichtbar, ein Unbeteiligter hinter Wänden erfährt nichts von ihm', async () => {
+    // Weder der Polizist im Wagen noch der Unbeteiligte sehen den Schützen von selbst.
+    await setup({
+      visible: (viewer, target) => !(target.uid === 's' && ['p', 'o'].includes(viewer.uid)),
+    });
+    const shooter = join('s', 'crew');
+    const cop = join('p', 'police');
+    const observer = join('o', 'crew');
+    place(shooter, -38, -29.8);
+    place(cop, -30, -30);
+    place(observer, -45, -45);
+    const car = carFor(cop, 5, -30, -30);
+    run(6);
+    expect(h.handleOf(cop.conn, shooter.player)).toBe(0);
+    expect(h.handleOf(observer.conn, shooter.player)).toBe(0);
+    const health = cop.player.comp.life.health;
+    const observed = eventsOf(observer).length;
+
+    // Karosserie unter der Fensterkante: Schaden am Wagen, der Insasse bleibt heil.
+    shootAtPoint(shooter, { x: -30 - car.def.half.x, y: 0.7, z: -29.4 });
+    expect(car.health).toBeLessThan(car.def.health);
+    expect(cop.player.comp.life.health).toBe(health);
+    // Wer wirkt, muss sichtbar sein (Prompt 8.4 Regel 1): erzwungen beim Insassen.
+    expect(isHandle(h.handleOf(cop.conn, shooter.player))).toBe(true);
+    const interest = h.system<InterestSystem>('interest');
+    expect(
+      interest.view(cop.player).entities.some((entry) => entry.target === shooter.player),
+    ).toBe(true);
+    // Der Unbeteiligte bekommt weder die Figur noch einen Schuss, Treffer oder Schaden.
+    expect(h.handleOf(observer.conn, shooter.player)).toBe(0);
+    expect(h.seen(observer.conn, shooter.player)).toBeUndefined();
+    const later = eventsOf(observer).slice(observed);
+    const revealing: readonly number[] = [EventType.Shot, EventType.HitConfirm, EventType.Damage];
+    expect(later.filter((event) => revealing.includes(event.type))).toEqual([]);
+  });
+
+  it('schießt niemand mit player.mount: kein Schuss, kein Geräusch, kein Ereignis an andere', async () => {
+    await setup();
+    const robber = join('r', 'crew');
+    const witness = join('w', 'crew');
+    place(robber, -30, -30);
+    place(witness, -36, -30);
+    const car = carFor(robber, 1, -30, -30);
+    run(DRAW_TICKS + 2);
+    expect(robber.player.mount?.vehicle).toBe(car.id);
+    const fired = robber.player.comp.combat.shotsFired;
+    const own = eventsOf(robber).length;
+    const seen = eventsOf(witness).length;
+    run(10, [robber, { buttons: Button.Fire }]);
+    run(10, [robber, (i) => ({ buttons: i % 2 === 0 ? Button.Fire : 0 })]);
+    expect(robber.player.comp.combat.shotsFired).toBe(fired);
+    const shotLike = (event: ServerEvent): boolean =>
+      event.type === EventType.Shot ||
+      (event.type === EventType.Sound &&
+        (event.kind === SoundKind.Shot || event.kind === SoundKind.Taser));
+    expect(eventsOf(robber).slice(own).filter(shotLike)).toEqual([]);
+    expect(eventsOf(witness).slice(seen).filter(shotLike)).toEqual([]);
+  });
+
+  it('trifft Insassen nur durch die Kabine an Kopf oder Rumpf, ein Treffer an der Karosserie endet dort', async () => {
+    await setup();
+    const shooter = join('s', 'crew');
+    const cop = join('p', 'police');
+    place(shooter, -38, -29.8);
+    place(cop, -30, -30);
+    const car = carFor(cop, 5, -30, -30);
+    run(6);
+    const seat = seatPosition(car.state, car.def, 0);
+    const health = cop.player.comp.life.health;
+
+    // Auf Höhe der Hüfte des Sitzenden liegt die Karosserie davor: Die Kugel bleibt dort.
+    shootAtPoint(shooter, { x: seat.x, y: seat.y + 0.2, z: seat.z });
+    expect(cop.player.comp.life.health).toBe(health);
+    expect(car.health).toBeLessThan(car.def.health);
+    const damaged = car.health;
+    const confirms = (): HitConfirmEvent[] => typed<HitConfirmEvent>(shooter, EventType.HitConfirm);
+    expect(confirms().at(-1)?.zone).toBe(WireHitZone.Body);
+
+    // Durch das Seitenfenster auf den Kopf: Der Insasse wird getroffen, der Wagen nicht.
+    run(WEAPONS[WeaponId.Pistol].recoilRecoveryTicks + 2);
+    shootAtPoint(shooter, { x: seat.x, y: seat.y + SEATED.head - 0.1, z: seat.z });
+    expect(cop.player.comp.life.health).toBeLessThan(health);
+    expect(car.health).toBe(damaged);
+    expect([WireHitZone.Head, WireHitZone.Torso]).toContain(confirms().at(-1)?.zone);
   });
 });

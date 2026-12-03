@@ -13,6 +13,7 @@ import {
   isUuid,
   payloadHash,
   qtyOf,
+  vehicleSkus,
   seizeReward,
   TX_KIND,
   validateOp,
@@ -359,6 +360,7 @@ export class MemoryLedger implements LedgerClient, LedgerApi {
         accountId,
         prybar: qtyOf(inv, 'tool.prybar') > 0,
         charges: qtyOf(inv, 'tool.prybar.charge'),
+        vehicles: vehicleSkus(inv),
       },
     };
   }

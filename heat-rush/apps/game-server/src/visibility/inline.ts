@@ -1,7 +1,8 @@
 import { performance } from 'node:perf_hooks';
+import type { BoxDef } from '@heatrush/content';
 import type { SimWorld } from '@heatrush/sim';
 import type { Limits } from '../limits';
-import { VisibilityPass } from './pass';
+import { VisibilityPass, type PassCounters } from './pass';
 import { PvsMask } from './pvs-mask';
 import { StatsWindow } from './stats';
 import {
@@ -27,6 +28,8 @@ export interface InlineVisibilityOptions {
   clock?: () => number;
   /** Nur Tests: false schaltet die Beweise ohne Strahl ab (siehe PassOptions.proofs). */
   proofs?: boolean;
+  /** Seit M5: Quader der Kacheln einer Welt aus Kacheln (siehe PassOptions.tileBoxes). */
+  tileBoxes?: readonly BoxDef[];
 }
 
 const EMPTY_ROW: VisRow = Object.freeze({ tick: -1, state: new Uint8Array(VIS_SLOTS) });
@@ -52,6 +55,7 @@ export class InlineVisibility implements VisibilityBackend, WorldTargetHost {
       ownsWorld: false,
       ...(options.clock ? { clock: options.clock } : {}),
       ...(options.proofs === undefined ? {} : { proofs: options.proofs }),
+      ...(options.tileBoxes === undefined ? {} : { tileBoxes: options.tileBoxes }),
     });
     this.mask = new PvsMask(options.pvs, options.sim.level);
     for (let slot = 0; slot < VIS_SLOTS; slot++) {
@@ -84,6 +88,11 @@ export class InlineVisibility implements VisibilityBackend, WorldTargetHost {
 
   stats(): VisStats {
     return this.window.drain();
+  }
+
+  /** Stand der Zähler seit dem Bau, wie WorkerVisibility.passCounters(). Leert nichts. */
+  passCounters(): Readonly<PassCounters> {
+    return this.pass.counters;
   }
 
   dispose(): void {}

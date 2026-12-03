@@ -4,7 +4,16 @@ import type { CameraDef } from '../content/loop.server';
 import { isLoopContent } from '../content/loop.server';
 import type { Player } from '../world/player';
 import type { World } from '../world/world';
-import type { CamerasApi, DispatchApi, HeatApi, HideSystem, LootApi, MovementApi } from './api';
+import type {
+  CamerasApi,
+  DispatchApi,
+  HeatApi,
+  HideSystem,
+  LootApi,
+  MovementApi,
+  Vehicle,
+  VehiclesApi,
+} from './api';
 import type { LeaveReason, System } from './system';
 
 /** Jede Kamera wird alle so viele Ticks geprüft (2 Hz bei 30 Ticks pro Sekunde). */
@@ -39,11 +48,23 @@ interface CameraRuntime {
   readonly raisedAt: Map<number, number>;
 }
 
-/** Ein Kandidat einer Prüfung mit Abstand (Arbeitsfeld). */
+/**
+ * Ein Kandidat einer Prüfung mit Abstand (Arbeitsfeld): eine Figur zu Fuß oder ein Fahrzeug mit
+ * den Insassen, die für Kameras zählen (seit M5, docs/design/M5.md 4.10).
+ */
 interface Candidate {
-  player: Player;
+  player: Player | null;
+  vehicle: Vehicle | null;
+  riders: Player[];
   distance: number;
   deferred: boolean;
+}
+
+/** Dachmitte eines Fahrzeugs (Arbeitsfeld). */
+interface Point {
+  x: number;
+  y: number;
+  z: number;
 }
 
 /** Was cameras von lifecycle braucht. */
@@ -59,6 +80,9 @@ interface StatusSource {
  * 32-m-Raster von movement, waagerechter Kegel um die Blickrichtung (35°, 25 m), dann ein Strahl
  * zur Brust und bei Bedarf einer zum Kopf. Höchstens cameraRaysPerSecond Strahlen, nahe Spieler
  * zuerst, wer leer ausging, kommt in der nächsten Prüfung derselben Kamera zuerst.
+ *
+ * Seit M5 (docs/design/M5.md 4.10) erfassen Kameras Fahrzeuge: ein Strahl zur Dachmitte, und
+ * ist er frei, gelten alle Insassen als erfasst. Insassen prüft keine Kamera einzeln.
  *
  * Geprüft wird nur, wer für Heat und Einsatz zählt: Crew mit Heat, mit gemeldeter Beute, beim
  * Aufbrechen oder Nehmen oder als Täter eines Einsatzes. Versteckte und Figuren außerhalb der
@@ -76,12 +100,14 @@ export class CamerasSystem implements CamerasApi {
   private loot: LootApi | undefined;
   private hide: HideSystem | undefined;
   private life: StatusSource | undefined;
+  private vehicles: VehiclesApi | undefined;
   /** Strahl-Guthaben in 1/TICK_RATE Strahlen: pro Tick kommen cameraRaysPerSecond dazu. */
   private credit = 0;
   /** Pro Shard-ID: Zahl der Kameras, deren letzte Prüfung die Figur erfasste. */
   private readonly seenBy = new Map<number, number>();
   private readonly candidates: Candidate[] = [];
   private readonly nextSeen: number[] = [];
+  private readonly roof: Point = { x: 0, y: 0, z: 0 };
   /** Strahlen seit dem Start (für Tests und Messungen des Budgets). */
   raysCast = 0;
 
@@ -119,6 +145,7 @@ export class CamerasSystem implements CamerasApi {
     this.loot = world.findSystem<LootApi>('loot');
     this.hide = world.findSystem<HideSystem>('hide');
     this.life = world.findSystem<StatusSource & System>('lifecycle');
+    this.vehicles = world.findSystem<VehiclesApi & System>('vehicles');
     this.credit = this.creditCap();
   }
 
@@ -168,18 +195,29 @@ export class CamerasSystem implements CamerasApi {
     next.length = 0;
     const rayCost = this.world.limits.heat.cameraRaysPerSecond > 0 ? RAY_UNITS : Infinity;
     for (const candidate of candidates) {
-      const player = candidate.player;
       if (this.credit < rayCost) {
         // Budget erschöpft: Der Rest behält das letzte Ergebnis bis zur nächsten Prüfung.
-        camera.deferred.add(player.id);
-        if (previous.includes(player.id)) next.push(player.id);
+        this.defer(camera, candidate, previous, next);
         continue;
       }
+      const vehicle = candidate.vehicle;
+      if (vehicle !== null) {
+        // Ein Strahl zur Dachmitte erfasst das Fahrzeug und damit alle Insassen (4.10).
+        for (const rider of candidate.riders) camera.deferred.delete(rider.id);
+        roofCenter(vehicle, this.roof);
+        if (!this.rayTo(camera, this.roof.x, this.roof.y, this.roof.z)) continue;
+        for (const rider of candidate.riders) {
+          next.push(rider.id);
+          this.captured(camera, rider, tick);
+        }
+        continue;
+      }
+      const player = candidate.player;
+      if (player === null) continue;
       camera.deferred.delete(player.id);
       if (!this.rayFree(camera, player, CHEST_HEIGHT)) {
         if (this.credit < rayCost) {
-          camera.deferred.add(player.id);
-          if (previous.includes(player.id)) next.push(player.id);
+          this.defer(camera, candidate, previous, next);
           continue;
         }
         if (!this.rayFree(camera, player, HEAD_HEIGHT)) continue;
@@ -193,6 +231,21 @@ export class CamerasSystem implements CamerasApi {
     camera.seen = next.slice();
   }
 
+  /** Ohne Strahl: zuerst in der nächsten Prüfung, bis dahin gilt das letzte Ergebnis. */
+  private defer(
+    camera: CameraRuntime,
+    candidate: Candidate,
+    previous: readonly number[],
+    next: number[],
+  ): void {
+    const ids = candidate.vehicle !== null ? candidate.riders : [candidate.player];
+    for (const player of ids) {
+      if (player === null) continue;
+      camera.deferred.add(player.id);
+      if (previous.includes(player.id)) next.push(player.id);
+    }
+  }
+
   /** Kandidaten im Kegel, nach Vorrang (zuletzt leer ausgegangen, dann nah) sortiert. */
   private collect(camera: CameraRuntime): Candidate[] {
     const out = this.candidates;
@@ -201,25 +254,64 @@ export class CamerasSystem implements CamerasApi {
     if (!movement) return out;
     const near = movement.near(camera.x, camera.z, camera.range);
     for (const player of near) {
-      if (!this.watchable(player)) continue;
-      const dx = player.state.x - camera.x;
-      const dz = player.state.z - camera.z;
-      const dy = player.state.y + CHEST_HEIGHT - camera.y;
-      const flat = Math.sqrt(dx * dx + dz * dz);
-      const distance = Math.sqrt(flat * flat + dy * dy);
-      if (distance > camera.range) continue;
-      if (flat >= BELOW_CAMERA && dx * camera.dirX + dz * camera.dirZ < camera.cosHalf * flat) {
-        continue;
+      // Insassen erfasst die Kamera nur über ihr Fahrzeug.
+      if (player.mount !== null || !this.watchable(player)) continue;
+      const distance = this.inCone(
+        camera,
+        player.state.x,
+        player.state.y + CHEST_HEIGHT,
+        player.state.z,
+      );
+      if (distance < 0) continue;
+      out.push({
+        player,
+        vehicle: null,
+        riders: [],
+        distance,
+        deferred: camera.deferred.has(player.id),
+      });
+    }
+    for (const vehicle of this.vehicles?.near(camera.x, camera.z, camera.range) ?? []) {
+      let riders: Player[] | null = null;
+      for (const id of vehicle.seats) {
+        const rider = id === 0 ? undefined : this.world.players.get(id);
+        if (rider === undefined || rider.mount?.vehicle !== vehicle.id) continue;
+        if (!this.watchable(rider)) continue;
+        (riders ??= []).push(rider);
       }
-      out.push({ player, distance, deferred: camera.deferred.has(player.id) });
+      if (riders === null) continue;
+      roofCenter(vehicle, this.roof);
+      const distance = this.inCone(camera, this.roof.x, this.roof.y, this.roof.z);
+      if (distance < 0) continue;
+      out.push({
+        player: null,
+        vehicle,
+        riders,
+        distance,
+        deferred: riders.some((rider) => camera.deferred.has(rider.id)),
+      });
     }
     out.sort(
       (a, b) =>
         Number(b.deferred) - Number(a.deferred) ||
         a.distance - b.distance ||
-        a.player.id - b.player.id,
+        candidateId(a) - candidateId(b),
     );
     return out;
+  }
+
+  /** Abstand zum Punkt, wenn er in Reichweite und im waagerechten Kegel liegt, sonst -1. */
+  private inCone(camera: CameraRuntime, x: number, y: number, z: number): number {
+    const dx = x - camera.x;
+    const dz = z - camera.z;
+    const dy = y - camera.y;
+    const flat = Math.sqrt(dx * dx + dz * dz);
+    const distance = Math.sqrt(flat * flat + dy * dy);
+    if (!(distance <= camera.range)) return -1;
+    if (flat >= BELOW_CAMERA && dx * camera.dirX + dz * camera.dirZ < camera.cosHalf * flat) {
+      return -1;
+    }
+    return distance;
   }
 
   /** Zählt die Figur für Kameras? Nur Crew in der Welt, die für Heat oder Einsatz von Belang ist. */
@@ -248,11 +340,16 @@ export class CamerasSystem implements CamerasApi {
   }
 
   private rayFree(camera: CameraRuntime, player: Player, height: number): boolean {
+    return this.rayTo(camera, player.state.x, player.state.y + height, player.state.z);
+  }
+
+  /** Ein Strahl von der Kamera zum Punkt. Kostet einen Strahl aus dem Guthaben. */
+  private rayTo(camera: CameraRuntime, x: number, y: number, z: number): boolean {
     this.credit -= RAY_UNITS;
     this.raysCast++;
-    const dx = player.state.x - camera.x;
-    const dy = player.state.y + height - camera.y;
-    const dz = player.state.z - camera.z;
+    const dx = x - camera.x;
+    const dy = y - camera.y;
+    const dz = z - camera.z;
     const length = Math.sqrt(dx * dx + dy * dy + dz * dz);
     if (length <= RAY_SLACK) return true;
     return (
@@ -285,4 +382,32 @@ export class CamerasSystem implements CamerasApi {
     }
     this.dispatch?.sighting(player, 'camera');
   }
+}
+
+/** Kleinste Shard-ID eines Kandidaten: feste Reihenfolge bei gleichem Abstand. */
+function candidateId(candidate: Candidate): number {
+  if (candidate.player !== null) return candidate.player.id;
+  let id = Number.MAX_SAFE_INTEGER;
+  for (const rider of candidate.riders) id = Math.min(id, rider.id);
+  return id;
+}
+
+/**
+ * Dachmitte eines Fahrzeugs in Weltkoordinaten: Oberkante der Kabine über ihrer Mitte, gedreht
+ * mit der Lage des Fahrzeugs (v' = v + w·t + q × t mit t = 2·(q × v)). Der Zustand ist der
+ * Bodenpunkt (vehicleObb).
+ */
+function roofCenter(vehicle: Vehicle, out: Point): void {
+  const state = vehicle.state;
+  const cabin = vehicle.def.cabin;
+  const lx = cabin.center.x;
+  const ly = cabin.center.y + cabin.half.y;
+  const lz = cabin.center.z;
+  const { qx, qy, qz, qw } = state;
+  const tx = 2 * (qy * lz - qz * ly);
+  const ty = 2 * (qz * lx - qx * lz);
+  const tz = 2 * (qx * ly - qy * lx);
+  out.x = state.x + lx + qw * tx + (qy * tz - qz * ty);
+  out.y = state.y + ly + qw * ty + (qz * tx - qx * tz);
+  out.z = state.z + lz + qw * tz + (qx * ty - qy * tx);
 }

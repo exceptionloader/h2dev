@@ -24,6 +24,8 @@ import type {
   InteractSystem,
   InterestSystem,
   LootApi,
+  Vehicle,
+  VehiclesApi,
 } from './api';
 import { roundRunning } from './round';
 import type { LeaveReason, System } from './system';
@@ -38,12 +40,22 @@ export const POLICE_HIT_HEAT = 3;
 export const POLICE_KO_HEAT = 4;
 /** Gemeldetes Delikt: Kiosk und Geldautomat mindestens 1, Tankstelle mindestens 2, danach +1 bis 4. */
 export const CRIME_HEAT_CAP = 4;
+/** Rammen eines Polizisten (Kapitel 6): sofort mindestens diese Stufe. */
+export const RAM_HEAT = 1;
+/** Mitfahrer eines Gesuchten haben diese Untergrenze, bis sie aussteigen (Kapitel 6). */
+export const PASSENGER_FLOOR = 1;
+/** Eine Prüfung senkt höchstens um so viele Stufen (Kleidungs- und Fahrzeugwechsel zusammen). */
+export const MAX_DROP_PER_CHECK = 2;
 
 /** Noch nie geschossen. */
 const NEVER = Number.NEGATIVE_INFINITY;
+/** seenVehicle: noch nie beobachtet. */
+const NOT_SEEN = -1;
+/** seenVehicle: zuletzt zu Fuß beobachtet. */
+const ON_FOOT = 0;
 
 /** Ursache einer Änderung für die Telemetrie (nur Server, nie an Clients). */
-type ChangeCause = HeatCause | 'decay' | 'clear' | 'outfit' | 'floor';
+type ChangeCause = HeatCause | 'decay' | 'clear' | 'outfit' | 'floor' | 'vehicleSwap';
 
 export interface HeatState {
   /** Fahndungsstufe 0 bis MAX_HEAT. Polizisten haben immer 0. */
@@ -70,6 +82,17 @@ export interface HeatState {
   changeSeen: boolean;
   /** Die Regel nach einem Verbindungsabbruch (Kapitel 9) hat für diese Trennung gegriffen. */
   disconnectHandled: boolean;
+  /**
+   * Seit M5: Fahrzeug (Vehicle.id) bei der letzten Beobachtung, 0 zu Fuß, -1 noch nie beobachtet.
+   * Grundlage des Fahrzeugwechsels.
+   */
+  seenVehicle: number;
+  /** Tick des letzten Einsteigens, -1 zu Fuß. */
+  seatTick: number;
+  /** Ab diesem Tick darf ein Fahrzeugwechsel wieder eine Stufe mehr senken. */
+  swapReadyTick: number;
+  /** Ab diesem Tick darf ein Zeuge die Stufe wieder heben (Kapitel 6, 7). */
+  witnessReadyTick: number;
 }
 
 declare module '../world/player' {
@@ -115,6 +138,7 @@ export class HeatSystem implements HeatApi {
   private loot: LootApi | undefined;
   private arrest: AutoArrester | undefined;
   private round: System | undefined;
+  private vehicles: VehiclesApi | undefined;
   /** Lebende Polizisten in der Welt, pro Tick einmal gesammelt (Arbeitsfeld, legt nichts an). */
   private readonly cops: Player[] = [];
 
@@ -127,6 +151,7 @@ export class HeatSystem implements HeatApi {
     this.loot = world.findSystem<LootApi>('loot');
     this.arrest = world.findSystem<AutoArrester & System>('arrest');
     this.round = world.findSystem('round');
+    this.vehicles = world.findSystem<VehiclesApi & System>('vehicles');
   }
 
   onJoin(player: Player, resumed: boolean): void {
@@ -141,7 +166,7 @@ export class HeatSystem implements HeatApi {
     }
     player.comp.heat = {
       level: 0,
-      floors: { reportedLoot: 0 },
+      floors: { reportedLoot: 0, reportedVehicle: 0, passenger: 0 },
       nextCheckTick: this.nextCheck(),
       observed: false,
       raised: false,
@@ -152,6 +177,10 @@ export class HeatSystem implements HeatApi {
       changing: false,
       changeSeen: false,
       disconnectHandled: false,
+      seenVehicle: NOT_SEEN,
+      seatTick: -1,
+      swapReadyTick: 0,
+      witnessReadyTick: 0,
     };
   }
 
@@ -307,10 +336,22 @@ export class HeatSystem implements HeatApi {
       case 'policeKo':
         this.lift(player, level >= POLICE_KO_HEAT ? MAX_HEAT : POLICE_KO_HEAT, cause);
         return;
-      case 'witness':
+      case 'witness': {
+        // Kapitel 6, 7: +1, durch Zeugen höchstens bis 2, pro Täter einmal in 900 Ticks.
+        // pedestrians drosselt schon selbst, heat hält die Regel trotzdem allein ein.
+        const ped = this.world.limits.ped;
+        const heat = player.comp.heat;
+        if (level >= ped.witnessMaxHeat || this.world.tick < heat.witnessReadyTick) return;
+        heat.witnessReadyTick = this.world.tick + ped.witnessCooldownTicks;
+        this.lift(player, level + 1, cause);
+        return;
+      }
       case 'passenger':
+        this.lift(player, PASSENGER_FLOOR, cause);
+        return;
       case 'ram':
-        // Ursachen aus M5. Die Schnittstelle kennt sie schon, wirken tun sie noch nicht.
+        // Kapitel 6: Wer einen Polizisten rammt, hat sofort mindestens Heat 1.
+        this.lift(player, RAM_HEAT, cause);
         return;
     }
   }
@@ -337,9 +378,31 @@ export class HeatSystem implements HeatApi {
     }
   }
 
+  /**
+   * Seit M5 (docs/design/M5.md 4.10): Wer mit einem Insassen ab Heat 1 im selben Fahrzeug sitzt,
+   * hat die Untergrenze 1, bis er aussteigt (Kapitel 6). Mitfahrer bekommen sie sofort, auch der
+   * Fahrer eines Gesuchten (Abschnitt 7 „Heat im Fahrzeug“: Heat 0 ist im Auto kein Schutz).
+   *
+   * Die Grenze hält bis zum eigenen Aussteigen: Steigt der Gesuchte aus, behalten die anderen sie.
+   * So wäscht kurzes Aussteigen und Wiedereinsteigen des Gesuchten niemanden rein. Steigt die
+   * Stufe eines Insassen während der Fahrt über 0, gilt die Regel sofort für alle (changed).
+   */
+  onSeat(player: Player, vehicle: Vehicle | null): void {
+    const heat = player.comp.heat;
+    if (vehicle === null) {
+      heat.seatTick = -1;
+      if (heat.floors.passenger !== 0) this.setFloor(player, 'passenger', 0);
+      return;
+    }
+    heat.seatTick = this.world.tick;
+    this.spreadPassengerFloor(vehicle, player);
+  }
+
   markObserved(player: Player): void {
     const heat = player.comp.heat;
     heat.observed = true;
+    // Fahrzeug bei der Beobachtung: Ein späterer Wechsel zählt nur gegen dieses (4.10).
+    heat.seenVehicle = player.mount?.vehicle ?? ON_FOOT;
     if (heat.changing) heat.changeSeen = true;
   }
 
@@ -348,9 +411,12 @@ export class HeatSystem implements HeatApi {
     const from = heat.level;
     heat.level = 0;
     heat.floors.reportedLoot = 0;
+    heat.floors.reportedVehicle = 0;
+    heat.floors.passenger = 0;
     heat.observed = false;
     heat.raised = false;
     heat.disguise = false;
+    heat.seenVehicle = NOT_SEEN;
     if (from !== 0) this.changed(player, from, 'clear');
   }
 
@@ -410,23 +476,53 @@ export class HeatSystem implements HeatApi {
   /**
    * Reguläre Prüfung. Die Stufe sinkt um 1, wenn seit der letzten Prüfung niemand beobachtet hat
    * und sie nicht gestiegen ist, dazu um 1 nach einem unbeobachteten Kleidungswechsel (Prompt
-   * Kapitel 6: "sinkt nur außerhalb der Sicht ... und durch Kleidungswechsel"). Nie unter die
-   * höchste Untergrenze. Danach beginnt ein neues Intervall mit neuem, geheimem Zeitpunkt.
+   * Kapitel 6: "sinkt nur außerhalb der Sicht ... und durch Kleidungswechsel"). Seit M5 auch um 1
+   * mehr nach einem unbeobachteten Fahrzeugwechsel (vehicleSwap). Zusammen höchstens 2, nie unter
+   * die höchste Untergrenze. Danach beginnt ein neues Intervall mit neuem, geheimem Zeitpunkt.
    */
   private check(player: Player, heat: HeatState): void {
-    let drop = !heat.observed && !heat.raised ? 1 : 0;
+    const base = !heat.observed && !heat.raised ? 1 : 0;
+    let drop = base;
     const disguised = heat.disguise;
     if (disguised) drop++;
+    let swapped = false;
+    if (base === 1 && drop < MAX_DROP_PER_CHECK && heat.level > floorOf(heat)) {
+      swapped = this.vehicleSwapped(player, heat);
+      if (swapped) drop++;
+    }
+    drop = Math.min(MAX_DROP_PER_CHECK, drop);
     const floor = floorOf(heat);
     if (drop > 0 && heat.level > floor) {
       const from = heat.level;
       heat.level = Math.max(floor, heat.level - drop);
-      this.changed(player, from, disguised ? 'outfit' : 'decay');
+      if (swapped) {
+        heat.swapReadyTick = this.world.tick + this.world.limits.heat.vehicleSwapCooldownTicks;
+      }
+      // swapped schließt disguised aus (die Kleidung füllt MAX_DROP_PER_CHECK schon allein), also
+      // ist die Ursache eindeutig. Eigene Ursache, damit die Auswertung (4.11) Wechsel zählen kann.
+      this.changed(player, from, swapped ? 'vehicleSwap' : disguised ? 'outfit' : 'decay');
     }
     heat.observed = false;
     heat.raised = false;
     heat.disguise = false;
     heat.nextCheckTick = this.nextCheck();
+  }
+
+  /**
+   * Fahrzeugwechsel (docs/design/M5.md 4.10): Der Spieler sitzt seit mindestens 150 Ticks in einem
+   * anderen Fahrzeug als bei der letzten Beobachtung, und seitdem hat ihn niemand gesehen (sonst
+   * wäre seenVehicle dieses Fahrzeug). Zuletzt zu Fuß oder nie gesehen zählt nicht: Ein Wechsel
+   * braucht ein Fahrzeug, nach dem die Polizei sucht. Einmal in 3.600 Ticks.
+   */
+  private vehicleSwapped(player: Player, heat: HeatState): boolean {
+    const mount = player.mount;
+    if (mount === null || heat.seenVehicle <= ON_FOOT || mount.vehicle === heat.seenVehicle) {
+      return false;
+    }
+    const tick = this.world.tick;
+    const unseen = this.world.limits.heat.vehicleSwapUnseenTicks;
+    if (heat.seatTick < 0 || tick - heat.seatTick < unseen) return false;
+    return tick >= heat.swapReadyTick;
   }
 
   /** Nächster Prüfzeitpunkt: checkTicks ± checkJitterTicks, gewürfelt mit world.random. */
@@ -481,11 +577,37 @@ export class HeatSystem implements HeatApi {
       cause,
     });
     this.dispatch?.onHeat(player, to);
+    // Mitfahrer-Regel während der Fahrt: Wer gesucht wird, gibt die Untergrenze sofort weiter.
+    if (from === 0 && to > 0 && player.mount !== null) {
+      const vehicle = this.vehicles?.vehicleOf(player);
+      if (vehicle !== undefined) this.spreadPassengerFloor(vehicle, player);
+    }
+  }
+
+  /**
+   * Untergrenze 1 für jeden Insassen, der mit einem anderen Insassen ab Heat 1 sitzt. Senkt nie:
+   * Die Grenze fällt erst beim eigenen Aussteigen (onSeat mit null). Endet, weil jede Runde eine
+   * Grenze von 0 auf 1 setzt und es höchstens 4 Sitze gibt.
+   */
+  private spreadPassengerFloor(vehicle: Vehicle, entering: Player): void {
+    // Selten (Einsteigen, Stufe über 0): eine kleine Liste pro Aufruf ist hier kein Problem.
+    const riders: Player[] = [];
+    for (const id of vehicle.seats) {
+      const occupant = id === 0 ? undefined : this.world.players.get(id);
+      if (occupant !== undefined && !riders.includes(occupant)) riders.push(occupant);
+    }
+    if (!riders.includes(entering) && entering.mount !== null) riders.push(entering);
+    for (const occupant of riders) {
+      if (occupant.faction === Faction.Police) continue;
+      if (occupant.comp.heat.floors.passenger >= PASSENGER_FLOOR) continue;
+      const wanted = riders.some((other) => other !== occupant && other.comp.heat.level >= 1);
+      if (wanted) this.setFloor(occupant, 'passenger', PASSENGER_FLOOR);
+    }
   }
 }
 
 function floorOf(heat: HeatState): number {
-  return heat.floors.reportedLoot;
+  return Math.max(heat.floors.reportedLoot, heat.floors.reportedVehicle, heat.floors.passenger);
 }
 
 function clampHeat(level: number): number {

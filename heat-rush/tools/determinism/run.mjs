@@ -11,6 +11,10 @@
  * sagt wenig (gleiche JavaScript-Engine wie Node). Deshalb lassen sich Browser zur Pflicht
  * machen: DETERMINISM_REQUIRE=chromium,firefox,webkit. Startet einer davon nicht, schlägt der
  * Test fehl, statt ihn still zu überspringen (so in der CI).
+ *
+ * Seit M5 läuft auch eine Fahrzeug-Szene mit (sequence.ts), und jede Laufzeit misst danach die
+ * Zeit eines Fahrzeug-Teilschritts. Die Zeit steht nur im Bericht: Ein Budget prüft der Lasttest
+ * der Fahrzeuge im Server, der allein auf der Maschine läuft.
  */
 import { spawnSync } from 'node:child_process';
 import { mkdtempSync, readFileSync, readdirSync, rmSync } from 'node:fs';
@@ -71,11 +75,21 @@ if (node.status !== 0) {
   console.error(node.stderr);
   process.exit(1);
 }
-const reference = JSON.parse(node.stdout);
+const { hashes: reference, timing: nodeTiming } = JSON.parse(node.stdout);
 console.log(`Node ${process.version}: ${reference.length - 1} Hashes, ${reference.at(-1)}`);
+const timings = [`Node ${process.version}: ${formatTiming(nodeTiming)}`];
 if (reference.at(-1) !== 'rejected:0') {
   console.error('Die Simulation musste Bewegungen verwerfen. Das sollte nie passieren.');
   process.exit(1);
+}
+
+/** Zeit pro Teilschritt für den Bericht. */
+function formatTiming(timing) {
+  return (
+    `${timing.microsPerSubstep.toFixed(1)} µs pro Fahrzeug-Teilschritt ` +
+    `(Median aus 3 Durchgängen, bester ${timing.bestMicrosPerSubstep.toFixed(1)} µs, ` +
+    `${timing.substeps} Teilschritte)`
+  );
 }
 
 // --- Bundle für die Browser
@@ -121,6 +135,11 @@ for (const name of BROWSERS) {
     await page.setContent('<!doctype html><title>Determinismus</title>');
     await page.addScriptTag({ content: bundle });
     const hashes = await page.evaluate((count) => window.heatrushDeterminism(count), ticks);
+    const timing = await page.evaluate(
+      (count) => window.heatrushVehicleTiming(count),
+      Math.min(ticks, 3_000),
+    );
+    timings.push(`${name} ${browser.version()}: ${formatTiming(timing)}`);
     compared++;
     const firstDiff = hashes.findIndex((hash, index) => hash !== reference[index]);
     if (firstDiff === -1 && hashes.length === reference.length) {
@@ -136,6 +155,9 @@ for (const name of BROWSERS) {
     await browser.close();
   }
 }
+
+console.log('Zeit pro Teilschritt (Bericht, kein Budget):');
+for (const line of timings) console.log(`  ${line}`);
 
 if (compared === 0) {
   console.error('Kein Browser verfügbar: nichts verglichen.');

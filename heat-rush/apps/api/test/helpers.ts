@@ -20,6 +20,7 @@ export function configFor(overrides: Partial<ApiConfig> = {}): ApiConfig {
     ledger: 'memory',
     databaseUrl: null,
     shardId: null,
+    perfReport: false,
     ...overrides,
   };
 }

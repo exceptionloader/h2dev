@@ -29,7 +29,10 @@ import {
   TICK_RATE,
   WEAPON_SLOTS,
   emptyCarry,
+  emptyDrive,
   emptyExtract,
+  emptyPolice,
+  emptySeat,
   encodeClientMessage,
   isHandle,
   isPoliceOutfit,
@@ -1414,6 +1417,10 @@ describe('Snapshot Version 3', () => {
       carry: emptyCarry(),
       extract: emptyExtract(),
       charges: 0,
+      // Seit M5: zu Fuß, ohne Fahrzeug und ohne Polizei-Anzeige.
+      seat: emptySeat(),
+      drive: emptyDrive(),
+      police: emptyPolice(),
     });
   });
 
@@ -1593,5 +1600,51 @@ describe('Herunterfahren', () => {
     expect(pending.kick()?.reason).toBe(KickReason.Shutdown);
     expect(h.shard.playerCount).toBe(0);
     expect(h.shard.pendingConnections).toBe(0);
+  });
+});
+
+describe('Telemetrie tick_share und npc_shadow (docs/design/M5.md 4.11)', () => {
+  it('drainStats enthält tick_share: Summe und längster Tick je System, dahinter net', () => {
+    const a = h.join('a');
+    // Ein System mit messbarer Arbeit: Die Zeit muss bei genau diesem Namen landen.
+    const cameras = h.world.systems.find((system) => system.name === 'cameras')!;
+    const original = cameras.tick?.bind(cameras);
+    cameras.tick = (tick: number): void => {
+      const until = performance.now() + 0.2;
+      while (performance.now() < until) {
+        // Warten: 0,2 ms je Tick.
+      }
+      original?.(tick);
+    };
+    h.ticks(20, () => h.input(a));
+    const stats = h.shard.drainStats();
+    const share = stats.tickShare;
+    expect(share.ticks).toBe(20);
+    const names = new Set([...h.world.systems.map((system) => system.name), 'net']);
+    for (const [name, row] of Object.entries(share.systems)) {
+      expect(names.has(name)).toBe(true);
+      // Auf µs gerundet: Summe und Höchstwert dürfen je Tick um eine halbe µs abweichen.
+      const rounding = 0.0005 * share.ticks + 0.001;
+      expect(row.maxMs).toBeGreaterThanOrEqual(0);
+      expect(row.sumMs + 0.001).toBeGreaterThanOrEqual(row.maxMs);
+      expect(row.sumMs).toBeLessThanOrEqual(row.maxMs * share.ticks + rounding);
+    }
+    expect(share.systems.cameras!.sumMs).toBeGreaterThanOrEqual(20 * 0.2);
+    expect(share.systems.cameras!.maxMs).toBeGreaterThanOrEqual(0.2);
+    expect(share.systems.movement).toBeDefined();
+    expect(share.systems.net).toBeDefined();
+    // Nur Systemnamen und Zahlen, keine Spieler: Die Zeile ist unabhängig von Konten.
+    expect(JSON.stringify(stats.tickShare)).not.toContain('"a"');
+    // Abholen setzt zurück.
+    const again = h.shard.drainStats().tickShare;
+    expect(again).toEqual({ ticks: 0, systems: {} });
+  });
+
+  it('npc_shadow ohne Port Solano: leere Zeile, keine Ausnahme', () => {
+    h.ticks(5);
+    expect(h.shard.drainStats().npcShadow).toEqual({
+      vehicle: { count: 0, active: 0, ended: 0, ticksSum: 0, ticksMax: 0, rejected: 0 },
+      pedestrian: { count: 0, active: 0, ended: 0, ticksSum: 0, ticksMax: 0, rejected: 0 },
+    });
   });
 });

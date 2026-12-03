@@ -67,6 +67,12 @@ export default tseslint.config(
                 '**/packages/ledger/**',
                 '**/game-server/src/ledger/**',
                 '**/tools/pgtest/**',
+                // M5: Server-Inhalt von Port Solano (Fahrspuren, Fahrpläne, Stellen), Karten-
+                // und Bot-Werkzeuge.
+                '**/*.server',
+                '**/*.server.ts',
+                '**/tools/mapgen/**',
+                '**/tools/bots/**',
                 '**/*.pvs',
                 '**/*.pvs?*',
               ],
@@ -125,6 +131,9 @@ export default tseslint.config(
       'apps/game-server/src/**/*.ts',
       'apps/api/src/**/*.ts',
       'packages/anticheat/src/**/*.ts',
+      // M5: Karte und Kacheln müssen auf jeder Maschine dieselben Bytes ergeben (Manifest-Hash).
+      'packages/content/src/**/*.ts',
+      'tools/mapgen/src/**/*.ts',
     ],
     rules: {
       'no-restricted-properties': ['error', NO_MATH_RANDOM],

@@ -143,8 +143,29 @@ declare global {
       reenter(): void;
       /** Alles im Schließfach auswählen und verkaufen, wie per Klick. */
       sellAll(): Promise<void>;
+      /** Seit M5: Stadt, Fahrzeuge, Qualität und Zählwerk, wie auf dem Bildschirm. */
+      getCity(): CityDebug;
     };
   }
+}
+
+/** Stadt (M5) für automatisierte Tests: nur, was auch auf dem Bildschirm steht. */
+export interface CityDebug {
+  drive: boolean;
+  police: boolean;
+  tile: 'none' | 'loading' | 'failed';
+  reduced: boolean;
+  map: boolean;
+  quality: 'low' | 'medium' | 'high';
+  seated: boolean;
+  vehicles: number;
+  tilesLoaded: number;
+  tileMisses: number;
+  drawCalls: number;
+  triangles: number;
+  fullFigures: number;
+  crowd: number;
+  rainDrops: number;
 }
 
 /** Anzeige der Sinne für automatisierte Tests. Enthält nur, was auch auf dem Bildschirm steht. */
@@ -223,6 +244,9 @@ export function collectStats(client: GameClient | null, fps: number, extra: Stat
           carry: self.carry,
           extract: self.extract,
           charges: self.charges,
+          seat: self.seat,
+          drive: self.drive,
+          police: self.police,
         }
       : null,
     side: sideOf(client?.faction ?? null),

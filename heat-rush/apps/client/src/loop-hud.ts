@@ -359,6 +359,16 @@ export class LoopHud {
         card.seen ? t('dispatch.lastSeen', { seconds: card.seen.seconds }) : t('dispatch.notSeen'),
       ],
     ];
+    // Seit M5: womit der Gesuchte zuletzt gesehen wurde. Modell und Lack als Text und Symbol,
+    // nie nur als Farbe (Kapitel 6a).
+    if (card.vehicle === 'foot') {
+      lines.push(['team', t('dispatch.seenOnFoot')]);
+    } else if (card.vehicle) {
+      lines.push([
+        'car',
+        t('dispatch.seenVehicle', { vehicle: t(card.vehicle.model), paint: t(card.vehicle.paint) }),
+      ]);
+    }
     if (card.extract) {
       lines.push(['extract', t('dispatch.extract', { point: t(card.extract.name) })]);
     }
@@ -383,11 +393,10 @@ export class LoopHud {
     this.incident.classList.toggle('ended', card.ended);
   }
 
-  // TODO(HR) M5: Eine Karte gibt es noch nicht (kommt mit der Stadt). Bis dahin stehen dieselben
-  // Marken nur im Bild und am Bildrand (docs/OFFEN.md).
   /**
    * Marken am Bildrand und im Bild: die bekannten Extraction-Punkte (nur solange Beute getragen
    * wird) und für zugeteilte Polizisten die Orte aus dem Einsatz. Andere Marken gibt es nicht.
+   * Dieselben Marken zeigt seit M5 die Karte auf Tab (map.ts).
    */
   private updateMarks(frame: LoopFrame): void {
     const wanted: { id: number; icon: IconName; name: string; x: number; z: number }[] = [];

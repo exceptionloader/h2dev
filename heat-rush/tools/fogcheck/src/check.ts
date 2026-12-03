@@ -9,7 +9,11 @@
  *     Ereignis gehört zu einem Eintrag im Interest-Protokoll desselben Ticks. Die Bytes werden
  *     dafür mit dem strengen Decoder des Clients gelesen und wie im Client angewendet.
  * (b) Für einen festen Anteil der Einträge mit Grund "potential" bestätigt die unabhängige
- *     Referenz (reference.ts) mögliche Sicht in diesem oder einem der vier Ticks davor.
+ *     Referenz (reference.ts) mögliche Sicht in diesem oder einem der vier Ticks davor. Vorher
+ *     muss das Ziel innerhalb seiner Sichtweite stehen: Seit M5 rechnet die Auswertung sie pro
+ *     Tick und Ziel mit der Funktion des Servers (viewRangeAt) aus Wetter und Tageszeit im
+ *     Mitschnitt (Datensatz Env), den Lichtzonen des Levels und dem Licht, das die Figur mit
+ *     sich trägt (Mündungsfeuer, Scheinwerfer: Bit im Frame).
  * (c) Die Rohbytes eines Clients enthalten keine Position einer Figur, die ihm in diesem Tick
  *     nicht übertragen wurde. Gesucht wird an jeder Byte-Stelle und in jeder Kodierung des
  *     Protokolls. Ein Treffer zählt, wenn er genau auf einem Feld liegt, das eine Position
@@ -24,12 +28,16 @@
  */
 import type { LevelDef } from '@heatrush/content';
 import {
+  CAPTURE_ENV_BYTES,
+  CAPTURE_NPC_BYTES,
   CAPTURE_REASONS,
+  CAPTURE_VEHICLE_BYTES,
   CaptureKind,
   readCapture,
   type CaptureFigure,
   type CaptureFrame,
   type CaptureInterest,
+  type CaptureOthers,
   type CaptureRecord,
   type CaptureSent,
   type InterestReason,
@@ -41,25 +49,30 @@ import {
   ID_SELF,
   ObjectKind,
   ProtocolError,
-  SELF_FIELD_MASK,
   SelfField,
   TEAM_MARKER_BYTES,
+  VehicleField,
   applyEntityRecord,
+  applyVehicleRecord,
   decodeServerMessage,
   entityRecordSize,
+  fullSelfMask,
   eventSize,
   isObjectId,
   isTeamSlot,
   objectRecordSize,
   selfFieldsSize,
+  vehicleRecordSize,
   type EntityState,
   type EventsMessage,
   type ObjectRecord,
   type ServerMessage,
   type SnapshotMessage,
+  type VehicleRecordState,
 } from '@heatrush/protocol';
 import { PositionScanner, type PositionHit, type PositionTarget } from '@heatrush/redteam';
-import { SimWorld } from '@heatrush/sim';
+import { inZone, viewRangeAt, type EnvState } from '@heatrush/sim';
+import { createLevelWorld } from '../../../apps/game-server/src/world/tiles';
 import { ReferenceVisibility, type ReferenceLevel, type ReferenceParams } from './reference';
 
 export type FindingKind = 'a' | 'b' | 'c' | 'invalid' | 'format';
@@ -74,6 +87,13 @@ export interface Finding {
 
 export interface CheckOptions {
   level: LevelDef;
+  /**
+   * Seit M5: Verzeichnis der Kacheln eines gekachelten Levels (Port Solano). Die Referenz für
+   * (b) baut ihre Welt wie der Server mit createLevelWorld (Manifest-Hash, jede Kachel). Ohne
+   * Kacheln sähe sie durch jede Wand: Für ein gekacheltes Level ohne tilesDir wirft
+   * checkCapture, solange (b) an ist.
+   */
+  tilesDir?: string;
   /** Anteil der Einträge mit Grund "potential" für die Referenz. Standard 0.01 (1 %). */
   sampleRate?: number;
   /** Startwert der Stichprobe. */
@@ -81,10 +101,9 @@ export interface CheckOptions {
   /** false: Prüfung (b) auslassen. */
   reference?: boolean;
   /**
-   * Größte Sichtweite des Laufs in Metern (klar: 250).
-   * TODO(HR) M5: Wetter und Tageszeit stehen nicht im Mitschnitt. Sobald sie sich im Lauf
-   * ändern, gehören sie in jeden Frame, und die Referenz rechnet die Sichtweite pro Ziel
-   * (Nacht, Lichtzonen, Mündungsfeuer) selbst.
+   * Sichtweite in Metern für Ticks ohne Umgebung im Mitschnitt (Mitschnitte vor M5 oder ein
+   * Recorder ohne bind). Standard 250 (klar, Tag). Steht ein Datensatz Env im Mitschnitt, gilt
+   * ab dort die Sichtweite des Servers pro Ziel und Tick.
    */
   viewRange?: number;
   referenceParams?: Partial<ReferenceParams>;
@@ -134,6 +153,8 @@ export interface CheckReport {
 
 interface ViewerState {
   entities: Map<number, EntityState>;
+  /** Seit M5: Fahrzeuge (Spielerfahrzeuge und NPC-Fahrzeuge), die der Client hält. */
+  vehicles: Map<number, VehicleRecordState>;
   team: Set<number>;
   objects: Set<number>;
   /** Handle oder Team-Platz -> letzter Tick mit einem Eintrag im Interest-Protokoll. */
@@ -148,6 +169,11 @@ const ALL_REASONS = (): Record<InterestReason, number> => ({
   linger: 0,
   fallback: 0,
   workerDown: 0,
+  own: 0,
+  occupant: 0,
+  plan: 0,
+  real: 0,
+  shadow: 0,
 });
 
 /** Wie viele frühere Ticks die Referenz ansieht (Alter einer Zeile der Sichtbarkeit). */
@@ -176,10 +202,14 @@ function objectPlaceOffset(record: ObjectRecord): number {
     case ObjectKind.CrimeTarget:
     case ObjectKind.Bag:
       return 5;
-    // ID, Art, Zustand, dann gleich die Lage
+    // ID, Art, Zustand, dann gleich die Lage (seit Protokoll 5 auch der Nagelgurt)
     case ObjectKind.Camera:
     case ObjectKind.Helicopter:
+    case ObjectKind.SpikeStrip:
       return 4;
+    // Seit Protokoll 5: ID, Art, Zustand, Art der Garage, dann die Lage
+    case ObjectKind.Garage:
+      return 5;
   }
 }
 
@@ -218,6 +248,14 @@ export function positionFields(message: ServerMessage, byteLength: number): Set<
       }
     }
     if (message.team.length > 0) at += 1 + message.team.length * TEAM_MARKER_BYTES;
+    // Seit Protokoll 5: Fahrzeuge nach dem Team. Handle, Maske, Modell, dann die Lage.
+    if (message.vehicles.length > 0) {
+      at += 1;
+      for (const record of message.vehicles) {
+        if ((record.mask & VehicleField.Full) !== 0) fields.add((at + 4) * 2);
+        at += vehicleRecordSize(record.mask);
+      }
+    }
     return at === byteLength ? fields : null;
   }
   if (message.type === 'events') {
@@ -255,9 +293,19 @@ export function captureRecordLength(bytes: Uint8Array, at: number): number {
     const length = teamAt + 1 + view.getUint8(teamAt) * 3;
     return available < length ? -1 : length;
   }
+  if (kind === CaptureKind.Others) {
+    // Seit M5: Fahrzeuge und NPCs eines Betrachters.
+    const npcsAt = 9 + view.getUint16(7, true) * CAPTURE_VEHICLE_BYTES;
+    if (available < npcsAt + 2) return -1;
+    const length = npcsAt + 2 + view.getUint16(npcsAt, true) * CAPTURE_NPC_BYTES;
+    return available < length ? -1 : length;
+  }
   if (kind === CaptureKind.Sent) {
     const length = 9 + view.getUint16(7, true);
     return available < length ? -1 : length;
+  }
+  if (kind === CaptureKind.Env) {
+    return available < CAPTURE_ENV_BYTES ? -1 : CAPTURE_ENV_BYTES;
   }
   throw new Error(`Unbekannter Datensatz ${kind} im Mitschnitt`);
 }
@@ -297,7 +345,16 @@ export async function checkCapture(
   const maxFindings = options.maxFindings ?? 50;
   const viewRange = options.viewRange ?? 250;
   const useReference = options.reference !== false && sampleRate > 0;
-  const sim = useReference ? await SimWorld.create(options.level) : null;
+  const sim = useReference ? await createLevelWorld(options.level, options.tilesDir) : null;
+  const lightZones = options.level.lightZones ?? [];
+  /** Umgebung des Servers ab dem letzten Datensatz Env, null: keiner bisher. */
+  let env: EnvState | null = null;
+  /** Sichtweite des Ziels in diesem Tick, wie der Server sie rechnet (EnvSystem.viewRange). */
+  const rangeOf = (target: CaptureFigure, tick: number): number => {
+    if (env === null) return viewRange;
+    const lit = target.light || lightZones.some((zone) => inZone(zone, target));
+    return viewRangeAt(env, tick, lit);
+  };
   const reference = sim
     ? new ReferenceVisibility(sim, options.level, options.referenceParams)
     : null;
@@ -339,7 +396,13 @@ export async function checkCapture(
   const viewerOf = (id: number): ViewerState => {
     let state = viewers.get(id);
     if (!state) {
-      state = { entities: new Map(), team: new Set(), objects: new Set(), logged: new Map() };
+      state = {
+        entities: new Map(),
+        vehicles: new Map(),
+        team: new Set(),
+        objects: new Set(),
+        logged: new Map(),
+      };
       viewers.set(id, state);
     }
     return state;
@@ -351,6 +414,8 @@ export async function checkCapture(
 
   let frame: CaptureFrame | null = null;
   let interests = new Map<number, CaptureInterest>();
+  /** Seit M5: Fahrzeuge und NPCs pro Betrachter (fehlt, wenn er keine bekommt). */
+  let others = new Map<number, CaptureOthers>();
   let sents: CaptureSent[] = [];
   let currentTick = -1;
 
@@ -385,6 +450,7 @@ export async function checkCapture(
           );
         }
         if (entry.reason !== 'potential' || !reference) continue;
+        // (Fahrzeuge und NPCs stehen unten, die Referenz kennt nur Figuren.)
         if (hash(tick, interest.viewer, entry.target, seed) / 0x100000000 >= sampleRate) continue;
         const viewer = figures.get(interest.viewer);
         const target = figures.get(entry.target);
@@ -394,12 +460,13 @@ export async function checkCapture(
         }
         report.referenceSampled++;
         const distance = Math.hypot(viewer.x - target.x, viewer.y - target.y, viewer.z - target.z);
-        if (distance > viewRange + 6) {
+        const range = rangeOf(target, tick);
+        if (distance > range + 6) {
           find(
             'b',
             tick,
             interest.viewer,
-            `Figur ${entry.target} übertragen auf ${distance.toFixed(1)} m, Sichtweite ${viewRange} m`,
+            `Figur ${entry.target} übertragen auf ${distance.toFixed(1)} m, Sichtweite ${range.toFixed(1)} m`,
           );
           continue;
         }
@@ -448,6 +515,15 @@ export async function checkCapture(
     scanner.setTargets(targets);
 
     const tickBytes = new Map<number, number>();
+    // Seit M5: Fahrzeuge und NPCs haben Handles wie Figuren, die Referenz prüft sie nicht.
+    for (const other of others.values()) {
+      const state = viewerOf(other.viewer);
+      for (const entry of [...other.vehicles, ...other.npcs]) {
+        report.interestEntries++;
+        report.reasons[entry.reason]++;
+        state.logged.set(entry.handle, tick);
+      }
+    }
     for (const sent of sents) {
       report.packets++;
       report.bytes += sent.bytes.byteLength;
@@ -462,6 +538,11 @@ export async function checkCapture(
       for (const entry of interest.entities) {
         transmitted.add(entry.target);
         handles.add(entry.handle);
+      }
+      const other = others.get(sent.viewer);
+      if (other) {
+        for (const entry of other.vehicles) handles.add(entry.handle);
+        for (const entry of other.npcs) handles.add(entry.handle);
       }
       const slots = new Set<number>();
       for (const member of interest.team) {
@@ -551,6 +632,7 @@ export async function checkCapture(
     options.onTick?.(tick);
     frame = null;
     interests = new Map();
+    others = new Map();
     sents = [];
   };
 
@@ -572,11 +654,13 @@ export async function checkCapture(
     // Der erste Snapshot einer Verbindung trägt alle eigenen Felder und nur volle Datensätze:
     // Nach einem Reconnect beginnt der Stand des Clients leer.
     if (
-      message.selfMask === SELF_FIELD_MASK &&
+      // Seit Protokoll 5 hängt "alle" vom Sitz ab (fullSelfMask).
+      message.selfMask === fullSelfMask(message.self) &&
       message.removed.length === 0 &&
       message.entities.every((record) => (record.mask & EntityField.Full) !== 0)
     ) {
       state.entities.clear();
+      state.vehicles.clear();
       state.team.clear();
       state.objects.clear();
     }
@@ -591,11 +675,13 @@ export async function checkCapture(
         state.objects.delete(handle);
         continue;
       }
-      const held = state.entities.has(handle) || state.team.has(handle);
+      const held =
+        state.entities.has(handle) || state.team.has(handle) || state.vehicles.has(handle);
       if (!held || !state.logged.has(handle)) {
         find('a', tick, viewer, `Removed für ${handle}, das der Client nicht hält`);
       }
       state.entities.delete(handle);
+      state.vehicles.delete(handle);
       state.team.delete(handle);
     }
     for (const record of message.entities) {
@@ -613,6 +699,29 @@ export async function checkCapture(
         find('format', tick, viewer, `Delta ohne Basis für Handle ${record.handle}`);
       }
       state.team.delete(record.handle);
+    }
+    // Seit M5: Fahrzeuge. Ein Sitz nennt nur Insassen, die der Client nach diesem Snapshot hält.
+    for (const record of message.vehicles) {
+      report.records++;
+      if (!handles.has(record.handle)) {
+        find('a', tick, viewer, `Fahrzeug unter Handle ${record.handle} ohne Eintrag`);
+      }
+      try {
+        const next = applyVehicleRecord(state.vehicles.get(record.handle), record);
+        state.vehicles.set(record.handle, next);
+        for (const occupant of next.seats) {
+          if (occupant === 0 || state.entities.has(occupant)) continue;
+          find(
+            'a',
+            tick,
+            viewer,
+            `Fahrzeug ${record.handle} nennt Insassen ${occupant} ohne Datensatz`,
+          );
+        }
+      } catch (error) {
+        if (!(error instanceof ProtocolError)) throw error;
+        find('format', tick, viewer, `Delta ohne Basis für Fahrzeug ${record.handle}`);
+      }
     }
     const objectIds = new Set(interest.objects);
     for (const record of message.objects) {
@@ -632,6 +741,9 @@ export async function checkCapture(
     // Nachbilder: Was der Client nach diesem Snapshot hält, obwohl er es nicht mehr bekommt.
     // Das verrät nichts Neues, wird aber gezählt.
     for (const handle of state.entities.keys()) {
+      if (!handles.has(handle)) report.ghosts++;
+    }
+    for (const handle of state.vehicles.keys()) {
       if (!handles.has(handle)) report.ghosts++;
     }
   };
@@ -665,6 +777,13 @@ export async function checkCapture(
         case EventType.Arrested:
           entity(event.suspect, 'Verdächtiger');
           break;
+        case EventType.Crash:
+          // Seit M5: nur ein Fahrzeug, das der Client hält.
+          report.eventHandles++;
+          if (!handles.has(event.vehicle) || !state.vehicles.has(event.vehicle)) {
+            find('a', tick, viewer, `Aufprall nennt Fahrzeug ${event.vehicle} ohne Eintrag`);
+          }
+          break;
         case EventType.Contents:
           report.eventHandles++;
           if (!interest.objects.includes(event.object) && !state.objects.has(event.object)) {
@@ -685,6 +804,8 @@ export async function checkCapture(
       }
       if (record.kind === CaptureKind.Frame) frame = record;
       else if (record.kind === CaptureKind.Interest) interests.set(record.viewer, record);
+      else if (record.kind === CaptureKind.Others) others.set(record.viewer, record);
+      else if (record.kind === CaptureKind.Env) env = record.env;
       else sents.push(record);
     }
     finishTick();

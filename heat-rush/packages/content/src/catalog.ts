@@ -81,13 +81,18 @@ export const CRIME_TARGET_TYPES: Readonly<Record<number, NameDef>> = Object.free
   3: { nameKey: 'crime.targetAtm' },
 });
 
-/** Arten eines Delikts wie in Incident.crime (1 bis 5). Art 6 (Behälter) gibt es nur im Ledger. */
+/**
+ * Arten eines Delikts wie in Incident.crime (1 bis 5, seit M5 auch 7 Taschendiebstahl und 8
+ * Autodiebstahl). Art 6 (Behälter) gibt es nur im Ledger.
+ */
 export const CRIME_KINDS: Readonly<Record<number, NameDef>> = Object.freeze({
   1: { nameKey: 'crime.kindKiosk' },
   2: { nameKey: 'crime.kindGasStation' },
   3: { nameKey: 'crime.kindAtm' },
   4: { nameKey: 'crime.kindShots' },
   5: { nameKey: 'crime.kindAssault' },
+  7: { nameKey: 'crime.kindPickpocket' },
+  8: { nameKey: 'crime.kindCarTheft' },
 });
 
 export type ExtractionPointId = 1 | 2 | 3 | 4 | 5 | 6;
@@ -105,8 +110,13 @@ export const EXTRACTION_NAMES: Readonly<Record<ExtractionPointId, TextKey>> = Ob
   6: 'extract.pointSewer',
 });
 
-/** Waren im kleinen Laden (M4). Preise und Grenzen nennt nur die API (GET /api/shop). */
+/**
+ * Waren im kleinen Laden (M4, seit M5 die beiden Fahrzeuge für die Garage, gleich VEHICLE_SKUS).
+ * Preise und Grenzen nennt nur die API (GET /api/shop).
+ */
 export const SHOP_SKUS: Readonly<Record<string, NameDef>> = Object.freeze({
   'tool.prybar': { nameKey: 'shop.prybar' },
   'tool.prybar.charge': { nameKey: 'shop.prybarCharge' },
+  'vehicle.compact': { nameKey: 'shop.vehicleCompact' },
+  'vehicle.sedan': { nameKey: 'shop.vehicleSedan' },
 });

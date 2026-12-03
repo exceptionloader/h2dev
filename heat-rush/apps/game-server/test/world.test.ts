@@ -113,6 +113,11 @@ describe('Welt und Systeme', () => {
     expect(h.system('lifecycle')).toBeInstanceOf(LifecycleSystem);
     expect(h.world.systems.map((system) => system.name)).toEqual([
       'movement',
+      // Seit M5: der Bewegungsblock in fester Folge, Kollisionen nach dem Schritt aller Beteiligten.
+      'vehicles',
+      'collisions',
+      'traffic',
+      'pedestrians',
       // Seit M4: round vor allen Spielsystemen, damit sie im selben Tick die neue Phase sehen.
       'round',
       'lifecycle',
@@ -133,6 +138,9 @@ describe('Welt und Systeme', () => {
       'extraction',
       'dispatch',
       'bounty',
+      // Seit M5: Autodiebstahl, Taschendiebstahl und Polizei-Werkzeuge.
+      'street',
+      'ptools',
       'sound',
       'interest',
       'probe',
@@ -257,7 +265,7 @@ describe('Ereignisse (ARCHITECTURE.md 2.4)', () => {
       expect(() => h.world.emit({ event: note(1), veiled: event, to: { kind: 'all' } })).toThrow();
       // An einen Spieler oder an Zeugen ist dasselbe Ereignis erlaubt.
       h.world.emit({ event, to: { kind: 'player', id: 1 } });
-      h.world.emit({ event, to: { kind: 'witnesses', of: [1] } });
+      h.world.emit({ event, to: { kind: 'witnesses', of: [{ kind: 'player', id: 1 }] } });
     }
     expect(h.world.drainEvents()).toHaveLength(leaky.length * 2);
     h.world.emit({ event: note(1), to: { kind: 'all' } });
@@ -276,7 +284,10 @@ describe('Ereignisse (ARCHITECTURE.md 2.4)', () => {
     h.ticks(2, all);
     const playerX = h.player('x');
     const idX = playerX.id;
-    h.world.emit({ event: died(idX), to: { kind: 'witnesses', of: [idX] } });
+    h.world.emit({
+      event: died(idX),
+      to: { kind: 'witnesses', of: [{ kind: 'player', id: idX }] },
+    });
     h.ticks(1, all);
     // Der Zeuge bekommt das Opfer unter seinem eigenen Handle, nie mit der Shard-ID.
     expect(received(seer)).toEqual([died(h.handleOf(seer, playerX))]);
@@ -297,14 +308,33 @@ describe('Ereignisse (ARCHITECTURE.md 2.4)', () => {
       volume: 3,
     };
     const idSeer = h.player('s').id;
-    h.world.emit({ event: died(idX), veiled, to: { kind: 'witnesses', of: [idX, idSeer] } });
+    h.world.emit({
+      event: died(idX),
+      veiled,
+      to: {
+        kind: 'witnesses',
+        of: [
+          { kind: 'player', id: idX },
+          { kind: 'player', id: idSeer },
+        ],
+      },
+    });
     h.ticks(1, all);
     expect(received(blind)).toEqual([veiled]);
     expect(received(seer).at(-1)).toEqual(died(h.handleOf(seer, playerX)));
     // X sieht den Seher und ist damit Zeuge: Die eigene Figur steht als ID_SELF im Ereignis.
     expect(received(x)).toEqual([died(ID_SELF)]);
     // Ohne verhüllte Fassung erfährt der Blinde gar nichts.
-    h.world.emit({ event: died(idX), to: { kind: 'witnesses', of: [idX, idSeer] } });
+    h.world.emit({
+      event: died(idX),
+      to: {
+        kind: 'witnesses',
+        of: [
+          { kind: 'player', id: idX },
+          { kind: 'player', id: idSeer },
+        ],
+      },
+    });
     h.ticks(1, all);
     expect(received(blind)).toEqual([veiled]);
   });
@@ -336,7 +366,7 @@ describe('Ereignisse (ARCHITECTURE.md 2.4)', () => {
       event: shot(10, 2),
       veiled: shot(40, 1),
       needs: [h.player('o').id],
-      to: { kind: 'witnesses', of: [h.player('s').id] },
+      to: { kind: 'witnesses', of: [{ kind: 'player', id: h.player('s').id }] },
     });
     h.ticks(1, all);
     expect(received(seer)).toEqual([{ ...shot(10, 2), shooter: h.handleOf(seer, h.player('s')) }]);
@@ -423,7 +453,10 @@ describe('Ereignisse (ARCHITECTURE.md 2.4)', () => {
     for (let tick = 0; tick < 12; tick++) {
       // Jede Figur schießt: 79 fremde Schuss-Spuren pro Zeuge und Tick, weit über der Grenze.
       for (const player of h.shard.getPlayers()) {
-        h.world.emit({ event: shotFrom(player.id), to: { kind: 'witnesses', of: [player.id] } });
+        h.world.emit({
+          event: shotFrom(player.id),
+          to: { kind: 'witnesses', of: [{ kind: 'player', id: player.id }] },
+        });
       }
       const before = conns.map((conn) => conn.totalBytes);
       h.ticks(1, () => conns.forEach((conn) => h.input(conn)));

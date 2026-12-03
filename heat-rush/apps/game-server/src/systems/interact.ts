@@ -8,7 +8,7 @@ import {
   packActivityLeft,
   type SelfState,
 } from '@heatrush/protocol';
-import { BODY, INTERACT, headPosition, inReach } from '@heatrush/sim';
+import { BODY, INTERACT, headPosition, inReach, type Vec3 } from '@heatrush/sim';
 import type { StatName } from '../telemetry';
 import type { Player, PlayerComponents } from '../world/player';
 import type { World } from '../world/world';
@@ -335,6 +335,9 @@ export class InteractSystem implements InteractApi {
     // Taste ohne Ziel: nichts zu tun. Im Versteck heißt die Taste "verlassen", das erkennt hide.
     if (id === 0) return;
     if (this.hide && this.hide.phaseOf(player) === HidePhase.Hidden) return;
+    // Seit M5: Im Fahrzeug heißt die Taste "aussteigen", das erkennt vehicles. Kein Ziel aus dem
+    // Fahrzeug heraus: keine Tür, kein Container, kein Versteck, keine Figur (docs/design/M5.md 4.10).
+    if (player.mount !== null) return;
     // Erst der eigene Zustand, dann das Ziel: Wer tot ist oder in der Zelle sitzt, bekommt
     // keine Objekte mehr gemeldet. Sein ehrlicher Client hält trotzdem alte Türen und nennt sie
     // beim Druck auf die Taste. Das darf kein Verstoß sein.
@@ -465,7 +468,7 @@ export class InteractSystem implements InteractApi {
    */
   private reaches(player: Player, target: InteractTarget, range: number): boolean {
     const feet = player.state;
-    if (!isPlayerTarget(target)) return inReach(feet, target.position, range);
+    if (!isPlayerTarget(target)) return inReach(feet, this.aimOf(player, target), range);
     const other = target.state;
     const dx = other.x - feet.x;
     const dy = other.y - feet.y;
@@ -480,7 +483,7 @@ export class InteractSystem implements InteractApi {
   /** Freie Sicht vom Kopf zum Zielpunkt (bei einer Figur zu ihrem Kopf). */
   private sees(player: Player, target: InteractTarget): boolean {
     const from = headPosition(player.state);
-    const to = isPlayerTarget(target) ? headPosition(target.state) : target.position;
+    const to = isPlayerTarget(target) ? headPosition(target.state) : this.aimOf(player, target);
     const dx = to.x - from.x;
     const dy = to.y - from.y;
     const dz = to.z - from.z;
@@ -499,6 +502,15 @@ export class InteractSystem implements InteractApi {
       from.z + dz * t,
       DOOR_HIT_SLACK,
     );
+  }
+
+  /**
+   * Zielpunkt eines Objekts für Reichweite und Sicht. Seit M5 kann der Handler der Art ihn
+   * liefern (Fahrzeug: Tür des Sitzes, NPC: Brust), sonst gilt die Lage des Objekts.
+   */
+  private aimOf(player: Player, target: Exclude<InteractTarget, Player>): Vec3 {
+    const handler = this.handlers.get(target.kind);
+    return handler?.aimPoint ? handler.aimPoint(player, target) : target.position;
   }
 
   private deny(player: Player, reason: DenyReason): void {

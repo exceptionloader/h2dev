@@ -1,3 +1,5 @@
+import type { TextKey } from './i18n';
+
 /**
  * Level-Daten, die Client und Server teilen (statische Geometrie, Spawns, Türen, Verstecke).
  * Hier stehen KEINE geheimen Server-Daten (keine Loot-Tabellen, keine Container, keine
@@ -19,7 +21,42 @@ export function isSide(value: unknown): value is Side {
   return value === 'crew' || value === 'police';
 }
 
-export type BoxKind = 'ground' | 'wall' | 'block' | 'ramp' | 'stairs' | 'platform';
+/**
+ * Art eines Quaders. Seit M5 dazu: road (Fahrbahn), sidewalk (Gehweg), soft (Wiese, Sand: weniger
+ * Haftung), water (Grund unter Wasser) und deco (nur Darstellung, ohne Kollision). Die Art bestimmt
+ * in packages/sim den Untergrund eines Treffers (RayHit.surface), sonst nichts.
+ */
+export type BoxKind =
+  | 'ground'
+  | 'wall'
+  | 'block'
+  | 'ramp'
+  | 'stairs'
+  | 'platform'
+  | 'road'
+  | 'sidewalk'
+  | 'soft'
+  | 'water'
+  | 'deco';
+
+/** Alle Arten in fester Reihenfolge. Der Index ist die Nummer der Art in den Kacheln (tile.ts). */
+export const BOX_KINDS: readonly BoxKind[] = Object.freeze([
+  'ground',
+  'wall',
+  'block',
+  'ramp',
+  'stairs',
+  'platform',
+  'road',
+  'sidewalk',
+  'soft',
+  'water',
+  'deco',
+]);
+
+export function isBoxKind(value: unknown): value is BoxKind {
+  return typeof value === 'string' && (BOX_KINDS as readonly string[]).includes(value);
+}
 
 export interface BoxDef {
   id: string;
@@ -107,6 +144,43 @@ export interface SafeZoneDef extends ZoneDef {
   side: Side;
 }
 
+/**
+ * Seit M5: eine Kollisions-Kachel einer großen Karte. Die Datei liegt beim Client unter
+ * `tiles/<level>/<file>` vom eigenen Ursprung, der Name trägt den Hash ihres Inhalts.
+ */
+export interface TileRef {
+  tx: number;
+  tz: number;
+  /** Dateiname mit Hash, z. B. `3_7.1a2b3c4d.bin`. */
+  file: string;
+  /** Größe der Datei in Byte. */
+  bytes: number;
+}
+
+/**
+ * Seit M5: Raster der Kacheln. Kachel (tx, tz) deckt [originX + tx × 128, originX + (tx + 1) × 128)
+ * mal dasselbe in z ab (TILE in packages/sim).
+ */
+export interface TiledDef {
+  tilesX: 16;
+  tilesZ: 16;
+  originX: -1024;
+  originZ: -1024;
+  /** SHA-256 (hex) über das Manifest. Die ersten 4 Byte stehen als levelHash im Welcome. */
+  manifestHash: string;
+  tiles: readonly TileRef[];
+}
+
+/** Seit M5: ein Bezirk (Prompt Kapitel 5). Nicht geheim: Die Karte zeigt die Namen. */
+export interface DistrictDef {
+  id: 1 | 2 | 3 | 4 | 5 | 6 | 7;
+  nameKey: TextKey;
+  /** Fläche als Vereinigung achsenparalleler Bereiche. */
+  area: readonly ZoneDef[];
+  /** Name der Darstellungs-Kachel des Bezirks (ohne Stufe und Hash), z. B. `neon`. */
+  chunk: string;
+}
+
 export interface LevelDef {
   id: number;
   name: string;
@@ -129,6 +203,30 @@ export interface LevelDef {
   lightZones?: readonly ZoneDef[];
   /** Seit M4: Schutzzonen an den Spawns. Ohne Angabe: keine. */
   safeZones?: readonly SafeZoneDef[];
+  /**
+   * Seit M5: Die Geometrie liegt in Kacheln statt in boxes (dann leer). SimWorld.createTiled
+   * baut die Welt, loadTile lädt die Kacheln nach.
+   */
+  tiled?: TiledDef;
+  /** Seit M5: Bezirke. Ohne Angabe: keine. */
+  districts?: readonly DistrictDef[];
+  /**
+   * Seit M5: Wasserspiegel. Darunter gilt die Regel für ungültige Positionen (Figuren) und ein
+   * Fahrzeug wird zum Wrack. Ohne Angabe: kein Wasser.
+   */
+  waterY?: number;
 }
 
 export const IDENTITY_QUAT: Quat = [0, 0, 0, 1];
+
+/**
+ * Seit M5: Kennung der Level-Geometrie im Welcome (docs/design/M5.md 2.3). Die ersten 4 Byte des
+ * Manifest-Hashs als u32 (big-endian, wie sie im Hex-Text stehen). Levels ohne Kacheln haben 0:
+ * Ihre Geometrie liegt im Code und ändert sich nur mit dem Protokoll.
+ */
+export function levelHashOf(level: LevelDef): number {
+  const hash = level.tiled?.manifestHash;
+  if (hash === undefined) return 0;
+  if (!/^[0-9a-f]{8}/.test(hash)) throw new Error(`Ungültiger Manifest-Hash in Level ${level.id}`);
+  return Number.parseInt(hash.slice(0, 8), 16) >>> 0;
+}

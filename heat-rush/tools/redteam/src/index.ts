@@ -44,6 +44,9 @@ export * from './rig';
 export * from './m4-bots';
 export * from './chaos';
 export * from './m4-attacks';
+// Fahrende Bots und feindliche Fahrer (M5)
+export * from './drive-bots';
+export * from './m5-bots';
 
 export interface RawClientOptions {
   url: string;

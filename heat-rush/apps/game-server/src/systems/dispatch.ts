@@ -9,6 +9,8 @@ import {
   SEEN_AGE_NONE,
   SoundKind,
   TICK_RATE,
+  VEHICLE_MODEL_MAX,
+  VEHICLE_PAINT_COUNT,
   quantizeMarker,
   type IncidentEvent,
 } from '@heatrush/protocol';
@@ -24,6 +26,7 @@ import type {
   LootApi,
   SightingSource,
   SoundSystem,
+  VehiclesApi,
 } from './api';
 import { roundRunning } from './round';
 import type { LeaveReason, System } from './system';
@@ -68,6 +71,12 @@ interface Incident {
   seenY: number;
   seenZ: number;
   seenTick: number;
+  /**
+   * Seit M5 (docs/design/M5.md 4.10): Modell und Lack des Fahrzeugs bei der letzten Sichtung,
+   * 0 und 0 zu Fuß. Gehen mit der Sichtung ins Lagebild (IncidentEvent seenModel, seenPaint).
+   */
+  seenModel: number;
+  seenPaint: number;
   /** Gemeldeter Extraction-Punkt (1..6), 0 = keiner. */
   extract: number;
   exX: number;
@@ -165,6 +174,7 @@ export class DispatchSystem implements DispatchApi {
   private loot: LootApi | undefined;
   private sound: SoundSystem | undefined;
   private round: System | undefined;
+  private vehicles: VehiclesApi | undefined;
   private points: readonly ExtractionPointDef[] = [];
   private heli: Helicopter | null = null;
   private heliView: HelicopterView | null = null;
@@ -188,6 +198,7 @@ export class DispatchSystem implements DispatchApi {
     this.loot = world.findSystem<LootApi>('loot');
     this.sound = world.findSystem<SoundSystem>('sound');
     this.round = world.findSystem('round');
+    this.vehicles = world.findSystem<VehiclesApi & System>('vehicles');
     this.points = isLoopContent(world.content) ? world.content.extractionPoints : [];
   }
 
@@ -256,18 +267,29 @@ export class DispatchSystem implements DispatchApi {
     this.assign(incident);
   }
 
-  sighting(suspect: Player, _source: SightingSource): void {
+  /**
+   * Sichtung aus einer erlaubten Quelle. Polizei, Kamera und Hubschrauber sehen den Täter jetzt:
+   * Ort, Modell und Lack seines Fahrzeugs gehen ins Lagebild (seit M5, 4.10). Ein Zeuge (M5,
+   * pedestrians) meldet 150 Ticks nach der Tat und nennt nur den Täter: Er weckt den Einsatz,
+   * gibt aber keinen Ort. Wo der Täter jetzt ist, hat der Zeuge nicht gesehen, die Position zum
+   * Zeitpunkt der Meldung wäre ein Ortungsgerät.
+   */
+  sighting(suspect: Player, source: SightingSource): void {
     const incident = this.incidentById(suspect.comp.dispatch.incident);
     if (!incident || !incident.suspects.has(suspect)) return;
     const tick = this.world.tick;
     incident.quietSince = tick;
     // Die Lage wird höchstens alle lastSeenTicks erneuert: Ein Lagebild ist kein Ortungsgerät.
-    if (!incident.seen || tick - incident.seenTick >= this.world.limits.dispatch.lastSeenTicks) {
+    if (
+      source !== 'witness' &&
+      (!incident.seen || tick - incident.seenTick >= this.world.limits.dispatch.lastSeenTicks)
+    ) {
       incident.seen = true;
       incident.seenX = suspect.state.x;
       incident.seenY = suspect.state.y;
       incident.seenZ = suspect.state.z;
       incident.seenTick = tick;
+      this.seenVehicle(incident, suspect);
       this.touch(incident);
     }
     if (incident.resting) {
@@ -332,6 +354,15 @@ export class DispatchSystem implements DispatchApi {
       this.touch(incident);
       if (!incident.resting) this.assign(incident);
     }
+  }
+
+  /**
+   * Höchstes Heat der Täter eines Einsatzes, -1 wenn es ihn nicht (mehr) gibt. Für ptools:
+   * Stellen für Straßensperren ab Heat 3, Ende der Sperre nach dem Einsatz (docs/design/M5.md 4.7).
+   */
+  incidentHeat(id: number): number {
+    const incident = this.incidentById(id);
+    return incident === undefined ? -1 : incident.heat;
   }
 
   isAssigned(cop: Player, suspect: Player): boolean {
@@ -425,6 +456,8 @@ export class DispatchSystem implements DispatchApi {
       seenY: 0,
       seenZ: 0,
       seenTick: 0,
+      seenModel: 0,
+      seenPaint: 0,
       extract: 0,
       exX: 0,
       exZ: 0,
@@ -771,8 +804,26 @@ export class DispatchSystem implements DispatchApi {
       extract: incident.extract,
       exX: incident.extract > 0 ? quantizeMarker(incident.exX) : 0,
       exZ: incident.extract > 0 ? quantizeMarker(incident.exZ) : 0,
+      // Seit Protokoll 5: Modell und Lack bei der letzten Sichtung (0: zu Fuß oder unbekannt).
+      seenModel: incident.seen ? incident.seenModel : 0,
+      seenPaint: incident.seen && incident.seenModel !== 0 ? incident.seenPaint : 0,
     };
     this.world.emit({ event, to: { kind: 'player', id: cop.id } });
+  }
+
+  /** Modell und Lack des Fahrzeugs, in dem der Täter gerade sitzt, sonst 0 und 0. */
+  private seenVehicle(incident: Incident, suspect: Player): void {
+    const vehicle = suspect.mount === null ? undefined : this.vehicles?.vehicleOf(suspect);
+    const model = vehicle?.def.id ?? 0;
+    if (vehicle === undefined || !(model >= 1 && model <= VEHICLE_MODEL_MAX)) {
+      incident.seenModel = 0;
+      incident.seenPaint = 0;
+      return;
+    }
+    incident.seenModel = model;
+    const paint = vehicle.paint;
+    incident.seenPaint =
+      Number.isInteger(paint) && paint >= 0 && paint < VEHICLE_PAINT_COUNT ? paint : 0;
   }
 
   private cellCenter(pos: Vec3): Vec3 {

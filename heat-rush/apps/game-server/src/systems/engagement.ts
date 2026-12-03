@@ -2,7 +2,16 @@ import { ExtractPhase, Faction, PlayerStatus, RoundPhase } from '@heatrush/proto
 import { inZone } from '@heatrush/sim';
 import { sameTeam, type Player, type PlayerComponents } from '../world/player';
 import type { World } from '../world/world';
-import type { DamageRule, EngagementApi, ExtractionApi, HeatApi, LootApi, RoundApi } from './api';
+import type {
+  DamageRule,
+  EngagementApi,
+  EngagementWeapon,
+  ExtractionApi,
+  HeatApi,
+  LootApi,
+  RoundApi,
+  Vehicle,
+} from './api';
 import type { LifecycleSystem } from './lifecycle';
 import type { LeaveReason } from './system';
 
@@ -143,6 +152,31 @@ export class EngagementSystem implements EngagementApi {
         if (entry.untilTick <= tick) this.carried.delete(uid);
       }
     }
+  }
+
+  /**
+   * Seit M5 (docs/design/M5.md 4.10): Leere Fahrzeuge, Sperren (Modell 7), NPC-Fahrzeuge und
+   * Fahrzeuge nach dem Ende der Runde nehmen keinen Schaden. Sonst gilt die stärkste Regel über
+   * die Insassen: Wer einen Insassen treffen dürfte, darf das Fahrzeug beschädigen. Rammen und
+   * Nagelgurt sind nicht tödlich, ob tödlich nötig ist, prüft der Aufrufer am Ergebnis.
+   */
+  mayDamageVehicle(attacker: Player, vehicle: Vehicle, weapon: EngagementWeapon): DamageRule {
+    if (vehicle.def.id === 7 || vehicle.origin === 'npc' || vehicle.origin === 'block') {
+      return 'none';
+    }
+    const phase = this.round?.phase();
+    if (phase === RoundPhase.Ended || phase === RoundPhase.Aborted) return 'none';
+    const asWeapon = typeof weapon === 'number' ? weapon : 0;
+    let best: DamageRule = 'none';
+    for (const id of vehicle.seats) {
+      if (id === 0) continue;
+      const occupant = this.world.players.get(id);
+      if (occupant === undefined) continue;
+      const rule = this.mayDamage(attacker, occupant, asWeapon);
+      if (rule === 'full') return 'full';
+      if (rule === 'nonlethal') best = 'nonlethal';
+    }
+    return best;
   }
 
   mayDamage(attacker: Player, victim: Player, _weapon: number): DamageRule {

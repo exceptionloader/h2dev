@@ -11,6 +11,7 @@
     "start": "node --env-file-if-exists=../../.env dist/main.js",
     "build": "tsup",
     "pvs:bake": "pnpm -w pvs:bake",
+    "map:build": "pnpm -w map:build",
     "typecheck": "tsc --noEmit -p tsconfig.json"
   },
   "dependencies": {

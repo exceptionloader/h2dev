@@ -11,8 +11,13 @@ import {
   ObjectKind,
   ObjectState,
   PlayerStatus,
+  GARAGE_ID_BASE,
+  GarageType,
+  NPC_MIN_TIER,
+  SPIKE_ID_BASE,
   TICK_MS,
   emptySelfState,
+  packVehicleLook,
   packLook,
   quantizePos,
   type ObjectRecord,
@@ -29,6 +34,7 @@ import {
   LevelObjects,
   activityTicks,
   clampToSlit,
+  pickpocketFigures,
   cuffableFigures,
   describeTarget,
   targetKindOf,
@@ -509,5 +515,122 @@ describe('Blick durch den Sehschlitz', () => {
     expect(clampToSlit(Math.PI * 2 - 0.1, 0, north).yaw).toBeCloseTo(Math.PI * 2 - 0.1, 6);
     expect(clampToSlit(0.1, 0, north).yaw).toBeCloseTo(0.1, 6);
     expect(clampToSlit(Number.NaN, Number.NaN, slit)).toEqual({ yaw: Math.PI, pitch: 0 });
+  });
+});
+
+describe('Ziele in der Stadt (M5)', () => {
+  const objects = new LevelObjects(LEVEL);
+  const pedestrian = (id: number, activity: Activity = Activity.None): RemoteEntity => ({
+    ...figure(id, PlayerStatus.Alive, 3),
+    tier: NPC_MIN_TIER,
+    activity,
+  });
+  const garage: ObjectRecord = {
+    id: GARAGE_ID_BASE,
+    kind: ObjectKind.Garage,
+    state: 0,
+    garageType: GarageType.Police,
+    x: quantizePos(1),
+    y: quantizePos(0),
+    z: quantizePos(1),
+    yaw: 0,
+  };
+  const spike: ObjectRecord = {
+    id: SPIKE_ID_BASE + 5,
+    kind: ObjectKind.SpikeStrip,
+    state: 1,
+    x: quantizePos(1),
+    y: quantizePos(0),
+    z: quantizePos(0),
+    yaw: 0,
+  };
+
+  it('nimmt Garage und Nagelgurt nur mit Datensatz des Servers', () => {
+    const out: ObjectTarget[] = [];
+    objects.collect(
+      ORIGIN,
+      new Map<number, ObjectRecord>([
+        [garage.id, garage],
+        [spike.id, spike],
+      ]),
+      out,
+    );
+    expect(out.map((target) => target.kind).sort()).toEqual(['garage', 'hideSpot', 'spike']);
+    objects.collect(ORIGIN, new Map(), out);
+    expect(out.map((target) => target.kind)).toEqual(['hideSpot']);
+    expect(targetKindOf(GARAGE_ID_BASE)).toBe('garage');
+    expect(targetKindOf(SPIKE_ID_BASE)).toBe('spike');
+  });
+
+  it('bietet Taschendiebstahl nur der Crew an und nur an Passanten, die nicht fliehen', () => {
+    const remotes = [
+      pedestrian(500),
+      pedestrian(501, Activity.Flee),
+      // Ein Spieler mit Waffe sieht nie wie ein Passant aus.
+      {
+        ...figure(502, PlayerStatus.Alive, 3),
+        look: packLook({ weapon: 1, outfit: 3, loot: LootTier.None, hot: false, heat: 0 }),
+        tier: NPC_MIN_TIER,
+      },
+      // Stufe 0 heißt: nah und wichtig, also kein Passant.
+      figure(503, PlayerStatus.Alive, 3),
+    ];
+    expect(pickpocketFigures('crew', self(), remotes).map((entity) => entity.id)).toEqual([500]);
+    expect(pickpocketFigures('police', self(), remotes)).toEqual([]);
+    expect(pickpocketFigures('crew', self({ status: PlayerStatus.Stunned }), remotes)).toEqual([]);
+    const seated = self({ seat: { vehicle: 300, seat: 0, model: 2, flags: 0 } });
+    expect(pickpocketFigures('crew', seated, remotes)).toEqual([]);
+    const hint = describeTarget(
+      { id: 500, kind: 'player', distance: 1 },
+      { objects, records: new Map(), remotes, nameOf: () => undefined, side: 'crew' },
+    );
+    expect(hint?.action.key).toBe('interact.hintPickpocket');
+  });
+
+  it('zeigt am Nagelgurt nur der Polizei einen Hinweis und am Fahrzeug nur mit bekanntem Aussehen', () => {
+    const context = (side: 'crew' | 'police') => ({
+      objects,
+      records: new Map<number, ObjectRecord>([
+        [spike.id, spike],
+        [garage.id, garage],
+      ]),
+      remotes: [],
+      nameOf: () => undefined,
+      side,
+      vehicleLooks: new Map([
+        [
+          700,
+          packVehicleLook({
+            paint: 0,
+            siren: false,
+            light: false,
+            flat: 0,
+            damage: 0,
+            tier: 0,
+            mine: true,
+            seizable: false,
+          }),
+        ],
+      ]),
+    });
+    const spikeTarget = { id: spike.id, kind: 'spike' as const, distance: 1 };
+    expect(describeTarget(spikeTarget, context('crew'))).toBeNull();
+    expect(describeTarget(spikeTarget, context('police'))?.action.key).toBe('interact.hintSpike');
+    const garageHint = describeTarget(
+      { id: garage.id, kind: 'garage', distance: 1 },
+      context('police'),
+    );
+    expect(garageHint?.name).toEqual({ key: 'garage.police' });
+    expect(
+      describeTarget({ id: 700, kind: 'vehicle', distance: 1 }, context('crew'))?.action.key,
+    ).toBe('interact.hintEnter');
+    // Ein Handle ohne Datensatz ist kein Ziel: Der Client nennt nie eine ID, die er nicht kennt.
+    expect(describeTarget({ id: 701, kind: 'vehicle', distance: 1 }, context('crew'))).toBeNull();
+  });
+
+  it('kennt die Dauer von Kurzschließen, Taschendiebstahl und Nagelgurt', () => {
+    expect(activityTicks(Activity.Hotwire, 0, new Map())).toBe(150);
+    expect(activityTicks(Activity.Pickpocket, 0, new Map())).toBe(60);
+    expect(activityTicks(Activity.SpikeStrip, 0, new Map())).toBe(60);
   });
 });

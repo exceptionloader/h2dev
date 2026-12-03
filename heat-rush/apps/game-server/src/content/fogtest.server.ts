@@ -5,7 +5,7 @@ import type { ContainerDef, ServerLevelDef } from './types';
  * Server-Daten des Blockviertels: zwei Container in jedem der 16 inneren Häuser. Unten eine
  * Kasse an der Südwand, oben ein Tresor an der Nordwand.
  */
-// TODO(HR) M5: Container der echten Stadt, platziert vom Level-Editor.
+// Testlevel: Die Container von Port Solano stehen in portsolano.server.ts (erzeugt).
 const containers: ContainerDef[] = [];
 const YAW_NORTH = 0;
 const YAW_SOUTH = 32768;

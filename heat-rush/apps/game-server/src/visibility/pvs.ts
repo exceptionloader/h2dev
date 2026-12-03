@@ -152,7 +152,7 @@ export function pvsWindowBit(grid: PvsGrid, a: number, b: number): number {
 
 /**
  * SHA-256 über alles am Level, wovon die Tabelle abhängt: Grenzen, Höhenlagen, Quader, Türen
- * und Container. Ändert sich davon etwas, passt eine alte Datei nicht mehr, und der Server
+ * und Container, seit M5 auch der Hash des Kachel-Manifests. Ändert sich davon etwas, passt eine alte Datei nicht mehr, und der Server
  * startet mit ihr nicht. Der Startzustand der Türen gehört nicht dazu: Gebacken wird mit
  * offenen Türen.
  */
@@ -178,6 +178,10 @@ export function pvsLevelHash(level: LevelDef, content: ServerLevelDef): Uint8Arr
     ...(isLoopContent(content)
       ? { crimeTargets: content.crimeTargets.map((target) => [target.id, target.position]) }
       : {}),
+    // Seit M5: Ein gekacheltes Level hat seine Quader in den Kacheln, nicht in level.boxes. Ohne
+    // den Hash des Manifests passte eine alte Tabelle auch zu einer geänderten Karte. Nur für
+    // gekachelte Level, damit die Tabellen der anderen gültig bleiben.
+    ...(level.tiled !== undefined ? { tiles: level.tiled.manifestHash } : {}),
   });
   return new Uint8Array(createHash('sha256').update(canonical, 'utf8').digest());
 }

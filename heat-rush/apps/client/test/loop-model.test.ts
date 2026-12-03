@@ -34,6 +34,7 @@ import {
   FenceSelection,
   INCIDENT_ENDED_MS,
   IncidentBoard,
+  crimeKindName,
   OutfitTracker,
   PRYBAR_CHARGE_SKU,
   PRYBAR_SKU,
@@ -284,6 +285,9 @@ describe('Einsatz-Karte', () => {
     extract: 3,
     exX: quantizeMarker(100),
     exZ: quantizeMarker(0),
+    // Seit Protokoll 5 (M5): Fahrzeug der Sichtung, hier zu Fuß.
+    seenModel: 0,
+    seenPaint: 0,
   };
   const tr = (key: string) => key;
 
@@ -299,10 +303,33 @@ describe('Einsatz-Karte', () => {
       extract: { id: 3, x: 100, z: 0 },
       ended: false,
     });
-    // Mehr steht nicht darin: keine Zahl und keine Position der Täter.
+    // Mehr steht nicht darin: keine Zahl und keine Position der Täter. Seit M5 dazu das
+    // Fahrzeug der Sichtung (hier zu Fuß).
     expect(Object.keys(card ?? {}).sort()).toEqual(
-      ['alarm', 'crime', 'ended', 'extract', 'heat', 'seen'].sort(),
+      ['alarm', 'crime', 'ended', 'extract', 'heat', 'seen', 'vehicle'].sort(),
     );
+    expect(card?.vehicle).toBe('foot');
+  });
+
+  it('nennt Modell und Lack der letzten Sichtung, ohne Sichtung nichts', () => {
+    const board = new IncidentBoard();
+    board.apply({ ...incident, seenModel: 2, seenPaint: 4 }, 0, tr);
+    expect(board.view(10)?.vehicle).toEqual({
+      model: 'vehicle.sedan',
+      paint: 'vehicle.paintRed',
+      color: '#c4282d',
+    });
+    // Ein Wert außerhalb des Bereichs (der Decoder lässt ihn nicht durch) wird nie zu einem Text.
+    board.apply({ ...incident, seenModel: 9, seenPaint: 4 }, 0, tr);
+    expect(board.view(10)?.vehicle).toBeNull();
+    board.apply({ ...incident, seenModel: 2, seenAge: SEEN_AGE_NONE }, 0, tr);
+    expect(board.view(10)?.vehicle).toBeNull();
+  });
+
+  it('kennt die Straßendelikte aus M5', () => {
+    expect(crimeKindName(7)).toBe('crime.kindPickpocket');
+    expect(crimeKindName(8)).toBe('crime.kindCarTheft');
+    expect(crimeKindName(99)).toBe('crime.kindShots');
   });
 
   it('zeigt "noch keine Sichtung" und räumt beendete Einsätze ab', () => {

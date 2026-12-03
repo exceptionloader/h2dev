@@ -425,8 +425,9 @@ const DEFAULT_WEIGHTS: Record<GoalKind, number> = {
 
 /** Ab dieser Höhe liegt ein Container im Obergeschoss des Blockviertels. */
 const UPPER_FLOOR = 2.5;
-// TODO(HR) M5: Der Weg ins Obergeschoss ist fest für die Häuser des Blockviertels (Rampe an der
-// Westwand). Für Port Solano braucht das Wegenetz Etagen und Treppen.
+// TODO(HR) M6: Der Weg ins Obergeschoss ist fest für die Häuser des Blockviertels (Rampe an der
+// Westwand). Das Wegenetz braucht Etagen erst mit den Heist-Innenräumen: Port Solano hat vorher
+// keine erreichbaren Obergeschosse.
 const BLOCKVIERTEL_ID = 2;
 
 /**

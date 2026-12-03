@@ -163,7 +163,8 @@ describe('Strahl gegen die Geometrie (raycast)', () => {
     for (const query of invalid) {
       const before = world.invalidQueries;
       const hit = world.raycast(...query);
-      expect(hit, JSON.stringify(query)).toEqual({ distance: 0, nx: 0, ny: 1, nz: 0 });
+      // Seit M5 mit Untergrund: Eine kaputte Abfrage trifft eine harte Fläche.
+      expect(hit, JSON.stringify(query)).toEqual({ distance: 0, nx: 0, ny: 1, nz: 0, surface: 0 });
       expect(world.invalidQueries).toBe(before + 1);
     }
     // Die Welt funktioniert danach unverändert.

@@ -10,7 +10,8 @@ import type { BoxDef, LevelDef, Vec3 } from './level';
  * die 6 Extraction-Punkte liegen, steht nur im Server (apps/game-server/src/content/
  * loop.server.ts): Lage der Punkte ist Event-Daten und gehört nicht ins Client-Paket (Prompt 8.2).
  */
-// TODO(HR) M5: durch die Südstadt von Port Solano ersetzen (Kioske, Tankstellen, Geldautomaten).
+// Testlevel: Das Spiel läuft auf Port Solano (Level 4) mit eigenen, erzeugten Daten. Das
+// Kioskviertel bleibt für Tests der Regeln aus M4, die eine kleine, feste Karte brauchen.
 
 /** Mitte des Blocks mit dieser Nummer (0 bis 5), wie im Blockviertel. */
 function blockCenter(index: number): number {

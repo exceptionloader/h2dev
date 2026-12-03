@@ -13,8 +13,10 @@ import type {
   InterestSystem,
   LootApi,
   RoundApi,
+  Vehicle,
 } from './api';
 import { roundRunning } from './round';
+import type { StreetSystem } from './streetcrime';
 import type { LeaveReason, System } from './system';
 
 export interface BountyState {
@@ -101,6 +103,8 @@ interface PendingSeize {
   suspectId: number;
   suspectUid: string;
   bagId: number;
+  /** Seit M5: Diebesgut auf Rädern in dieser Buchung (Vehicle.id), 0 = keins. */
+  vehicleId: number;
   heat: number;
   eligible: boolean;
 }
@@ -256,13 +260,24 @@ export class BountySystem implements BountyApi {
         this.sightTicks(claimant, suspect) >= this.world.limits.bounty.surrenderSightTicks;
     }
     const itemIds = this.carriedIds(suspect);
-    if (itemIds.length === 0 && !eligible) return;
+    // Seit M5 (4.6): Diebesgut auf Rädern, in dem er sitzt oder das er eben verließ, geht in
+    // dieselbe Buchung (Kapitel 6: sofort sichergestellt).
+    const street = this.street();
+    const vehicle = street?.claimForArrest(suspect);
+    if (vehicle) itemIds.push(vehicle.itemId);
+    if (itemIds.length === 0 && !eligible) {
+      // arrest hat die Beute gesperrt. Ohne Buchung gibt es nichts zu schützen: Bliebe die
+      // Sperre, antworteten Take und Extract nach der Zelle für immer Busy.
+      this.world.findSystem<LootApi>('loot')?.unlock(suspect);
+      return;
+    }
     const booked = this.book(
       {
         claim: kind === 'surrender' ? 'surrender' : 'arrest',
         cop: claimant,
         suspect,
         bagId: 0,
+        vehicleId: vehicle?.vehicle.id ?? 0,
         heat,
         eligible,
       },
@@ -270,20 +285,72 @@ export class BountySystem implements BountyApi {
       itemIds,
       false,
     );
-    if (!booked && itemIds.length > 0) this.world.findSystem<LootApi>('loot')?.unlock(suspect);
+    if (!booked) {
+      // Auch ohne getragene Items (nur Diebesgut auf Rädern) lösen: arrest sperrt immer.
+      this.world.findSystem<LootApi>('loot')?.unlock(suspect);
+      if (vehicle) street?.finishSeize(vehicle.vehicle.id, false);
+    }
   }
 
   onPoliceKo(cop: Player, victim: Player): void {
     if (cop.faction !== Faction.Police || victim.faction === Faction.Police) return;
+    // Seit M5 (4.6): K. o. durch die Polizei meldet das Diebesgut auf Rädern des Opfers.
+    this.street()?.reportByKnockout(victim);
     const heat = this.heatOf(victim);
     // Die Beute fällt als Tasche (lifecycle). Hier zählt nur die halbe Grundprämie.
     if (!this.mayClaim(cop, victim, heat, victim.state)) return;
     this.book(
-      { claim: 'knockout', cop, suspect: victim, bagId: 0, heat, eligible: true },
+      { claim: 'knockout', cop, suspect: victim, bagId: 0, vehicleId: 0, heat, eligible: true },
       'kill',
       [],
       false,
     );
+  }
+
+  /**
+   * Seit M5 (4.6, 4.10): Sicherstellung von Diebesgut auf Rädern mit den Regeln der Tasche:
+   * Anspruch nur für den Zugeteilten (mayClaim), Paar-Grenze und verknüpfte Konten rechnet die
+   * Datenbank. street sperrt das Fahrzeug bis zum Ausgang der Buchung.
+   */
+  onVehicleSeized(cop: Player, vehicle: Vehicle): void {
+    const street = this.street();
+    const info = street?.claimForSeize(cop, vehicle);
+    if (!street || !info) return;
+    if (info.ownerAccount <= 0 || info.itemId === '') {
+      street.finishSeize(vehicle.id, false);
+      return;
+    }
+    const owner = [...this.world.players.values()].find((player) => player.uid === info.ownerUid);
+    // Ein Fahrzeug ohne Einsatz bringt 0 (Abschnitt 7 "Räuber füttert Polizisten mit Beute").
+    const eligible = owner !== undefined && this.mayClaim(cop, owner, info.heat, info.position);
+    const copId = this.accountOf(cop) ?? null;
+    if (copId === info.ownerAccount) {
+      street.finishSeize(vehicle.id, false);
+      return;
+    }
+    const op: ShardOp = {
+      kind: 'seize',
+      roundId: this.roundId(),
+      copId,
+      suspectId: info.ownerAccount,
+      itemIds: [info.itemId],
+      bounty: 'bag',
+      heat: Math.max(0, Math.min(5, info.heat)),
+      eligible: eligible && copId !== null,
+      afterPoliceKo: info.afterPoliceKo,
+    };
+    const opSeq = this.world.ledger.submit(this.name, op, vehicle.id);
+    this.pending.set(opSeq, {
+      claim: 'seize',
+      copId: cop.id,
+      copUid: cop.uid,
+      suspectId: owner?.id ?? 0,
+      suspectUid: info.ownerUid,
+      bagId: 0,
+      vehicleId: vehicle.id,
+      heat: op.heat,
+      eligible: op.eligible,
+    });
   }
 
   onBagSeized(cop: Player, bag: BagObject): void {
@@ -333,6 +400,7 @@ export class BountySystem implements BountyApi {
       suspectId: owner?.id ?? 0,
       suspectUid: info.ownerUid,
       bagId: bag.id,
+      vehicleId: 0,
       heat: op.heat,
       eligible: op.eligible,
     });
@@ -351,8 +419,9 @@ export class BountySystem implements BountyApi {
       // Konflikt: Mindestens ein Item ist nicht mehr im Umlauf. Der Shard übernimmt den Stand
       // der Datenbank und gibt die Beute nicht wieder frei (sonst ließe sie sich doppelt buchen).
       const gone = result.error === 'conflict';
+      if (pending.vehicleId !== 0) this.street()?.finishSeize(pending.vehicleId, gone);
       if (pending.claim === 'seize') {
-        if (hasBagSeizure(loot)) loot.finishBagSeize(pending.bagId, gone);
+        if (pending.bagId !== 0 && hasBagSeizure(loot)) loot.finishBagSeize(pending.bagId, gone);
       } else if (suspect && loot) {
         if (gone) this.loseCarried(loot, suspect);
         else loot.unlock(suspect);
@@ -361,15 +430,22 @@ export class BountySystem implements BountyApi {
     }
     if (result.data.kind !== 'seize') return;
     const data = result.data;
+    // Das Fahrzeug verschwindet, der Dieb bekommt LootLost 6 (street).
+    if (pending.vehicleId !== 0) this.street()?.finishSeize(pending.vehicleId, true);
+    const carried = data.items - (pending.vehicleId !== 0 ? 1 : 0);
     if (pending.claim === 'seize') {
-      if (hasBagSeizure(loot)) loot.finishBagSeize(pending.bagId, true);
-    } else if (suspect && loot && data.items > 0) {
+      if (pending.bagId !== 0 && hasBagSeizure(loot)) loot.finishBagSeize(pending.bagId, true);
+    } else if (suspect && loot && carried <= 0) {
+      // Nichts Getragenes in der Buchung (z. B. nur Diebesgut auf Rädern): Die Sperre aus arrest
+      // muss trotzdem fallen, sonst antworten Take und Extract nach der Zelle für immer Busy.
+      if (pending.claim === 'arrest' || pending.claim === 'surrender') loot.unlock(suspect);
+    } else if (suspect && loot) {
       loot.removeAll(suspect);
       this.world.emit({
         event: {
           type: EventType.LootLost,
           reason: pending.claim === 'knockout' ? LootLostReason.Knockout : LootLostReason.Arrested,
-          items: Math.min(255, data.items),
+          items: Math.min(255, carried),
           value: data.value,
         },
         to: { kind: 'player', id: suspect.id },
@@ -448,6 +524,7 @@ export class BountySystem implements BountyApi {
       cop: Player | undefined;
       suspect: Player;
       bagId: number;
+      vehicleId: number;
       heat: number;
       eligible: boolean;
     },
@@ -483,6 +560,7 @@ export class BountySystem implements BountyApi {
       suspectId: claim.suspect.id,
       suspectUid: claim.suspect.uid,
       bagId: claim.bagId,
+      vehicleId: claim.vehicleId,
       heat,
       eligible,
     });
@@ -520,6 +598,12 @@ export class BountySystem implements BountyApi {
 
   private heatOf(player: Player): number {
     return this.world.findSystem<HeatApi>('heat')?.heatOf(player) ?? 0;
+  }
+
+  /** street mit den Methoden für Diebesgut auf Rädern (fehlt in Tests ohne M5-Systeme). */
+  private street(): StreetSystem | undefined {
+    const street = this.world.findSystem<StreetSystem>('street');
+    return typeof street?.claimForSeize === 'function' ? street : undefined;
   }
 
   private accountOf(player: Player): number | undefined {

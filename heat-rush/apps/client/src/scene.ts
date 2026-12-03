@@ -1,6 +1,7 @@
 // Gezielte Modulpfade statt des Paket-Index: Nur so bleibt der Rest von Babylon.js draußen.
 import { TargetCamera } from '@babylonjs/core/Cameras/targetCamera';
 import { Engine } from '@babylonjs/core/Engines/engine';
+import { SceneInstrumentation } from '@babylonjs/core/Instrumentation/sceneInstrumentation';
 import { DirectionalLight } from '@babylonjs/core/Lights/directionalLight';
 import { HemisphericLight } from '@babylonjs/core/Lights/hemisphericLight';
 import { StandardMaterial } from '@babylonjs/core/Materials/standardMaterial';
@@ -11,6 +12,8 @@ import { Quaternion, Vector3, Vector4 } from '@babylonjs/core/Maths/math.vector'
 import { CreateBox } from '@babylonjs/core/Meshes/Builders/boxBuilder';
 import { CreateCylinder } from '@babylonjs/core/Meshes/Builders/cylinderBuilder';
 import { CreatePlane } from '@babylonjs/core/Meshes/Builders/planeBuilder';
+// Instanzen (Türen) hängt Babylon 9 nur mit diesem Import an Mesh an.
+import '@babylonjs/core/Meshes/instancedMesh';
 import { Mesh } from '@babylonjs/core/Meshes/mesh';
 import { TransformNode } from '@babylonjs/core/Meshes/transformNode';
 import { Scene } from '@babylonjs/core/scene';
@@ -39,34 +42,46 @@ import {
   ObjectKind,
   ObjectState,
   PlayerStatus,
-  Weather,
+  GarageType,
+  SpikeState,
   dequantizePos,
   unpackCrimeTargetState,
   isPoliceOutfit,
-  unpackEnv,
   unpackLook,
   unpackYaw8,
   type BagRecord,
   type CameraRecord,
   type ContainerRecord,
   type CrimeTargetRecord,
+  type GarageRecord,
   type HelicopterRecord,
   type ObjectRecord,
+  type SpikeStripRecord,
 } from '@heatrush/protocol';
 import {
   BODY,
-  HAZE_END,
-  HAZE_START,
   HITBOXES,
   HitZone,
   MUZZLE,
+  SEATED,
+  VEHICLES,
   WeaponId,
   inZone,
+  isVehicleModelId,
   isWeaponId,
-  weatherRange,
+  viewRangeAt,
+  type EnvState,
 } from '@heatrush/sim';
 import { CombatEffects } from './effects';
-import { figureRange, hazeAlpha } from './sense-model';
+import { pickFullFigures } from './npc-model';
+import { Crowd, type CrowdFigure } from './npcs';
+import { readCounters, type RenderCounters } from './perf';
+import { QUALITY_PROFILES, type QualityProfile } from './quality';
+import { hazeAlpha } from './sense-model';
+import { VehicleViews, vehicleLocalToWorld, vehicleYaw, type VehicleFrame } from './vehicles';
+import { CityChunks } from './world/chunks';
+import { PORT_SOLANO, PORT_SOLANO_CHUNKS } from './world/portsolano';
+import { DEFAULT_ENV, SkyView, type SkyState } from './world/sky';
 
 const KIND_COLORS: Record<BoxKind, Color3> = {
   ground: new Color3(0.4, 0.42, 0.45),
@@ -75,6 +90,12 @@ const KIND_COLORS: Record<BoxKind, Color3> = {
   ramp: new Color3(0.3, 0.62, 0.4),
   stairs: new Color3(0.8, 0.7, 0.3),
   platform: new Color3(0.32, 0.55, 0.72),
+  // Seit M5 (Port Solano): Untergründe und Deko. Deko hat keine Kollision, nur Darstellung.
+  road: new Color3(0.23, 0.24, 0.26),
+  sidewalk: new Color3(0.64, 0.63, 0.6),
+  soft: new Color3(0.31, 0.54, 0.24),
+  water: new Color3(0.17, 0.44, 0.62),
+  deco: new Color3(0.55, 0.5, 0.46),
 };
 
 /** Kantenlänge einer Rasterzelle auf dem Boden in Metern (Maßstab fürs Auge). */
@@ -88,11 +109,8 @@ const LABEL_HEIGHT = 96;
 const DOOR_OPEN_ANGLE = 1.45;
 /** Die Deckkraft einer Figur im Dunst ändert sich in so vielen Stufen (spart Arbeit pro Frame). */
 const ALPHA_STEPS = 8;
-/** Himmel und Licht nach Wetter und Tageszeit. Platzhalter bis zum Ablauf in M5. */
-const SKY_CLEAR = new Color3(0.56, 0.69, 0.82);
-const SKY_RAIN = new Color3(0.42, 0.47, 0.53);
-const SKY_FOG = new Color3(0.66, 0.68, 0.7);
-const SKY_NIGHT = new Color3(0.05, 0.07, 0.12);
+/** Sichtweite der Kamera in einer Stadt aus Kacheln: bis zur Silhouette am anderen Ende. */
+const CITY_MAX_Z = 3000;
 
 /** Maße eines Containers nach Größe: Breite, Höhe, Tiefe in Metern. */
 /** Blinktakt des Alarms an einem Delikt-Ziel (ms je Phase). */
@@ -122,6 +140,11 @@ function hitbox(zone: HitZone): (typeof HITBOXES)[number] {
 const LEGS = hitbox(HitZone.Legs);
 const TORSO = hitbox(HitZone.Torso);
 const HEAD = hitbox(HitZone.Head);
+/**
+ * Eine sitzende Figur: Ihr Kopf liegt SEATED.head über dem Sitzpunkt (wie im Server). Die Füße
+ * der stehenden Figur liegen dann so weit darunter. Die Beine stecken im Fahrzeug.
+ */
+const SEATED_FEET = SEATED.head - (HEAD.minY + HEAD.maxY) / 2;
 /** Die Arme liegen innerhalb der Rumpfzone, der sichtbare Rumpf ist entsprechend schmaler. */
 const ARM_WIDTH = 0.09;
 const ARM_LENGTH = 0.6;
@@ -236,6 +259,24 @@ export interface CameraView {
   roll?: number;
 }
 
+/** Seit M5: was ein Frame außer Figuren und Objekten zeigt. */
+export interface SceneExtras {
+  /** Fremde Fahrzeuge (interpoliert) und das eigene als Fahrer (vorhergesagt). */
+  vehicles: readonly VehicleFrame[];
+  /** Sitz der eigenen Figur, null zu Fuß. */
+  localSeat: { vehicle: number; seat: number } | null;
+  nowMs: number;
+}
+
+/** Zählwerk eines Frames für Einstellungen, Messlauf und Messszene. */
+export interface SceneCounts extends RenderCounters {
+  fullFigures: number;
+  crowd: number;
+  vehicles: number;
+  rainDrops: number;
+  cityTriangles: number;
+}
+
 /**
  * Wer liefert die Namen? In der Praxis der GameClient. Einen Namen haben nur Teammitglieder
  * (Team-Platz 1 bis 15). Fremde haben keinen, also auch kein Namensschild.
@@ -308,8 +349,6 @@ export class GameView {
   private readonly taserMaterial: StandardMaterial;
   private readonly doorMaterial: StandardMaterial;
   private readonly containerMaterials = new Map<number, StandardMaterial>();
-  private readonly sky: HemisphericLight;
-  private readonly sun: DirectionalLight;
   private readonly level: LevelDef;
   private readonly doors: DoorView[] = [];
   private readonly containers = new Map<number, ContainerView>();
@@ -331,7 +370,20 @@ export class GameView {
     cone: StandardMaterial;
     zone: StandardMaterial;
   };
-  private env = 0;
+  private envState: EnvState = DEFAULT_ENV;
+  private envTick = 0;
+  private readonly skyView: SkyView;
+  private readonly instrumentation: SceneInstrumentation;
+  private readonly city: CityChunks | null;
+  private readonly vehicleViews: VehicleViews;
+  private readonly crowd: Crowd;
+  private readonly crowdFrame: CrowdFigure[] = [];
+  private readonly seatOf = new Map<number, { frame: VehicleFrame; seat: number }>();
+  private readonly spikes = new Map<number, { root: TransformNode; teeth: Mesh; state: number }>();
+  private readonly garages = new Map<number, TransformNode>();
+  private profile: QualityProfile = QUALITY_PROFILES.medium;
+  private readonly baseScaling: number;
+  private fullShown = 0;
   private localAvatar: Avatar | null = null;
   private readonly remotes = new Map<number, Avatar>();
   private readonly seen = new Set<number>();
@@ -347,6 +399,11 @@ export class GameView {
     bags: 0,
     helicopter: false,
     zones: 0,
+    vehicles: 0,
+    sirens: 0,
+    spikes: 0,
+    garages: 0,
+    crowd: 0,
   };
 
   constructor(canvas: HTMLCanvasElement, level: LevelDef) {
@@ -362,9 +419,11 @@ export class GameView {
     this.level = level;
     const sky = new HemisphericLight('sky', new Vector3(0, 1, 0), scene);
     sky.groundColor = new Color3(0.32, 0.33, 0.38);
-    this.sky = sky;
     const sun = new DirectionalLight('sun', new Vector3(-0.45, -1, 0.6), scene);
-    this.sun = sun;
+    this.skyView = new SkyView(scene, sky, sun);
+    // Zählwerk für Draw Calls (perf.ts): dieselbe Quelle wie die Messszene in der CI.
+    this.instrumentation = new SceneInstrumentation(scene);
+    this.baseScaling = this.engine.getHardwareScalingLevel();
 
     // Übersicht über das Gelände, solange noch keine eigene Figur da ist.
     this.camera = new TargetCamera('camera', new Vector3(0, 16, -30), scene);
@@ -373,7 +432,7 @@ export class GameView {
     // Die Kamera hält 0,2 m Abstand zu jeder Wand (CAMERA.radius). Die vordere Schnittebene
     // muss deutlich näher liegen, sonst schneidet sie an den Bildecken in die Wand.
     this.camera.minZ = 0.05;
-    this.camera.maxZ = 500;
+    this.camera.maxZ = level.tiled ? CITY_MAX_Z : 500;
 
     this.doorMaterial = flatMaterial(scene, 'door', new Color3(0.45, 0.3, 0.18));
     this.darkMaterial = flatMaterial(scene, 'dark', new Color3(0.08, 0.09, 0.11));
@@ -395,7 +454,14 @@ export class GameView {
       cone: glowMaterial(scene, 'helicopter-light', new Color3(1, 0.96, 0.8), 0.14),
       zone: glowMaterial(scene, 'extract-zone', new Color3(0.3, 0.95, 0.55), 0.18),
     };
-    this.setEnv(0);
+    // Stadt in Bezirken (M5): Die Darstellungs-Kacheln kommen vom eigenen Ursprung.
+    this.city =
+      level.tiled && level.id === PORT_SOLANO.id
+        ? new CityChunks(scene, level.id, level.districts ?? [], PORT_SOLANO_CHUNKS)
+        : null;
+    this.vehicleViews = new VehicleViews(scene);
+    this.crowd = new Crowd(scene);
+    this.applySky(Vector3.Zero(), 0);
     this.effects = new CombatEffects(scene);
     this.looks = {
       // Farbe ist nur das zweite Merkmal. Das erste ist die Form: Mütze und Abzeichen bei der
@@ -423,26 +489,63 @@ export class GameView {
   }
 
   /**
-   * Wetter und Tageszeit des Shards (Welcome.env): Himmel, Licht und der Dunst kurz vor der
-   * Sichtgrenze. Jenseits der Übertragungsdistanz schickt der Server keine Figur: Der Dunst
-   * versteckt nichts, er verhindert nur, dass Figuren an der Grenze sichtbar aufspringen.
+   * Seit M5: Umgebung aus der Nachricht Env und der Tick, zu dem sie gilt (Server-Tick des Frames).
+   * Himmel, Licht, Dunst und Regen rechnet die Szene daraus in jedem Frame (world/sky.ts). Der
+   * Dunst versteckt nichts: Jenseits der Übertragungsdistanz schickt der Server keine Figur. Er
+   * verhindert nur, dass Figuren an der Grenze sichtbar aufspringen.
    */
-  setEnv(env: number): void {
-    this.env = env;
-    const { weather, night } = unpackEnv(env);
-    const base =
-      weather === Weather.Rain ? SKY_RAIN : weather === Weather.Fog ? SKY_FOG : SKY_CLEAR;
-    const color = night ? SKY_NIGHT : base;
-    this.scene.clearColor = new Color4(color.r, color.g, color.b, 1);
-    this.scene.fogMode = Scene.FOGMODE_LINEAR;
-    this.scene.fogColor = color;
-    const range = weatherRange(weather);
-    this.scene.fogStart = HAZE_START * range;
-    this.scene.fogEnd = HAZE_END * range;
-    this.sky.intensity = night ? 0.3 : 0.75;
-    this.sun.intensity = night ? 0.08 : weather === Weather.Clear ? 0.55 : 0.3;
+  setEnv(env: Readonly<EnvState> | null, tick: number): void {
+    this.envState = env ?? DEFAULT_ENV;
+    this.envTick = Number.isFinite(tick) ? tick : 0;
+  }
+
+  /** Seit M5: Qualitätsprofil (Auflösung, Deko-Sichtweite, Regen, Zahl voller Figuren). */
+  setQuality(profile: QualityProfile): void {
+    // TODO(HR): Schatten (profile.shadows im Profil "high") fehlen noch. Ein ShadowGenerator für
+    // die Sonne kostet pro Licht einen Durchgang mehr, das Budget misst M5-I zuerst ohne.
+    if (profile === this.profile) return;
+    this.profile = profile;
+    this.engine.setHardwareScalingLevel(this.baseScaling / Math.max(0.25, profile.renderScale));
+  }
+
+  /** Aktueller Himmel (Tageszeit, Wetter, Sichtweite) für Anzeigen. */
+  get skyNow(): Readonly<SkyState> {
+    return this.skyView.state;
+  }
+
+  /** Zählwerk des letzten Frames. */
+  counters(): SceneCounts {
+    return {
+      ...readCounters(this.scene, this.instrumentation),
+      fullFigures: this.fullShown,
+      crowd: this.crowd.count,
+      vehicles: this.vehicleViews.counts.vehicles,
+      rainDrops: this.skyView.rainDrops,
+      cityTriangles: this.city?.stats.triangles ?? 0,
+    };
+  }
+
+  /** Ist die Darstellung der Stadt unter diesem Punkt geladen? Ohne Kacheln immer. */
+  cityReady(x: number, z: number): boolean {
+    return this.city?.readyAt(x, z) ?? true;
+  }
+
+  private applySky(eye: Vector3, nowMs: number): SkyState {
+    const state = this.skyView.update(
+      this.envState,
+      this.envTick,
+      eye,
+      this.profile.rainDrops,
+      nowMs,
+    );
     // Beleuchtete Zonen sieht man nur nachts: Dort ist eine Figur so weit zu sehen wie am Tag.
-    for (const mark of this.lightMarks) mark.setEnabled(night);
+    for (const mark of this.lightMarks) mark.setEnabled(state.lights);
+    return state;
+  }
+
+  /** Übertragungsdistanz für eine Figur, beleuchtet oder nicht (viewRangeAt wie im Server). */
+  private figureRange(lit: boolean): number {
+    return lit ? this.skyView.state.range : viewRangeAt(this.envState, this.envTick, false);
   }
 
   /**
@@ -455,41 +558,79 @@ export class GameView {
     remotes: readonly RemoteEntity[],
     directory: PlayerDirectory | null,
     objects: WorldObjectsView | null,
+    extras: SceneExtras | null = null,
   ): void {
-    if (local) {
-      this.localAvatar = this.ensureAvatar(this.localAvatar, local.faction, false);
-      // Die eigene Figur blendet nie im Dunst aus. Ein- und ausgeblendet wird sie nur hier.
-      this.localAvatar.root.setEnabled(local.visible);
-      if (local.visible) this.pose(this.localAvatar, local);
-    } else {
-      this.localAvatar?.root.setEnabled(false);
+    const nowMs = extras?.nowMs ?? objects?.nowMs ?? 0;
+    const vehicles = extras?.vehicles ?? [];
+    // Wer sitzt wo? Der Client hängt Insassen an den Sitz aus VehicleRecord.Seats (M5.md 2.3).
+    this.seatOf.clear();
+    for (const frame of vehicles) {
+      frame.seats.forEach((handle, seat) => {
+        if (handle !== 0) this.seatOf.set(handle, { frame, seat });
+      });
     }
+
     if (camera) {
       this.camera.position.set(camera.x, camera.y, camera.z);
       // Babylon: positive Drehung um X blickt nach unten, Yaw 0 blickt nach +Z.
       this.camera.rotation.set(-camera.pitch, camera.yaw, camera.roll ?? 0);
     }
+    const eye = this.camera.position;
+    const sky = this.applySky(eye, nowMs);
+    this.city?.update(eye.x, eye.z, this.profile.lodScale, nowMs);
+
+    if (local) {
+      this.localAvatar = this.ensureAvatar(this.localAvatar, local.faction, false);
+      const seat = extras?.localSeat ?? null;
+      const frame = seat ? vehicles.find((entry) => entry.id === seat.vehicle) : undefined;
+      const seated = seat && frame ? this.seatedFigure(local, frame, seat.seat) : null;
+      // Die eigene Figur blendet nie im Dunst aus. Ein- und ausgeblendet wird sie nur hier. Im
+      // Fahrzeug ohne dessen Datensatz bleibt sie aus, statt am letzten Fußpunkt zu stehen.
+      const visible = local.visible && (seat === null || seated !== null);
+      this.localAvatar.root.setEnabled(visible);
+      if (visible) this.pose(this.localAvatar, seated ?? local);
+    } else {
+      this.localAvatar?.root.setEnabled(false);
+    }
 
     this.updateObjects(objects);
+    // Fahrzeuge mit Licht sind nachts so weit zu sehen wie am Tag (env.viewRange im Server).
+    const vehicleRange = this.figureRange(true);
+    this.vehicleViews.update(
+      vehicles,
+      (frame) =>
+        extras?.localSeat?.vehicle === frame.id
+          ? 1
+          : hazeAlpha(Math.hypot(frame.x - eye.x, frame.y - eye.y, frame.z - eye.z), vehicleRange),
+      sky.lights,
+      nowMs,
+    );
+    this.counts.vehicles = this.vehicleViews.counts.vehicles;
+    this.counts.sirens = this.vehicleViews.counts.sirens;
 
+    // Höchstens 24 volle Figuren, die eigene zählt mit. Spieler zuerst, dann nach Abstand.
+    const fullLimit = this.profile.fullFigures - (local ? 1 : 0);
+    const full = pickFullFigures(remotes, eye, fullLimit);
     this.seen.clear();
-    const eye = this.camera.position;
+    this.crowdFrame.length = 0;
     for (const entity of remotes) {
       const look = unpackLook(entity.look);
       // Die Seite ist kein Datenfeld: Polizei erkennt man an der Uniform (Outfit ab 32).
       const faction = isPoliceOutfit(look.outfit) ? Faction.Police : Faction.Crew;
-      const avatar = this.ensureAvatar(this.remotes.get(entity.id) ?? null, faction, true);
-      this.remotes.set(entity.id, avatar);
-      this.seen.add(entity.id);
+      const mount =
+        entity.activity === Activity.InVehicle ? (this.seatOf.get(entity.id) ?? null) : null;
+      // Ein Insasse ohne übertragenes Fahrzeug hat keinen Ort: nicht zeichnen.
+      if (entity.activity === Activity.InVehicle && mount === null) continue;
       // Dunst: Kurz vor der Sichtgrenze blendet die Figur aus. Nachts gilt für unbeleuchtete
-      // Figuren die kurze Sichtweite, außer sie stehen im Licht oder haben gerade geschossen.
+      // Figuren die kurze Sichtweite, außer sie stehen im Licht, sitzen im Fahrzeug mit Licht
+      // oder haben gerade geschossen.
       const lit =
+        mount !== null ||
         (objects?.recentlyFired(entity.id) ?? false) ||
         (this.level.lightZones ?? []).some((zone) => inZone(zone, entity));
       const distance = Math.hypot(entity.x - eye.x, entity.y - eye.y, entity.z - eye.z);
-      const alpha = hazeAlpha(distance, figureRange(this.env, lit));
-      if (!this.setAlpha(avatar, alpha)) continue;
-      this.pose(avatar, {
+      const alpha = hazeAlpha(distance, this.figureRange(lit));
+      const figure: FigureState = {
         x: entity.x,
         y: entity.y,
         z: entity.z,
@@ -500,7 +641,32 @@ export class GameView {
         weapon: isWeaponId(look.weapon) ? look.weapon : 0,
         activity: entity.activity,
         grounded: (entity.flags & EntityFlag.Grounded) !== 0,
-      });
+      };
+      const posed = (mount && this.seatedFigure(figure, mount.frame, mount.seat)) ?? figure;
+      if (!full.has(entity.id)) {
+        // Vereinfachte Figur: Die volle Figur gibt ihren Platz frei.
+        const existing = this.remotes.get(entity.id);
+        if (existing) {
+          this.disposeAvatar(existing);
+          this.remotes.delete(entity.id);
+        }
+        if (alpha > 0) {
+          this.crowdFrame.push({
+            x: posed.x,
+            y: posed.y,
+            z: posed.z,
+            yaw: posed.yaw,
+            look: entity.look,
+            scale: alpha,
+          });
+        }
+        continue;
+      }
+      const avatar = this.ensureAvatar(this.remotes.get(entity.id) ?? null, faction, true);
+      this.remotes.set(entity.id, avatar);
+      this.seen.add(entity.id);
+      if (!this.setAlpha(avatar, alpha)) continue;
+      this.pose(avatar, posed);
       // Der Name kommt getrennt vom Snapshot und kann deshalb erst später da sein. Fremde
       // haben keinen: Ihr Schild bleibt aus.
       this.setLabel(avatar, directory?.getName(entity.id) ?? '');
@@ -511,7 +677,30 @@ export class GameView {
       this.disposeAvatar(avatar);
       this.remotes.delete(id);
     }
+    this.crowd.update(this.crowdFrame, this.profile.crowd);
+    this.fullShown = this.remotes.size + (local ? 1 : 0);
     this.counts.figures = this.remotes.size;
+    this.counts.crowd = this.crowd.count;
+  }
+
+  /**
+   * Eine Figur auf ihrem Sitz: Kopf SEATED.head über dem Sitzpunkt, Blick in Fahrtrichtung. Die
+   * Haltung der Arme bleibt (Waffe aus dem Fenster gibt es nicht, der Server lehnt Schüsse ab).
+   */
+  private seatedFigure(figure: FigureState, frame: VehicleFrame, seat: number): FigureState | null {
+    if (!isVehicleModelId(frame.model)) return null;
+    const local = VEHICLES[frame.model].seatPos[seat];
+    if (!local) return null;
+    const point = vehicleLocalToWorld(frame, local);
+    return {
+      ...figure,
+      x: point.x,
+      y: point.y + SEATED_FEET,
+      z: point.z,
+      yaw: vehicleYaw(frame),
+      pitch: 0,
+      grounded: true,
+    };
   }
 
   /** Türen und Container auf den Stand bringen, den der Client kennt. */
@@ -574,6 +763,16 @@ export class GameView {
       root.dispose();
       this.bags.delete(id);
     }
+    for (const [id, view] of this.spikes) {
+      if (records?.get(id)?.kind === ObjectKind.SpikeStrip) continue;
+      view.root.dispose();
+      this.spikes.delete(id);
+    }
+    for (const [id, root] of this.garages) {
+      if (records?.get(id)?.kind === ObjectKind.Garage) continue;
+      root.dispose();
+      this.garages.delete(id);
+    }
     let helicopter: HelicopterRecord | null = null;
     let alarms = 0;
     if (records) {
@@ -593,6 +792,14 @@ export class GameView {
           case ObjectKind.Helicopter:
             helicopter = record;
             break;
+          case ObjectKind.SpikeStrip:
+            this.showSpikeStrip(record);
+            break;
+          case ObjectKind.Garage:
+            if (!this.garages.has(record.id)) {
+              this.garages.set(record.id, this.createGarage(record));
+            }
+            break;
           default:
             break;
         }
@@ -606,6 +813,52 @@ export class GameView {
     this.counts.bags = this.bags.size;
     this.counts.helicopter = this.helicopter !== null;
     this.counts.zones = this.zoneMarks.size;
+    this.counts.spikes = this.spikes.size;
+    this.counts.garages = this.garages.size;
+  }
+
+  /**
+   * Nagelgurt quer zur Spur (6 × 0,4 m, M5.md 4.7). Scharf glänzen die Zacken, ausgelöst liegen
+   * sie flach und dunkel: Der Zustand steckt in der Form, nicht nur in der Farbe. Wer ihn gelegt
+   * hat, steht nicht im Datensatz.
+   */
+  private showSpikeStrip(record: SpikeStripRecord): void {
+    let view = this.spikes.get(record.id);
+    if (!view) {
+      const root = new TransformNode('spike-strip', this.scene);
+      root.position.set(dequantizePos(record.x), dequantizePos(record.y), dequantizePos(record.z));
+      root.rotation.y = yawToRadians(unpackYaw8(record.yaw));
+      this.part('spike-base', root, this.darkMaterial, [6, 0.04, 0.4], [0, 0.02, 0]);
+      const teeth = this.part('spike-teeth', root, this.props.atm, [5.8, 0.08, 0.16], [0, 0.08, 0]);
+      view = { root, teeth, state: -1 };
+      this.spikes.set(record.id, view);
+    }
+    if (view.state === record.state) return;
+    view.state = record.state;
+    const armed = (record.state & SpikeState.Armed) !== 0;
+    const triggered = (record.state & SpikeState.Triggered) !== 0;
+    view.teeth.scaling.y = armed && !triggered ? 1 : 0.35;
+    view.teeth.material = armed && !triggered ? this.props.atm : this.darkMaterial;
+  }
+
+  /**
+   * Garage: Tor mit Rahmen. Die Polizei-Garage trägt ein Blaulicht-Schild auf dem Dach, die der
+   * Crew ein Schild in der Jackenfarbe. Gerufen wird über Interact, der Server prüft alles.
+   */
+  private createGarage(record: GarageRecord): TransformNode {
+    const root = new TransformNode('garage', this.scene);
+    root.position.set(dequantizePos(record.x), dequantizePos(record.y), dequantizePos(record.z));
+    root.rotation.y = yawToRadians(unpackYaw8(record.yaw));
+    const police = record.garageType === GarageType.Police;
+    const sign = police ? this.looks[Faction.Police].jacket : this.looks[Faction.Crew].jacket;
+    this.part('garage-left', root, this.darkMaterial, [0.3, 3.4, 0.5], [-3.15, 1.7, 0]);
+    this.part('garage-right', root, this.darkMaterial, [0.3, 3.4, 0.5], [3.15, 1.7, 0]);
+    this.part('garage-lintel', root, this.darkMaterial, [6.6, 0.4, 0.5], [0, 3.6, 0]);
+    this.part('garage-door', root, this.props.atm, [6, 3.2, 0.1], [0, 1.6, -0.15]);
+    this.part('garage-sign', root, sign, [2.4, 0.5, 0.12], [0, 4.1, 0.1]);
+    if (police) this.part('garage-light', root, this.props.alarm, [0.5, 0.2, 0.2], [0, 4.5, 0.1]);
+    for (const mesh of root.getChildMeshes()) mesh.freezeWorldMatrix();
+    return root;
   }
 
   /** Stellt ein Delikt-Ziel dar. true: Sein Alarm läuft. */
@@ -876,7 +1129,13 @@ export class GameView {
    * hier wird er gezeigt. Der Knauf macht die Tür auch ohne Farbe erkennbar.
    */
   private buildDoors(level: LevelDef): void {
-    for (const def of level.doors ?? []) {
+    const doors = level.doors ?? [];
+    if (doors.length === 0) return;
+    // Instanzen statt eigener Meshes: Port Solano hat Hunderte Türen, und jede wären sonst zwei
+    // Zeichenaufrufe (Budget aus Kapitel 10). So sind es zwei für alle Blätter und Knäufe.
+    const leafSource = this.instanceSource('door-leaf', this.doorMaterial);
+    const knobSource = this.instanceSource('door-knob', this.badgeMaterial);
+    for (const def of doors) {
       const [hx, hy, hz] = def.halfExtents;
       const frame = new TransformNode('door', this.scene);
       frame.position.set(def.center[0], def.center[1], def.center[2]);
@@ -886,20 +1145,17 @@ export class GameView {
       const hinge = new TransformNode('door-hinge', this.scene);
       hinge.parent = frame;
       hinge.position.set(alongX ? -hx : 0, 0, alongX ? 0 : -hz);
-      const leaf = this.part(
-        'door-leaf',
-        hinge,
-        this.doorMaterial,
-        [hx * 2, hy * 2, hz * 2],
-        [alongX ? hx : 0, 0, alongX ? 0 : hz],
-      );
-      const knob = this.part(
-        'door-knob',
-        leaf,
-        this.badgeMaterial,
-        alongX ? [0.08, 0.08, hz * 2 + 0.12] : [hx * 2 + 0.12, 0.08, 0.08],
-        [alongX ? hx * 0.75 : 0, 0, alongX ? 0 : hz * 0.75],
-      );
+      const leaf = leafSource.createInstance('door-leaf');
+      leaf.parent = hinge;
+      leaf.position.set(alongX ? hx : 0, 0, alongX ? 0 : hz);
+      leaf.scaling.set(hx * 2, hy * 2, hz * 2);
+      leaf.isPickable = false;
+      // Der Knauf hängt am Scharnier, nicht am Blatt: Das Blatt ist skaliert.
+      const knob = knobSource.createInstance('door-knob');
+      knob.parent = hinge;
+      knob.position.set(alongX ? hx * 1.75 : 0, 0, alongX ? 0 : hz * 1.75);
+      if (alongX) knob.scaling.set(0.08, 0.08, hz * 2 + 0.12);
+      else knob.scaling.set(hx * 2 + 0.12, 0.08, 0.08);
       knob.isPickable = false;
       const view: DoorView = { def, hinge, closed: true };
       this.doors.push(view);
@@ -910,16 +1166,28 @@ export class GameView {
     }
   }
 
+  /** Unsichtbarer Einheitswürfel als Quelle für Instanzen (die Instanzen bleiben sichtbar). */
+  private instanceSource(name: string, material: StandardMaterial): Mesh {
+    const mesh = CreateBox(name, { size: 1 }, this.scene);
+    mesh.material = material;
+    mesh.isPickable = false;
+    mesh.isVisible = false;
+    return mesh;
+  }
+
   /**
    * Verstecke: Der Körper (Schrank, Kiste) steht schon als Quader im Level. Hier kommt nur der
    * Sehschlitz dazu, an dem man ein Versteck erkennt. Ob jemand darin sitzt, weiß der Client
    * nicht: Dafür gibt es kein Datenfeld.
    */
   private buildHideSpots(level: LevelDef): void {
-    for (const spot of level.hideSpots ?? []) {
-      const slit = this.createSlit(spot);
-      slit.freezeWorldMatrix();
-    }
+    const slits = (level.hideSpots ?? []).map((spot) => this.createSlit(spot));
+    // Ein Mesh für alle Schlitze: Sie bewegen sich nie, und in der Stadt sind es Hunderte.
+    const merged = slits.length > 1 ? Mesh.MergeMeshes(slits, true, true) : (slits[0] ?? null);
+    if (!merged) return;
+    merged.material = this.darkMaterial;
+    merged.isPickable = false;
+    merged.freezeWorldMatrix();
   }
 
   private createSlit(spot: HideSpotDef): Mesh {
@@ -943,22 +1211,26 @@ export class GameView {
     material.specularColor = Color3.Black();
     material.emissiveColor = new Color3(0.95, 0.85, 0.55);
     material.alpha = 0.16;
-    for (const zone of zones) {
+    const marks = zones.map((zone) => {
       const mesh = CreateBox(
         'light-zone',
         { width: zone.halfExtents[0] * 2, height: 0.02, depth: zone.halfExtents[2] * 2 },
         this.scene,
       );
-      mesh.position.set(
-        zone.center[0],
-        zone.center[1] - zone.halfExtents[1] + 0.06,
-        zone.center[2],
-      );
-      mesh.material = material;
-      mesh.isPickable = false;
-      mesh.freezeWorldMatrix();
-      this.lightMarks.push(mesh);
-    }
+      // In der Stadt beginnen die Zonen 1 m unter der Straße (Figuren stehen sicher darin), die
+      // Straße selbst liegt auf 0. Dort gehört die Fläche hin, sonst verdeckt sie der Belag.
+      const bottom = zone.center[1] - zone.halfExtents[1];
+      const floor = level.tiled ? Math.max(bottom, 0) : bottom;
+      mesh.position.set(zone.center[0], floor + 0.06, zone.center[2]);
+      return mesh;
+    });
+    // Ein Mesh für alle Flächen (ein Zeichenaufruf): Die Stadt hat Hunderte beleuchtete Zonen.
+    const merged = marks.length > 1 ? Mesh.MergeMeshes(marks, true, true) : (marks[0] ?? null);
+    if (!merged) return;
+    merged.material = material;
+    merged.isPickable = false;
+    merged.freezeWorldMatrix();
+    this.lightMarks.push(merged);
   }
 
   /**

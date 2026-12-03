@@ -32,6 +32,7 @@ import {
   type InteractStart,
   type InteractSystem,
   type InteractTarget,
+  type PedestriansApi,
   type RoundApi,
   type SoundSystem,
 } from './api';
@@ -138,6 +139,7 @@ export class CrimeSystem implements CrimeApi {
   private heat: HeatApi | undefined;
   private dispatch: DispatchApi | undefined;
   private sound: SoundSystem | undefined;
+  private pedestrians: PedestriansApi | undefined;
   private readonly targets = new Map<number, Target>();
   /** Eine Interaktion von 1 Tick: Contents eines offenen Ziels an den, der es anwählt. */
   private peek!: InteractStart;
@@ -149,6 +151,7 @@ export class CrimeSystem implements CrimeApi {
     this.heat = world.findSystem<HeatApi>('heat');
     this.dispatch = world.findSystem<DispatchApi>('dispatch');
     this.sound = world.findSystem<SoundSystem>('sound');
+    this.pedestrians = world.findSystem<PedestriansApi>('pedestrians');
     const range = world.limits.crime.range;
     this.peek = Object.freeze({ ticks: 1, activity: Activity.Open, range });
     const content = world.content;
@@ -414,6 +417,8 @@ export class CrimeSystem implements CrimeApi {
     target.phase = 'breaking';
     target.by = player;
     this.addSuspect(target, player);
+    // Seit M5 (4.5): Passanten mit Sicht auf das Ziel werden Zeugen, schon beim Aufbrechen.
+    this.pedestrians?.witnessAct(player, 'crime', target.object.position);
     if (target.reported) return;
     if (target.rules.alarm === 'start') this.alarm(target, true);
     else if (target.rules.alarm === 'delayed') target.alarmAt = tick + target.rules.alarmDelayTicks;

@@ -163,6 +163,8 @@ describe('WorkerVisibility', () => {
     expect(b.rays).toBe(a.rays);
     expect(b.passes).toBe(a.passes);
     expect(b.budgetExceeded).toBe(a.budgetExceeded);
+    // Alle Zähler kommen über den Ergebnis-Puffer an, auch die der Überschreitungen.
+    expect({ ...backend.passCounters() }).toEqual({ ...inline.passCounters() });
     expect(b.workerRestarts).toBe(0);
     expect(b.durationP99Ms).toBeGreaterThan(0);
     // Die Türen der Welt des Haupt-Threads hat niemand außer dem Test angefasst.
@@ -332,6 +334,54 @@ describe('WorkerVisibility', () => {
     expect(backend.row(2).state[3]).toBe(0);
     expect(backend.row(3).state[2]).toBe(0);
     expect(backend.row(4).state[5]).toBe(SEEN);
+  });
+
+  it('zählt einen Durchlauf im Budget nicht als Überschreitung', async () => {
+    const backend = worker({ ...NO_ABORT, raysPerPass: 2000, raysGuaranteed: 40 });
+    await backend.ready();
+    let rays = 0;
+    for (let tick = 0; tick < 12; tick++) {
+      backend.submit(frameOf(tick, SCENE));
+      expect(await backend.settle()).toBe(true);
+      const stats = backend.stats();
+      rays += stats.rays;
+      // Jeder einzelne Durchlauf blieb weit unter dem Budget und zählt nirgends.
+      expect(stats.passes).toBe(1);
+      expect(stats.rays).toBeLessThan(2000);
+      expect(stats.budgetExceeded).toBe(0);
+      expect(stats.fallbacks).toBe(0);
+    }
+    // Es wurde wirklich gerechnet, sonst bewiese die Null nichts.
+    expect(rays).toBeGreaterThan(0);
+    expect(backend.passCounters()).toMatchObject({
+      passes: 12,
+      deferredPairs: 0,
+      overBudget: 0,
+      aborted: 0,
+    });
+  });
+
+  it('Gegenprobe: Ein gerissenes Budget zählt den Durchlauf einmal und jedes offene Paar', async () => {
+    const tight = worker({ ...NO_ABORT, raysPerPass: 4, raysGuaranteed: 0 });
+    // Die Abbruchzeit liegt hinter jedem Blick auf die Uhr: Jeder Durchlauf bricht ab.
+    const aborting = worker({ passAbortMs: -1 });
+    await Promise.all([tight.ready(), aborting.ready()]);
+    for (let tick = 0; tick < 3; tick++) {
+      tight.submit(frameOf(tick, SCENE));
+      aborting.submit(frameOf(tick, SCENE));
+      expect(await tight.settle()).toBe(true);
+      expect(await aborting.settle()).toBe(true);
+    }
+    const counters = tight.passCounters();
+    expect(counters.passes).toBe(3);
+    expect(counters.overBudget).toBe(3);
+    expect(counters.aborted).toBe(0);
+    // Pro Durchlauf mehr als ein offenes Paar: Paare und Durchläufe sind verschiedene Zahlen.
+    expect(counters.deferredPairs).toBeGreaterThan(counters.overBudget);
+    expect(tight.stats().budgetExceeded).toBe(counters.deferredPairs);
+
+    expect(aborting.passCounters()).toMatchObject({ passes: 3, overBudget: 3, aborted: 3 });
+    expect(aborting.stats().budgetExceeded).toBeGreaterThan(3);
   });
 
   it('beendet seinen Thread mit dispose()', async () => {

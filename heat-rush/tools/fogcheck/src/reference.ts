@@ -12,7 +12,7 @@
  * apps/game-server/src/visibility. Sie ist langsam und läuft nie im Server.
  */
 import type { HideSpotDef, LevelDef } from '@heatrush/content';
-import { inSlit, type SimWorld } from '@heatrush/sim';
+import { CHASE, inSlit, type SimWorld } from '@heatrush/sim';
 
 /** Eine Figur, wie der Mitschnitt sie pro Tick festhält. */
 export interface ReferenceFigure {
@@ -23,6 +23,11 @@ export interface ReferenceFigure {
   pitch: number;
   rttMs: number;
   detached: boolean;
+  /**
+   * Seit M5: sitzt in einem Fahrzeug. Die Lage ist der Sitzpunkt, die Kamera folgt dem Fahrzeug
+   * (Verfolgerkamera), und der Vorhalt reicht so weit, wie das Fahrzeug fahren kann.
+   */
+  seated?: boolean;
 }
 
 export interface ReferenceParams {
@@ -39,6 +44,12 @@ export interface ReferenceParams {
   grid: number;
   /** Wie viele Paare aus den beiden Gittern die dichte Stufe höchstens prüft. */
   densePairs: number;
+  /**
+   * Seit M5, Betrachter im Fahrzeug (Entwurf M5 4.9): So weit kann das Fahrzeug im Vorhalt
+   * fahren, und so weit reicht die Sicht um den vorgehaltenen Punkt herum.
+   */
+  seatLead: number;
+  seatAround: number;
 }
 
 export const DEFAULT_REFERENCE_PARAMS: ReferenceParams = Object.freeze({
@@ -50,7 +61,22 @@ export const DEFAULT_REFERENCE_PARAMS: ReferenceParams = Object.freeze({
   widen: 1.3,
   grid: 0.25,
   densePairs: 20_000,
+  // Großzügig über dem Entwurf (16 m und 6 m).
+  seatLead: 17,
+  seatAround: 6.5,
 });
+
+/** Die acht Richtungen im Grundriss (Einheitsvektoren). */
+const COMPASS8: readonly (readonly [number, number])[] = [
+  [0, 1],
+  [Math.SQRT1_2, Math.SQRT1_2],
+  [1, 0],
+  [Math.SQRT1_2, -Math.SQRT1_2],
+  [0, -1],
+  [-Math.SQRT1_2, -Math.SQRT1_2],
+  [-1, 0],
+  [-Math.SQRT1_2, Math.SQRT1_2],
+];
 
 /** Auf welcher Stufe die Referenz eine freie Linie fand. */
 export type ReferenceLevel = 'direct' | 'canonical' | 'dense';
@@ -222,6 +248,7 @@ export class ReferenceVisibility {
       const length = Math.sqrt(cx * cx + cy * cy + cz * cz);
       eye(cx / length, cy / length, cz / length, length + reach);
     }
+    if (viewer.seated) this.seatEyes(ox, oy, oz, eyes);
     for (let e = 0; e < eyes.length; e += 3) {
       for (let p = 0; p < points.length; p += 3) {
         if (
@@ -243,7 +270,7 @@ export class ReferenceVisibility {
     // Stufe 3: dichtes Gitter. Ein Blickpunkt zählt, wenn er vom Kopf aus ohne Wand erreichbar
     // ist, ein Zielpunkt, wenn er von der Brust aus erreichbar ist.
     const grid = this.params.grid;
-    const radius = compass + grid;
+    const radius = (viewer.seated ? Math.max(compass, this.seatRadius()) : compass) + grid;
     const steps = Math.ceil(radius / grid);
     const hull = this.params.widen + grid;
     const hullSteps = Math.ceil(hull / grid);
@@ -285,6 +312,43 @@ export class ReferenceVisibility {
       if (this.free(ex, ey, ez, px, py, pz, 'sight')) return 'dense';
     }
     return null;
+  }
+
+  /** Größter Abstand eines Blickpunkts vom Kopf eines Insassen: Vorhalt, Umkreis, Kamera. */
+  private seatRadius(): number {
+    const p = this.params;
+    return p.seatLead + p.seatAround + Math.hypot(CHASE.back, CHASE.up) + 1;
+  }
+
+  /**
+   * Blickpunkte eines Betrachters im Fahrzeug, großzügig ohne Fahrtrichtung und Blick: die
+   * Verfolgerkamera rundum, der Vorhalt in acht Richtungen und von dort der Umkreis, jeweils auf
+   * Kopf- und auf Kamerahöhe. Jeder Punkt bleibt an der ersten Wand stehen, ein Punkt um den
+   * vorgehaltenen Punkt an der Wand auf dem Weg dorthin.
+   */
+  private seatEyes(ox: number, oy: number, oz: number, eyes: number[]): void {
+    const p = this.params;
+    const lift = CHASE.up - CHASE.pivotUp;
+    const up = this.travel(ox, oy, oz, 0, 1, 0, lift, 'sight');
+    const heights = [oy, oy + up];
+    for (const [dx, dz] of COMPASS8) {
+      for (const height of heights) {
+        for (const distance of [CHASE.back, p.seatAround, p.seatLead]) {
+          const far = this.travel(ox, height, oz, dx, 0, dz, distance, 'sight');
+          if (far > 0.01) eyes.push(ox + dx * far, height, oz + dz * far);
+        }
+      }
+      // Vorgehalten in diese Richtung (wie das Fahrzeug fahren kann: an keiner Wand vorbei),
+      // von dort auf Kamerahöhe der Umkreis in acht Richtungen.
+      const lead = this.travel(ox, oy, oz, dx, 0, dz, p.seatLead, 'solid');
+      const cx = ox + dx * lead;
+      const cz = oz + dz * lead;
+      const cy = oy + this.travel(cx, oy, cz, 0, 1, 0, lift, 'sight');
+      for (const [sx, sz] of COMPASS8) {
+        const far = this.travel(cx, cy, cz, sx, 0, sz, p.seatAround, 'sight');
+        if (far > 0.01) eyes.push(cx + sx * far, cy, cz + sz * far);
+      }
+    }
   }
 
   /** Ein versteckter Betrachter sieht nur vom Schlitz aus und nur im Schlitz-Kegel. */

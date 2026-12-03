@@ -312,7 +312,8 @@ export class Generator {
     }
     if (roll < 26 && crewIn.length > 0) {
       const p = r.pick(crewIn);
-      const crime = r.pick([1, 1, 2, 3, 6]);
+      // Seit M5 auch Taschen- und Autodiebstahl (7, 8).
+      const crime = r.pick([1, 1, 2, 3, 6, 7, 8]);
       return {
         t: 'crime',
         uid: p.uid,
@@ -329,7 +330,8 @@ export class Generator {
         t: 'mint',
         crime: c.label,
         baseValue,
-        category: r.int(1, 4),
+        // Seit M5 auch die Kategorie vehicle (6) mit eigenem Hehler-Faktor.
+        category: r.pick([1, 2, 3, 6]),
         label: this.label('i'),
       };
     }
@@ -378,13 +380,13 @@ export class Generator {
       const sku = this.chance(0.03)
         ? 'cash.gift'
         : this.chance(0.2)
-          ? 'tool.prybar'
+          ? r.pick(['tool.prybar', 'vehicle.compact', 'vehicle.sedan'])
           : 'tool.prybar.charge';
       return {
         t: 'buy',
         uid: p.uid,
         sku,
-        qty: r.int(1, sku === 'tool.prybar' ? 2 : 4),
+        qty: r.int(1, sku === 'tool.prybar.charge' ? 4 : 2),
         idem: randomUUID(),
       };
     }

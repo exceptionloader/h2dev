@@ -1,4 +1,4 @@
-import { FOGTEST_LEVEL, FOGTEST_MARKS } from '@heatrush/content';
+import { FOGTEST_LEVEL, FOGTEST_MARKS, GRAYBOX_LEVEL, type LevelDef } from '@heatrush/content';
 import {
   BAG_ID_BASE,
   EntityKind,
@@ -7,6 +7,7 @@ import {
   ObjectKind,
   ID_SELF,
   ShotImpact,
+  Weather,
   emptySelfState,
   encodeServerMessage,
   fullEntityRecord,
@@ -20,10 +21,25 @@ import {
   ensurePvs,
   formatReport,
   runCapture,
+  type CheckReport,
   type PreparedPvs,
 } from '../../../tools/fogcheck/src/index';
 import { CaptureKind, CaptureRecorder, VisBit, type Player } from '../src/index';
-import { ScriptedVisibility, createHarness, type FakeConnection, type Harness } from './helpers';
+import {
+  PORT_SOLANO,
+  createPortSolanoShard,
+  ensurePortSolanoPvs,
+  fleetTick,
+  joinFleet,
+  portSolanoTilesDir,
+} from '../../../tools/bots/src/index';
+import {
+  SECRET,
+  ScriptedVisibility,
+  createHarness,
+  type FakeConnection,
+  type Harness,
+} from './helpers';
 
 /**
  * Abnahme "Mitschnitt" (docs/design/M3.md 1.3 und 8.3 Punkt 1, Prompt Kapitel 12 M3): Kein Byte
@@ -195,6 +211,138 @@ describe('Mitschnitt mit 80 Bots (Kurzfassung im Zeitraffer)', () => {
   );
 });
 
+/**
+ * M3-Abnahme mit echter Karte (docs/design/M5.md 1.3 und 8.3 "Sichtbarkeit"): Port Solano,
+ * Neonmeile bei Nacht, 80 Bots, davon 40 am Steuer, voller NPC-Verkehr und Passanten, echter
+ * Worker mit gebackener Tabelle. Der Mitschnitt enthält Fahrzeuge, NPC-Fahrzeuge, Passanten,
+ * Schatten, Kameras und die Umgebung (Nacht); tools/fogcheck prüft (a) und (c) für alle und (b)
+ * für Figuren, mit der Referenz-Welt aus den Kacheln (CheckOptions.tilesDir) und der Sichtweite
+ * der Nacht pro Ziel. CAPTURE_PS_TICKS stellt die Länge ein.
+ */
+const PS_TICKS = Number(process.env.CAPTURE_PS_TICKS ?? 900);
+
+describe('Mitschnitt auf Port Solano mit Fahrzeugen und NPCs (Kurzfassung im Zeitraffer)', () => {
+  beforeAll(() => {
+    portSolanoTilesDir();
+    ensurePortSolanoPvs();
+  }, 900_000);
+
+  it(
+    `enthält über ${PS_TICKS} Ticks keine Figur und kein Fahrzeug, das laut Server unsichtbar war`,
+    { timeout: 900_000 },
+    async () => {
+      const recorder = new CaptureRecorder(PORT_SOLANO.id);
+      const clock = { now: 1_000_000 };
+      const rig = await createPortSolanoShard({
+        secret: SECRET,
+        maxPlayers: BOTS,
+        visibility: 'worker',
+        capture: recorder,
+        now: () => clock.now,
+        // Wie oben: Im Gleichschritt hinge ein Abbruch nach Echtzeit nur an der Maschine.
+        limits: { fog: { passAbortMs: 1e9 } },
+      });
+      const chunks: Uint8Array[] = [];
+      // Lage jedes Betrachters nach jedem Tick: Damit rechnet der Test die Regel der Kameras
+      // unabhängig vom Server nach (siehe unten).
+      const seen = new Map<number, Map<number, { x: number; y: number; z: number }>>();
+      const pvs = rig.shard.world.pvs;
+      const near = rig.shard.world.limits.fog.nearRange;
+      let kicks = 0;
+      let protocolErrors = 0;
+      let vehiclesSeen = 0;
+      let entitiesSeen = 0;
+      try {
+        recorder.bind(rig.shard.world);
+        const bots = joinFleet(rig, { bots: BOTS, drivers: BOTS / 2, district: 3, prefix: 'mit' });
+        for (let tick = 0; tick < PS_TICKS; tick++) {
+          await fleetTick(rig, bots, clock);
+          for (const chunk of recorder.drain()) chunks.push(chunk);
+          const places = new Map<number, { x: number; y: number; z: number }>();
+          for (const bot of bots) {
+            const { x, y, z } = bot.player.state;
+            places.set(bot.player.id, { x, y, z });
+          }
+          seen.set(rig.shard.currentTick, places);
+          if (tick % 150 === 149) {
+            for (const bot of bots) {
+              vehiclesSeen += bot.client.vehicles.size;
+              entitiesSeen += bot.client.entities.size;
+            }
+          }
+        }
+        for (const chunk of recorder.drain()) chunks.push(chunk);
+        kicks = bots.filter((bot) => bot.client.kicked).length;
+        protocolErrors = bots.reduce((sum, bot) => sum + bot.client.protocolErrors, 0);
+        const stats = rig.shard.drainStats();
+        expect(stats.vis.fallbacks).toBe(0);
+        expect(stats.vis.workerRestarts).toBe(0);
+        expect(stats.counters.invisible_damage_total ?? 0).toBe(0);
+      } finally {
+        await rig.dispose();
+      }
+      expect(kicks).toBe(0);
+      expect(protocolErrors).toBe(0);
+      // Fahrzeuge kamen in den Snapshots vor: Der Lauf prüft sie wirklich.
+      expect(vehiclesSeen).toBeGreaterThan(0);
+
+      const report = await checkCapture(chunks, {
+        level: PORT_SOLANO,
+        tilesDir: portSolanoTilesDir(),
+        maxFindings: 100_000,
+      });
+      // Kameras (M4 4.4) stehen seit M5 im Interest-Protokoll: fogcheck prüft jede gesendete
+      // Kamera in (a) gegen den Eintrag. Der Eintrag selbst wird hier gegen die Regel
+      // nachgerechnet, mit eigener Lage und eigener Abfrage der Tabelle: PVS-Zelle in Sicht und
+      // höchstens fog.nearRange entfernt.
+      const cameras = new Map(rig.content.cameras.map((camera) => [camera.id, camera]));
+      let cameraEntries = 0;
+      const brokenCameras: string[] = [];
+      for (const record of captureRecords(chunks)) {
+        if (record.kind !== CaptureKind.Interest) continue;
+        for (const id of record.objects) {
+          const camera = cameras.get(id);
+          if (camera === undefined) continue;
+          cameraEntries++;
+          const at = seen.get(record.tick)?.get(record.viewer);
+          const [cx, cy, cz] = camera.position;
+          const distance = at ? Math.hypot(cx - at.x, cy - at.y, cz - at.z) : Infinity;
+          const sees =
+            at !== undefined && pvs.canSee(pvs.cellOf(at.x, at.y, at.z), pvs.cellOf(cx, cy, cz));
+          if (!(distance <= near && sees)) {
+            brokenCameras.push(`Tick ${record.tick}, Betrachter ${record.viewer}, Kamera ${id}`);
+          }
+        }
+      }
+      const samples = BOTS * Math.floor(PS_TICKS / 150);
+      console.log(
+        `Port Solano: im Mittel ${(vehiclesSeen / samples).toFixed(1)} Fahrzeuge und ` +
+          `${(entitiesSeen / samples).toFixed(1)} Figuren pro Betrachter, ` +
+          `${cameraEntries} Kameras im Interest-Protokoll\n${formatReport(report)}`,
+      );
+      expect(brokenCameras).toEqual([]);
+      // Die Kameras kamen wirklich vor: im Protokoll und als Datensatz in einem Snapshot.
+      expect(cameraEntries).toBeGreaterThan(0);
+      expect(report.objects).toBeGreaterThan(0);
+      expect(report.findings).toEqual([]);
+      expect(report.ok).toBe(true);
+      expect(report.ticks).toBe(PS_TICKS);
+      expect(report.viewers).toBe(BOTS);
+      expect(report.reasons.fallback).toBe(0);
+      expect(report.reasons.workerDown).toBe(0);
+      expect(report.reasons.potential).toBeGreaterThan(1000);
+      expect(report.records).toBeGreaterThan(1000);
+      expect(report.ghosts).toBe(0);
+      // (b) Die Referenz lief mit Wänden aus den Kacheln und bestätigte jede Stichprobe.
+      expect(report.referenceSampled).toBeGreaterThan(report.reasons.potential * 0.005);
+      expect(report.findingCount.b).toBe(0);
+      expect(report.hiddenPairs).toBeGreaterThan(1000);
+      expect(report.findingCount.c).toBe(0);
+      expect(report.maxTickBytes).toBeLessThanOrEqual(1000);
+    },
+  );
+});
+
 describe('Auswertung des Mitschnitts: Sie findet, was sie finden soll', () => {
   it('besteht einen ehrlichen Lauf und liest ihn auch in zerschnittenen Stücken', async () => {
     const scene = await sealedScene();
@@ -267,6 +415,7 @@ describe('Auswertung des Mitschnitts: Sie findet, was sie finden soll', () => {
           left: 0,
         }),
       ],
+      vehicles: [],
       objects: [],
       team: [],
     });
@@ -332,6 +481,7 @@ describe('Auswertung des Mitschnitts: Sie findet, was sie finden soll', () => {
         self: emptySelfState(),
         removed,
         entities: [],
+        vehicles: [],
         objects: objects.map((id) => ({
           id,
           kind: ObjectKind.Bag,
@@ -389,5 +539,112 @@ describe('Auswertung des Mitschnitts: Sie findet, was sie finden soll', () => {
     const report = await checkCapture([], { level: FOGTEST_LEVEL, reference: false });
     expect(report.ok).toBe(false);
     expect(report.ticks).toBe(0);
+  });
+});
+
+/** Ebene Fläche ohne Wände: Ob eine Figur zu sehen ist, hängt nur an der Sichtweite. */
+const OPEN_LEVEL: LevelDef = {
+  ...GRAYBOX_LEVEL,
+  boxes: [{ id: 'boden', kind: 'ground', center: [0, -1, 0], halfExtents: [300, 1, 300] }],
+  bounds: { center: [0, 40, 0], halfExtents: [300, 80, 300] },
+  // Eine beleuchtete Zone um LIT_SPOT, sonst ist es nachts überall dunkel.
+  lightZones: [{ center: [50, 4, 150], halfExtents: [6, 6, 6] }],
+  safeZones: [],
+};
+const VIEWER_SPOT = { x: -50, z: 50 };
+/** 100 m vom Betrachter, ohne Licht. */
+const DARK_SPOT = { x: -50, z: 150 };
+/** 141 m vom Betrachter, in der Lichtzone. */
+const LIT_SPOT = { x: 50, z: 150 };
+
+describe('Auswertung bei Nacht: Sichtweite aus Wetter und Tageszeit im Mitschnitt', () => {
+  /**
+   * Ein kaputter Server (die Sichtbarkeit behauptet, jeder sehe jeden) überträgt zwei Figuren
+   * einander: eine bei VIEWER_SPOT (ohne Licht), eine bei spot. Die Auswertung prüft jeden
+   * Eintrag "potential" (Stichprobe 100 %), in beide Richtungen.
+   */
+  async function farCapture(
+    night: boolean,
+    spot: { x: number; z: number },
+  ): Promise<{ report: CheckReport; envs: number; near: number; far: number }> {
+    const recorder = new CaptureRecorder(OPEN_LEVEL.id);
+    const h = await createHarness({
+      level: OPEN_LEVEL,
+      capture: recorder,
+      visibility: new ScriptedVisibility(),
+      env: { weather: Weather.Clear, night },
+    });
+    recorder.bind(h.world);
+    const viewer = h.join('viewer');
+    const far = h.join('far', 'far', { side: 'police' });
+    const place = (player: Player, at: { x: number; z: number }): void => {
+      player.state = { x: at.x, y: 0.05, z: at.z, vx: 0, vy: 0, vz: 0, flags: 0 };
+    };
+    place(h.player('viewer'), VIEWER_SPOT);
+    place(h.player('far'), spot);
+    for (let index = 0; index < 10; index++) {
+      h.input(viewer, { tick: h.shard.currentTick + 1 });
+      h.input(far, { tick: h.shard.currentTick + 1 });
+      h.ticks(1);
+    }
+    // Der Server hat die ferne Figur übertragen: Die Auswertung muss das beurteilen.
+    expect(h.handleOf(viewer, h.player('far'))).not.toBe(0);
+    const chunks = recorder.drain();
+    const envs = [...captureRecords(chunks)].filter((record) => record.kind === CaptureKind.Env);
+    const report = await checkCapture(chunks, {
+      level: OPEN_LEVEL,
+      sampleRate: 1,
+      maxFindings: 1000,
+    });
+    const ids = { near: h.player('viewer').id, far: h.player('far').id };
+    h.dispose();
+    return { report, envs: envs.length, ...ids };
+  }
+
+  /** Befunde (b) "jenseits der Sichtweite" über die Figur mit dieser Shard-ID. */
+  const rangeFindings = (report: CheckReport, target: number): string[] =>
+    report.findings
+      .filter(
+        (finding) =>
+          finding.check === 'b' &&
+          finding.detail.startsWith(`Figur ${target} übertragen auf`) &&
+          finding.detail.includes('Sichtweite'),
+      )
+      .map((finding) => finding.detail);
+
+  it('meldet bei Nacht eine Figur ohne Licht, die jenseits von 60 m übertragen wurde', async () => {
+    const { report, envs, near, far } = await farCapture(true, DARK_SPOT);
+    // Die Umgebung steht einmal im Mitschnitt (fest vorgegeben, kein Wechsel).
+    expect(envs).toBe(1);
+    // Beide stehen im Dunkeln und sehen einander auf 100 m: Befunde in beide Richtungen.
+    const details = [...rangeFindings(report, far), ...rangeFindings(report, near)];
+    expect(rangeFindings(report, far).length).toBeGreaterThan(5);
+    expect(rangeFindings(report, near).length).toBeGreaterThan(5);
+    expect(report.findingCount.b).toBe(details.length);
+    for (const detail of details) {
+      const match = /übertragen auf ([\d.]+) m, Sichtweite ([\d.]+) m$/.exec(detail);
+      expect(match).not.toBeNull();
+      expect(Number(match![1])).toBeCloseTo(100, 0);
+      // Mitternacht bei klarem Wetter: rund 60 m (viewRangeAt wie im Server).
+      expect(Number(match![2])).toBeGreaterThanOrEqual(60);
+      expect(Number(match![2])).toBeLessThan(62);
+    }
+    expect(report.ok).toBe(false);
+  });
+
+  it('Gegenproben: dieselbe Lage am Tag, und bei Nacht eine Figur in einer Lichtzone', async () => {
+    const day = await farCapture(false, DARK_SPOT);
+    expect(day.envs).toBe(1);
+    // Freie Fläche: Die Referenz bestätigt jede Stichprobe direkt, keine Grenze der Sichtweite.
+    expect(day.report.findingCount.b).toBe(0);
+    expect(day.report.referenceSampled).toBeGreaterThan(10);
+
+    // Die Sichtweite hängt am Ziel: Die Figur in der Lichtzone ist auf 141 m zu sehen, die im
+    // Dunkeln von dort aus nicht.
+    const lit = await farCapture(true, LIT_SPOT);
+    expect(lit.report.referenceSampled).toBeGreaterThan(10);
+    expect(rangeFindings(lit.report, lit.far)).toEqual([]);
+    expect(rangeFindings(lit.report, lit.near).length).toBeGreaterThan(5);
+    expect(lit.report.findingCount.b).toBe(rangeFindings(lit.report, lit.near).length);
   });
 });

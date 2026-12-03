@@ -35,15 +35,35 @@ export const ECONOMY = {
   compensationWindowMs: 86_400_000,
 } as const;
 
+/**
+ * Höchste Delikt-Art (CrimeKind aus @heatrush/protocol): 1 bis 6 seit M4, 7 Taschendiebstahl und
+ * 8 Autodiebstahl seit M5 (docs/design/M5.md 5.2). Dieselbe Grenze prüft sql/005_m5.sql.
+ */
+export const CRIME_KIND_MAX = 8;
+
+/** Item-Kategorie vehicle (M5 5.2): eigene Zeile in fence_prices, Item-Art 0x100 + Modell. */
+export const VEHICLE_ITEM_CATEGORY = 6;
+
 /** Laden (5.1, ENTSCHEIDUNGEN M4-3). Preise stehen nur im Server. */
 export const SHOP_OFFERS = {
   'tool.prybar': { price: 800, maxQty: 1 },
   'tool.prybar.charge': { price: 150, maxQty: 10 },
+  // Seit M5 (docs/design/M5.md 5.1): eigene Fahrzeuge, je Modell höchstens eines. Der Shard holt
+  // sie in der Garage (Modelle 1 und 2); weg sind sie nie, ein Wrack kostet nur die Runde.
+  'vehicle.compact': { price: 2500, maxQty: 1 },
+  'vehicle.sedan': { price: 6000, maxQty: 1 },
 } as const;
 export type ShopSku = keyof typeof SHOP_OFFERS;
 
 export function isShopSku(sku: string): sku is ShopSku {
   return Object.prototype.hasOwnProperty.call(SHOP_OFFERS, sku);
+}
+
+/** Präfix der Fahrzeug-SKUs (5.2): enter liefert alle SKUs des Kontos mit diesem Präfix. */
+export const VEHICLE_SKU_PREFIX = 'vehicle.';
+
+export function isVehicleSku(sku: string): boolean {
+  return sku.startsWith(VEHICLE_SKU_PREFIX) && isShopSku(sku);
 }
 
 /** 8.5: 100, 84, 68, 52, 36, ab der 5. Wiederholung in der Stunde 20 Prozent. */

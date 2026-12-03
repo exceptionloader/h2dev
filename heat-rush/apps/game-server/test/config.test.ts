@@ -1,6 +1,6 @@
 import { Weather } from '@heatrush/protocol';
 import { describe, expect, it } from 'vitest';
-import { loadConfig } from '../src/index';
+import { devTilesDir, loadConfig } from '../src/index';
 import buildOptions from '../tsup.config';
 import { SECRET } from './helpers';
 
@@ -49,6 +49,25 @@ describe('loadConfig (Game-Server)', () => {
       visibilityWorker: true,
     });
     expect(() => loadConfig({ ...ENV, VIS_WORKER: 'vielleicht' })).toThrow(/VIS_WORKER/);
+  });
+
+  it('braucht für Port Solano Kacheln: außerhalb von Produktion aus map:build, in Produktion Pflicht', () => {
+    // Levels ohne Kacheln bekommen kein Verzeichnis (siehe Standardwerte oben).
+    expect(loadConfig({ ...ENV, LEVEL_ID: '3' }).tilesDir).toBeUndefined();
+    // Entwicklung: das Verzeichnis, in das pnpm map:build schreibt, im Repository.
+    const dev = loadConfig({ ...ENV, LEVEL_ID: '4' }).tilesDir;
+    expect(dev).toBe(devTilesDir(4));
+    expect(dev?.replaceAll('\\', '/')).toMatch(/\/tools\/mapgen\/dist\/tiles\/4$/);
+    expect(loadConfig({ ...ENV, LEVEL_ID: '4', TILES_DIR: ' /srv/tiles/4 ' }).tilesDir).toBe(
+      '/srv/tiles/4',
+    );
+    // Produktion: nie still Kacheln aus einem Arbeitsverzeichnis, die Tabelle bleibt data/4.pvs.
+    const production = { ...ENV, NODE_ENV: 'production', ALLOWED_ORIGINS: ORIGIN, DATABASE_URL };
+    expect(() => loadConfig({ ...production, LEVEL_ID: '4' })).toThrow(/TILES_DIR/);
+    expect(loadConfig({ ...production, LEVEL_ID: '4', TILES_DIR: '/srv/tiles/4' })).toMatchObject({
+      tilesDir: '/srv/tiles/4',
+      pvsFile: 'data/4.pvs',
+    });
   });
 
   it('liest Wetter und Tageszeit des Shards und lehnt unbekannte Werte ab', () => {

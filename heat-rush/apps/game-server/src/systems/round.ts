@@ -13,11 +13,12 @@ import { ROUND } from '@heatrush/sim';
 import type { LedgerOutcome } from '../ledger/types';
 import type { Player } from '../world/player';
 import type { World } from '../world/world';
-import type { HideSystem, JoinCheck, LootApi, RoundApi } from './api';
+import type { HideSystem, JoinCheck, LootApi, RoundApi, VehiclesApi } from './api';
 import type { BountySystem } from './bounty';
 import type { CrimeSystem } from './crime';
 import type { LifecycleSystem } from './lifecycle';
 import type { LeaveReason, System } from './system';
+import type { VehiclesSystem } from './vehicles';
 
 /** Ablauf einer Runde in Ticks. ShardOptions.round kürzt ihn für Tests. */
 export interface RoundTiming {
@@ -295,6 +296,13 @@ export class RoundSystem implements RoundApi {
       for (const player of this.world.players.values()) hide.forceLeave(player, 'roundEnd');
     }
     this.world.findSystem<LootApi>('loot')?.forfeitAll();
+    // Seit M5: Alle steigen aus, Fahrzeuge halten an (vehicles prüft die Phase, 4.10).
+    const vehicles = this.world.findSystem<VehiclesApi>('vehicles');
+    if (vehicles) {
+      for (const player of this.world.players.values()) {
+        if (player.mount !== null) vehicles.eject(player, 'roundEnd');
+      }
+    }
     this.closing(tick);
   }
 
@@ -383,8 +391,10 @@ export class RoundSystem implements RoundApi {
     // Brecheisen und Ladungen wie beim Beitritt aus enter: Der Stand des Ledgers ersetzt die
     // Kopie im Shard und hebt eine Sperre nach no_charge auf.
     if (result.data.kind === 'enter') {
-      const { prybar, charges } = result.data;
+      const { prybar, charges, vehicles } = result.data;
       this.world.findSystem<CrimeSystem>('crime')?.setGear(player, prybar, charges);
+      // Gekaufte Fahrzeuge gelten auch in der nächsten Runde (5.2): Stand aus dieser Buchung.
+      this.world.findSystem<VehiclesSystem>('vehicles')?.setVehicleSkus(player, vehicles);
     }
     lifecycle.respawn(player);
   }

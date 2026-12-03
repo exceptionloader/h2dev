@@ -472,6 +472,9 @@ export const ACTION_ERROR_KEYS: Readonly<Record<ActionError, TextKey>> = Object.
   [ActionError.Busy]: 'interact.busy',
   [ActionError.Full]: 'interact.full',
   [ActionError.Unavailable]: 'interact.unavailable',
+  // Seit M5: Garage, Sperre und Nagelgurt haben eine Abklingzeit. Die Restzeit steht für die
+  // Polizei in Self.Police, an der Garage nennt der Server sie nicht.
+  [ActionError.Cooldown]: 'error.cooldown',
 });
 
 export function actionErrorKey(code: ActionCode): TextKey | null {

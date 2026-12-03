@@ -13,7 +13,7 @@ import {
   type ResultSink,
   type VisibilityWorkerData,
 } from './shared';
-import { StatsWindow } from './stats';
+import { StatsWindow, emptyPassCounters, resetPassCounters } from './stats';
 import {
   VIS_SLOTS,
   type Pvs,
@@ -27,6 +27,8 @@ import type { WorldTargetHost, WorldTargetWriter } from './world-targets';
 export interface WorkerVisibilityOptions {
   /** Level, aus dem sich der Worker seine eigene SimWorld baut. */
   level: LevelDef;
+  /** Seit M5: Kacheln eines gekachelten Levels (wie createLevelWorld im Haupt-Thread). */
+  tilesDir?: string | null;
   pvs: Pvs;
   limits: Limits;
   /** Nur Tests: anderer Einstiegspunkt des Workers (z. B. die gebaute Datei aus dist/). */
@@ -89,13 +91,7 @@ export class WorkerVisibility implements VisibilityBackend, WorldTargetHost {
   private readonly rows = new Uint8Array(VIS_SLOTS * VIS_SLOTS);
   private readonly rowTick = new Int32Array(VIS_SLOTS).fill(-1);
   private readonly views: VisRow[] = [];
-  private readonly counters: PassCounters = {
-    passes: 0,
-    rays: 0,
-    budgetExceeded: 0,
-    fallbacks: 0,
-    invalidPairs: 0,
-  };
+  private readonly counters: PassCounters = emptyPassCounters();
   private readonly sink: ResultSink;
   private worldTargets: WorldTargetWriter | null = null;
 
@@ -195,6 +191,15 @@ export class WorkerVisibility implements VisibilityBackend, WorldTargetHost {
     return this.window.drain();
   }
 
+  /**
+   * Stand der Zähler seit dem Start des laufenden Workers (ein Neustart beginnt bei null), wie
+   * ihn der Haupt-Thread zuletzt übernommen hat. Anders als stats() leert der Aufruf nichts.
+   * overBudget zählt Durchläufe, die Paare offen ließen, deferredPairs die Paare selbst.
+   */
+  passCounters(): Readonly<PassCounters> {
+    return this.counters;
+  }
+
   dispose(): void {
     if (this.disposed) return;
     this.disposed = true;
@@ -265,16 +270,13 @@ export class WorkerVisibility implements VisibilityBackend, WorldTargetHost {
     this.isReady = false;
     this.failed = false;
     this.window.rebase();
-    this.counters.passes = 0;
-    this.counters.rays = 0;
-    this.counters.budgetExceeded = 0;
-    this.counters.fallbacks = 0;
-    this.counters.invalidPairs = 0;
+    resetPassCounters(this.counters);
 
     const data: VisibilityWorkerData = {
       frame: this.shared.buffer,
       result: this.results.buffer,
       level: this.options.level,
+      tilesDir: this.options.tilesDir ?? null,
       fog: this.options.limits.fog,
       pvs: this.transfer,
       testHooks: this.options.testHooks === true,

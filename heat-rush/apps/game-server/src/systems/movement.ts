@@ -2,23 +2,27 @@ import {
   ExtractPhase,
   PlayerStatus,
   RoundPhase,
+  StateFlag,
   TICK_DT,
   type CharacterState,
 } from '@heatrush/protocol';
 import {
+  BODY,
   CONTROLLER,
   FULL_SPEED_SCALE,
   MAX_INPUT_REPEATS,
   MOVE,
   loadSpeedScale,
+  seatPosition,
   substituteInput,
+  type Quat4,
   type SimInput,
   type StepMods,
   type Vec3,
 } from '@heatrush/sim';
 import { neutralInput, type Player, type PlayerComponents } from '../world/player';
 import type { World } from '../world/world';
-import type { LootApi, MovementApi, RoundApi } from './api';
+import type { InterestSystem, LootApi, MovementApi, RoundApi, Vehicle } from './api';
 import type { System } from './system';
 
 /** Was movement von lifecycle liest. */
@@ -51,17 +55,25 @@ export class MovementSystem implements MovementApi {
   /** Leere Felder zum Wiederverwenden, damit das Raster im Tick nichts anlegt. */
   private readonly spare: Player[][] = [];
   private readonly nearResult: Player[] = [];
+  /**
+   * Letzter Fußpunkt am Boden über dem Wasser je Figur (seit M5). Unter waterY kommt die Figur
+   * hierher zurück, nie an einen Spawn (docs/design/M5.md 4.1, Abschnitt 7).
+   */
+  private readonly lastDry = new Map<number, { x: number; y: number; z: number }>();
+  private readonly pushCenter = { x: 0, y: 0, z: 0 };
   /** Wiederverwendet: step liest die Werte nur während des Aufrufs. */
   private readonly mods: StepMods = { speedScale: FULL_SPEED_SCALE };
   private life: StatusSource | undefined;
   private loot: LootApi | undefined;
   private round: RoundApi | undefined;
+  private interest: InterestSystem | undefined;
 
   init(world: World): void {
     this.world = world;
     this.life = world.findSystem<StatusSource>('lifecycle');
     this.loot = world.findSystem<LootApi>('loot');
     this.round = world.findSystem<RoundApi>('round');
+    this.interest = world.findSystem<InterestSystem>('interest');
   }
 
   tick(tick: number): void {
@@ -70,7 +82,10 @@ export class MovementSystem implements MovementApi {
     for (const player of this.world.players.values()) {
       this.selectInput(player, tick);
       // Wer nicht Teil der Welt ist, steht an seinem Platz: keine Bewegung, keine Schwerkraft.
-      if (!player.detached && !roundStopped && !this.standsStill(player)) this.simulate(player);
+      // Insassen werden nicht als Figur simuliert (seit M5): Ihre Lage ist der Sitz.
+      if (!player.detached && player.mount === null && !roundStopped && !this.standsStill(player)) {
+        this.simulate(player);
+      }
     }
     this.rebuildGrid();
   }
@@ -88,6 +103,7 @@ export class MovementSystem implements MovementApi {
   /** Die Figur verlässt die Welt endgültig: Sie steht ab sofort in keiner Umkreis-Abfrage mehr. */
   onLeave(player: Player): void {
     this.remove(player);
+    this.lastDry.delete(player.id);
   }
 
   detach(player: Player, at: Vec3): void {
@@ -119,6 +135,54 @@ export class MovementSystem implements MovementApi {
       playerId: player.id,
       reason,
     });
+  }
+
+  mount(player: Player, vehicle: Vehicle, seat: number): void {
+    player.mount = { vehicle: vehicle.id, seat };
+    player.state = stillAt(seatPosition(vehicle.state, vehicle.def, seat));
+    player.lastInput = { ...player.lastInput, moveX: 0, moveZ: 0, buttons: 0 };
+    if (!player.detached) this.relocate(player);
+  }
+
+  unmount(player: Player, at: Vec3, yaw: number): void {
+    player.mount = null;
+    player.state = stillAt(at);
+    player.yaw = yaw & 0xffff;
+    player.lastInput = { ...player.lastInput, moveX: 0, moveZ: 0, buttons: 0 };
+    if (!player.detached) this.relocate(player);
+  }
+
+  /**
+   * Schiebt den Körper-Quader waagerecht durch die statische Geometrie: höchstens bis kurz vor
+   * die erste Fläche, nie hinein. Ohne Schwerkraft und ohne Stufen (die nächste Bewegung setzt
+   * die Figur wieder auf den Boden).
+   */
+  push(player: Player, dx: number, dz: number): number {
+    const length = Math.hypot(dx, dz);
+    if (!(length > 0) || player.detached || player.mount !== null) return 0;
+    const at = player.state;
+    this.pushCenter.x = at.x;
+    this.pushCenter.y = at.y + BODY.halfHeight + CONTROLLER.stepHeight / 2;
+    this.pushCenter.z = at.z;
+    const hit = this.world.sim.castBox(
+      this.pushCenter,
+      PUSH_HALF,
+      IDENTITY,
+      dx / length,
+      0,
+      dz / length,
+      length,
+    );
+    const moved = hit === null ? length : Math.max(0, hit.distance - CONTROLLER.skin);
+    if (moved <= 0) return 0;
+    const f = Math.fround;
+    player.state = {
+      ...at,
+      x: f(at.x + (dx / length) * moved),
+      z: f(at.z + (dz / length) * moved),
+    };
+    this.relocate(player);
+    return moved;
   }
 
   near(x: number, z: number, radius: number): readonly Player[] {
@@ -157,10 +221,14 @@ export class MovementSystem implements MovementApi {
     }
   }
 
-  /** Nach einem Versetzen mitten im Tick: aus der alten Zelle nehmen, in die neue eintragen. */
+  /**
+   * Nach einem Versetzen mitten im Tick: aus der alten Zelle nehmen, in die neue eintragen. Eine
+   * Figur, die die Welt schon verlassen hat (onLeave anderer Systeme nach movement, z. B. der
+   * letzte Ausstieg), kommt nie wieder hinein.
+   */
   private relocate(player: Player): void {
     this.remove(player);
-    this.insert(player);
+    if (this.world.players.get(player.id) === player) this.insert(player);
   }
 
   private remove(player: Player): void {
@@ -290,17 +358,55 @@ export class MovementSystem implements MovementApi {
       after = { ...before, vx: 0, vy: 0, vz: 0 };
     }
 
-    if (after.y < world.level.killY) {
-      after = world.sim.spawnStateFor(player.side, player.spawnIndex);
+    const waterY = world.level.waterY;
+    const inWater = waterY !== undefined && after.y < waterY - WATER_DEPTH;
+    if (inWater || after.y < world.level.killY) {
+      // Wasser ist kein Fluchtweg: zurück an die letzte Stelle an Land, mit Protokolleintrag. Den
+      // Spawn gibt es nur für eine Figur, die nie an Land stand. Unter killY gilt der Vertrag aus
+      // LevelDef (M1) weiter: der Spawn. Der Entwurf (M5 4.1) nennt für die letzte gültige Lage
+      // nur Wasser und bounds (außerhalb von bounds setzt interest zurück, M3 4.4). waterY prüft
+      // nur die Höhe, ein Level mit Wasser erreicht killY also nie, ohne vorher hier zu landen.
+      const dry = inWater ? this.lastDry.get(player.id) : undefined;
+      const back: CharacterState = dry
+        ? { x: dry.x, y: dry.y, z: dry.z, vx: 0, vy: 0, vz: 0, flags: StateFlag.Grounded }
+        : world.sim.spawnStateFor(player.side, player.spawnIndex);
+      this.resetTo(player, back, inWater ? 'water' : 'killY');
+      // Versetzt heißt: voller Datensatz für alle Beobachter (8.4 Regel 3).
+      this.interest?.refresh(player);
+      return;
+    }
+    if ((after.flags & StateFlag.Grounded) !== 0 && (waterY === undefined || after.y >= waterY)) {
+      const dry = this.lastDry.get(player.id);
+      if (dry) {
+        dry.x = after.x;
+        dry.y = after.y;
+        dry.z = after.z;
+      } else {
+        this.lastDry.set(player.id, { x: after.x, y: after.y, z: after.z });
+      }
     }
     player.state = after;
   }
 }
 
+/**
+ * Unter waterY minus diesem Wert gilt eine Figur als im Wasser (Fußpunkt). Wer am Ufer nur die
+ * Füße nass macht, wird nicht versetzt.
+ */
+const WATER_DEPTH = 0.25;
+
 /** Schlüssel einer Rasterzelle. Zellen liegen weit innerhalb von ±32768. */
 function cellKey(cx: number, cz: number): number {
   return (cx + 0x8000) * 0x10000 + (cz + 0x8000);
 }
+
+/** Körper-Quader für push: oberhalb der Stufenhöhe, damit Bordsteine nicht bremsen. */
+const PUSH_HALF: Vec3 = Object.freeze({
+  x: BODY.halfWidth,
+  y: BODY.halfHeight - CONTROLLER.stepHeight / 2,
+  z: BODY.halfWidth,
+});
+const IDENTITY: Quat4 = Object.freeze({ x: 0, y: 0, z: 0, w: 1 });
 
 /** Bewegungszustand einer stehenden Figur an einem Ort. */
 function stillAt(at: Vec3): CharacterState {

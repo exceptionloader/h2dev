@@ -7,10 +7,30 @@
  * Seit M3 läuft die Folge zweimal: auf dem Graybox-Gelände und im Blockviertel, wo dabei Türen
  * auf- und zugehen. Türen sind schaltbare Verdecker der Simulation, und der Client sagt seine
  * Bewegung mit ihrem Zustand voraus: Auch das muss auf jeder Engine bitgleich sein.
+ *
+ * Seit M5 folgt eine dritte Szene mit Fahrzeugen (stepVehicle, Stöße untereinander mit
+ * collideVehicles). Der Client sagt sein Fahrzeug mit demselben Code voraus.
  */
 import { FOGTEST_LEVEL, GRAYBOX_LEVEL, type DoorDef, type LevelDef } from '@heatrush/content';
-import type { CharacterState } from '@heatrush/protocol';
-import { SimWorld, bodyOverlapsBox, type SimInput } from '@heatrush/sim';
+import type { CharacterState, VehicleState } from '@heatrush/protocol';
+import {
+  FULL_VEHICLE_MODS,
+  SimWorld,
+  VEHICLES,
+  VEHICLE_LIMITS,
+  bodyOverlapsBox,
+  collideVehicles,
+  hashVehicleState,
+  isValidVehicleState,
+  vehicleCounters,
+  vehicleInput,
+  vehicleMods,
+  vehicleSpawn,
+  type SimInput,
+  type VehicleInput,
+  type VehicleModelId,
+  type VehicleMods,
+} from '@heatrush/sim';
 
 export const HASH_INTERVAL = 100;
 
@@ -117,8 +137,148 @@ function nearestDoors(level: LevelDef): DoorDef[] {
 }
 
 /**
+ * Fahrzeuge auf dem Graybox-Gelände: je ein Modell 1..6 auf freier Fläche, dazu eine Sperre
+ * (Modell 7) mitten im Weg. Einige mit Regen, Schaden und platten Reifen, damit jeder Zweig des
+ * Modells vorkommt. Hinter der Lücke in der Westwand liegt der Abgrund (Respawn unter killY).
+ */
+const VEHICLE_STARTS: readonly {
+  model: VehicleModelId;
+  x: number;
+  z: number;
+  yaw: number;
+  mods: VehicleMods;
+}[] = [
+  { model: 1, x: 30, z: -20, yaw: 0, mods: FULL_VEHICLE_MODS },
+  { model: 2, x: 40, z: -42, yaw: 16384, mods: vehicleMods(VEHICLES[2], 100, 0, 256) },
+  { model: 3, x: -35, z: -35, yaw: 49152, mods: vehicleMods(VEHICLES[3], 45, 0b0001, 128) },
+  { model: 4, x: -35, z: 0, yaw: 49152, mods: FULL_VEHICLE_MODS },
+  { model: 5, x: 35, z: 35, yaw: 32768, mods: vehicleMods(VEHICLES[5], 20, 0b1001, 0) },
+  { model: 6, x: -35, z: 40, yaw: 8192, mods: FULL_VEHICLE_MODS },
+  { model: 7, x: 30, z: 0, yaw: 16384, mods: FULL_VEHICLE_MODS },
+];
+
+const startVehicle = (index: number): VehicleState => {
+  const start = VEHICLE_STARTS[index]!;
+  return vehicleSpawn({ x: start.x, y: 0, z: start.z }, start.yaw);
+};
+
+/** Neue Fahrer-Eingabe wie aus einem Eingabe-Frame (Achsen -127..127, Handbremse). */
+function randomVehicleInput(next: () => number): VehicleInput {
+  return vehicleInput({
+    moveX: (next() % 255) - 127,
+    // Meist Gas, damit die Fahrzeuge Strecke machen und sich treffen.
+    moveZ: next() % 4 === 0 ? -(next() % 128) : next() % 128,
+    yaw: 0,
+    buttons: next() % 6 === 0 ? 128 : 0,
+  });
+}
+
+/**
+ * Simuliert die Fahrzeug-Szene. Pro Tick: jedes Fahrzeug (außer der Sperre) mit stepVehicle,
+ * danach alle Paare mit collideVehicles wie im Server. Liefert den laufenden Hash und die
+ * Teilschritte, in denen eine Karosserie schon in Geometrie steckte (vehicleCounters.stuck).
+ */
+async function runVehicleScene(
+  ticks: number,
+  next: () => number,
+  hashStart: number,
+  hashes: string[],
+): Promise<{ hash: number; stuck: number }> {
+  const world = await SimWorld.create(GRAYBOX_LEVEL);
+  const stuckBefore = vehicleCounters.stuck;
+  const states = VEHICLE_STARTS.map((_, index) => startVehicle(index));
+  const inputs = states.map(() => randomVehicleInput(next));
+  let hash = hashStart;
+  for (let tick = 1; tick <= ticks; tick++) {
+    for (let i = 0; i < states.length; i++) {
+      const start = VEHICLE_STARTS[i]!;
+      const def = VEHICLES[start.model];
+      if (def.cls === 'barrier') continue;
+      if (next() % 25 === 0) inputs[i] = randomVehicleInput(next);
+      let state = world.stepVehicle(states[i]!, inputs[i]!, def, start.mods);
+      if (!isValidVehicleState(state) || state.y < GRAYBOX_LEVEL.killY) state = startVehicle(i);
+      states[i] = state;
+    }
+    for (let i = 0; i < states.length; i++) {
+      for (let j = i + 1; j < states.length; j++) {
+        const defA = VEHICLES[VEHICLE_STARTS[i]!.model];
+        const defB = VEHICLES[VEHICLE_STARTS[j]!.model];
+        const hit = collideVehicles(states[i]!, defA, states[j]!, defB, { world });
+        if (!hit) continue;
+        states[i] = hit.a;
+        states[j] = hit.b;
+        hash = Math.imul(hash ^ Math.round(hit.impulse), 0x01000193) >>> 0;
+      }
+    }
+    for (const state of states) hash = hashVehicleState(hash, state);
+    if (tick % HASH_INTERVAL === 0) hashes.push(hash.toString(16).padStart(8, '0'));
+  }
+  world.dispose();
+  return { hash, stuck: vehicleCounters.stuck - stuckBefore };
+}
+
+/** Zeitmessung eines Fahrzeug-Teilschritts (Bericht, kein Teil der Hash-Kette). */
+export interface VehicleTiming {
+  /**
+   * Zeit eines Teilschritts in Mikrosekunden (mit Strahlen und geschobenen Quadern): Median aus
+   * drei Durchgängen, damit eine Speicherbereinigung oder ein Nachbar auf der Maschine die Zahl
+   * nicht verfälscht.
+   */
+  microsPerSubstep: number;
+  /** Schnellster der drei Durchgänge. */
+  bestMicrosPerSubstep: number;
+  substeps: number;
+}
+
+/**
+ * Misst stepVehicle auf dem Graybox-Gelände: sechs fahrende Modelle mit wechselnden Eingaben,
+ * ohne Stöße und ohne Hashes. Vorher 300 Ticks zum Aufwärmen des JIT, dann drei Durchgänge mit
+ * je ticks / 3 Ticks.
+ */
+export async function measureVehicleSubstep(ticks: number): Promise<VehicleTiming> {
+  const world = await SimWorld.create(GRAYBOX_LEVEL);
+  const next = xorshift(0x2545f491);
+  const driving = VEHICLE_STARTS.map((start, index) => ({ start, index })).filter(
+    ({ start }) => VEHICLES[start.model].cls !== 'barrier',
+  );
+  const states = driving.map(({ index }) => startVehicle(index));
+  const inputs = driving.map(() => randomVehicleInput(next));
+  const run = (count: number): void => {
+    for (let tick = 0; tick < count; tick++) {
+      for (let i = 0; i < driving.length; i++) {
+        const { start, index } = driving[i]!;
+        if (next() % 25 === 0) inputs[i] = randomVehicleInput(next);
+        let state = world.stepVehicle(states[i]!, inputs[i]!, VEHICLES[start.model], start.mods);
+        if (!isValidVehicleState(state) || state.y < GRAYBOX_LEVEL.killY) {
+          state = startVehicle(index);
+        }
+        states[i] = state;
+      }
+    }
+  };
+  run(300);
+  const roundTicks = Math.max(1, Math.floor(ticks / 3));
+  const perRound = roundTicks * driving.length * VEHICLE_LIMITS.substeps;
+  const rounds: number[] = [];
+  for (let round = 0; round < 3; round++) {
+    const begin = performance.now();
+    run(roundTicks);
+    rounds.push(((performance.now() - begin) * 1000) / perRound);
+  }
+  world.dispose();
+  rounds.sort((a, b) => a - b);
+  return {
+    microsPerSubstep: rounds[1]!,
+    bestMicrosPerSubstep: rounds[0]!,
+    substeps: perRound * 3,
+  };
+}
+
+/**
  * Simuliert mehrere Figuren mit fester Eingabefolge und liefert die Hash-Kette: erst das
- * Graybox-Gelände, dann das Blockviertel mit schaltenden Türen. Jede Szene läuft ticks lang.
+ * Graybox-Gelände, dann das Blockviertel mit schaltenden Türen, dann die Fahrzeuge. Jede Szene
+ * läuft ticks lang. Der letzte Eintrag zählt verworfene Züge der Figuren und Teilschritte, in
+ * denen eine Karosserie in Geometrie steckte: Beides sollte nie vorkommen.
  */
 export async function runSequence(ticks: number, figures = 8): Promise<string[]> {
   const next = xorshift(0x9e3779b9);
@@ -152,6 +312,7 @@ export async function runSequence(ticks: number, figures = 8): Promise<string[]>
     graybox.hash,
     hashes,
   );
-  hashes.push(`rejected:${graybox.rejected + blocks.rejected}`);
+  const vehicles = await runVehicleScene(ticks, next, blocks.hash, hashes);
+  hashes.push(`rejected:${graybox.rejected + blocks.rejected + vehicles.stuck}`);
   return hashes;
 }

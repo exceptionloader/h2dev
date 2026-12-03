@@ -11,9 +11,12 @@ import {
   wheelCode,
   type Action,
 } from './bindings';
+import { VOLUME_CHANNELS, VOLUME_STEP, type VolumeChannel } from './audio-model';
 import { bindText, byId, el } from './dom';
 import { msg, onLocaleChange, t, tm, type Message } from './i18n';
 import { icon } from './icons';
+import { PERF_RUN_MINUTES, perfResultLines, type PerfReport, type PerfRunMinutes } from './perf';
+import { QUALITY_CHOICES, type QualityChoice } from './quality';
 import {
   SENSITIVITY_MAX,
   SENSITIVITY_MIN,
@@ -35,6 +38,33 @@ const TEXT_SIZE_NAMES: Readonly<Record<TextSize, Message>> = Object.freeze({
   2: msg('settings.textSizeLarge'),
 });
 
+const VOLUME_LABELS: Readonly<Record<VolumeChannel, Message>> = Object.freeze({
+  music: msg('settings.volumeMusic'),
+  effects: msg('settings.volumeEffects'),
+  voices: msg('settings.volumeVoices'),
+});
+
+/** Zustand des Versands eines Messberichts. */
+type SendState = 'idle' | 'sending' | 'sent' | 'unavailable';
+
+const QUALITY_LABELS: Readonly<Record<QualityChoice, Message>> = Object.freeze({
+  auto: msg('quality.auto'),
+  low: msg('quality.low'),
+  medium: msg('quality.medium'),
+  high: msg('quality.high'),
+});
+
+/** Was der Abschnitt "Leistung" zeigt (seit M5). Zahlen kommen aus der Szene. */
+export interface PerfView {
+  fps: number;
+  frameMs: number;
+  drawCalls: number;
+  triangles: number;
+  thermal: number;
+  /** Laufender Messlauf 0..1, null ohne. */
+  run: number | null;
+}
+
 /** Wert der Auswahl "Sprache von Discord oder vom Browser übernehmen". */
 const AUTO = 'auto';
 const CLICK_AFTER_CAPTURE_MS = 700;
@@ -45,6 +75,13 @@ export interface SettingsPanelOptions {
   settings: SettingsStore;
   /** Wird beim Öffnen und Schließen gerufen (Maus freigeben, Tasten loslassen). */
   onToggle: (open: boolean) => void;
+  /** Seit M5: Messlauf mit 5 oder 20 Minuten starten. */
+  onPerfRun?: (minutes: PerfRunMinutes) => void;
+  /**
+   * Seit M5: Bericht eines Messlaufs an /api/perf-report senden, nur nach einem Klick (M5.md 6).
+   * true: angenommen. false: abgelehnt oder nicht erreichbar (PERF_REPORT aus).
+   */
+  onPerfSend?: (report: PerfReport) => Promise<boolean>;
 }
 
 /**
@@ -62,6 +99,20 @@ export class SettingsPanel {
   private readonly sensitivityValue = el('output');
   private readonly shake = el('button', 'toggle');
   private readonly bindingButtons = new Map<string, HTMLButtonElement>();
+  private readonly qualityButtons = new Map<QualityChoice, HTMLButtonElement>();
+  private readonly perfLines = el('div', 'settings-perf');
+  private readonly perfButtons: HTMLButtonElement[] = [];
+  private perfMinutes: PerfRunMinutes = PERF_RUN_MINUTES[0];
+  private readonly onPerfRun: ((minutes: PerfRunMinutes) => void) | null;
+  private readonly onPerfSend: ((report: PerfReport) => Promise<boolean>) | null;
+  private readonly volumeInputs = new Map<VolumeChannel, HTMLInputElement>();
+  private readonly volumeValues = new Map<VolumeChannel, HTMLOutputElement>();
+  /** Ergebnisbild des letzten Messlaufs mit Knopf zum Senden. */
+  private readonly perfResult = el('div', 'settings-perf');
+  private readonly perfSend = el('button', 'settings-reset');
+  private readonly perfSendState = el('p', 'settings-perf');
+  private report: PerfReport | null = null;
+  private sendState: SendState = 'idle';
   private capture: { action: Action; index: number } | null = null;
   /** Bis zu diesem Zeitpunkt wird ein Klick verschluckt (er gehört zur gerade belegten Maustaste). */
   private swallowClickUntil = -Infinity;
@@ -70,6 +121,8 @@ export class SettingsPanel {
   constructor(options: SettingsPanelOptions) {
     this.settings = options.settings;
     this.onToggle = options.onToggle;
+    this.onPerfRun = options.onPerfRun ?? null;
+    this.onPerfSend = options.onPerfSend ?? null;
     this.build();
     this.render(this.settings.current);
     this.settings.subscribe((settings) => this.render(settings));
@@ -113,6 +166,64 @@ export class SettingsPanel {
     if (this.open) return;
     this.ignoreEscapeUntil = performance.now() + ESCAPE_GUARD_MS;
     this.setOpen(true);
+  }
+
+  /** Zahlen des Abschnitts "Leistung". Nur bei offenem Fenster, höchstens viermal pro Sekunde. */
+  showPerf(view: PerfView): void {
+    if (!this.open) return;
+    const lines: string[] = [
+      t('perf.fps', { fps: Math.round(view.fps) }),
+      t('perf.frameTime', { ms: view.frameMs.toFixed(1) }),
+      t('perf.drawCalls', { count: view.drawCalls }),
+      t('perf.triangles', { count: view.triangles }),
+      t('perf.thermal', { level: Math.max(0, view.thermal) }),
+    ];
+    if (view.run !== null) lines.push(`${t('perf.run')} ${Math.round(view.run * 100)} %`);
+    const text = lines.join('\n');
+    if (this.perfLines.textContent !== text) this.perfLines.textContent = text;
+  }
+
+  /**
+   * Ergebnisbild eines fertigen Messlaufs (M5.md 6). Gesendet wird erst, wenn der Spieler auf
+   * "Ergebnis senden" klickt. null räumt das Bild (neuer Lauf).
+   */
+  showPerfResult(report: PerfReport | null): void {
+    this.report = report;
+    this.sendState = 'idle';
+    this.renderPerfResult();
+  }
+
+  private renderPerfResult(): void {
+    const report = this.report;
+    this.perfResult.hidden = report === null;
+    this.perfResult.textContent = report ? perfResultLines(report).map(tm).join('\n') : '';
+    this.perfSend.hidden = report === null || this.onPerfSend === null;
+    this.perfSend.disabled = this.sendState !== 'idle';
+    const state =
+      this.sendState === 'sent'
+        ? t('perf.sent')
+        : this.sendState === 'unavailable'
+          ? t('perf.sendUnavailable')
+          : '';
+    this.perfSendState.hidden = state === '';
+    this.perfSendState.textContent = state;
+  }
+
+  private async sendReport(): Promise<void> {
+    const report = this.report;
+    if (!report || !this.onPerfSend || this.sendState !== 'idle') return;
+    this.sendState = 'sending';
+    this.renderPerfResult();
+    let accepted = false;
+    try {
+      accepted = await this.onPerfSend(report);
+    } catch {
+      accepted = false;
+    }
+    // Ein neuer Lauf hat das Bild inzwischen ersetzt: Die alte Antwort zählt nicht mehr.
+    if (this.report !== report) return;
+    this.sendState = accepted ? 'sent' : 'unavailable';
+    this.renderPerfResult();
   }
 
   setOpen(open: boolean): void {
@@ -200,6 +311,81 @@ export class SettingsPanel {
     bindText(this.shake, msg('settings.screenShake'), 'aria-label');
     shakeRow.append(shakeName, this.shake);
 
+    // Grafik (M5): Profil wählen. "auto" nimmt auf dem Handy "niedrig".
+    const qualities = el('div', 'settings-choice');
+    qualities.setAttribute('role', 'group');
+    bindText(qualities, msg('quality.title'), 'aria-label');
+    for (const choice of QUALITY_CHOICES) {
+      const button = el('button');
+      button.type = 'button';
+      bindText(button, QUALITY_LABELS[choice]);
+      button.addEventListener('click', () => this.settings.update({ quality: choice }));
+      this.qualityButtons.set(choice, button);
+      qualities.append(button);
+    }
+    const qualityRow = el('div', 'settings-row');
+    const qualityName = el('span', 'settings-name');
+    bindText(qualityName, msg('quality.title'));
+    qualityRow.append(qualityName, qualities);
+
+    // Leistung (M5): Bildrate, Bildzeit, Draw Calls, Dreiecke, Hitze und der Messlauf.
+    const perfTitle = el('h3');
+    bindText(perfTitle, msg('perf.title'));
+    const perfRow = el('div', 'settings-row');
+    const minutes = el('div', 'settings-choice');
+    minutes.setAttribute('role', 'group');
+    bindText(minutes, msg('perf.run'), 'aria-label');
+    for (const value of PERF_RUN_MINUTES) {
+      const button = el('button');
+      button.type = 'button';
+      bindText(button, msg('perf.duration', { minutes: value }));
+      button.addEventListener('click', () => {
+        this.perfMinutes = value;
+        this.render(this.settings.current);
+      });
+      button.dataset.minutes = String(value);
+      this.perfButtons.push(button);
+      minutes.append(button);
+    }
+    const run = el('button', 'settings-reset');
+    run.type = 'button';
+    bindText(run, msg('perf.run'));
+    run.addEventListener('click', () => {
+      this.showPerfResult(null);
+      this.onPerfRun?.(this.perfMinutes);
+    });
+    run.hidden = this.onPerfRun === null;
+    perfRow.append(minutes, run);
+    this.perfSend.type = 'button';
+    bindText(this.perfSend, msg('perf.send'));
+    this.perfSend.addEventListener('click', () => void this.sendReport());
+    this.perfSendState.setAttribute('role', 'status');
+    this.renderPerfResult();
+
+    // Ton (M5, Prompt 6a): Musik, Effekte und Stimmen getrennt.
+    const volumeTitle = el('h3');
+    bindText(volumeTitle, msg('settings.volume'));
+    const volumeRows: HTMLElement[] = [];
+    for (const channel of VOLUME_CHANNELS) {
+      const input = el('input');
+      input.type = 'range';
+      input.min = '0';
+      input.max = '1';
+      input.step = String(VOLUME_STEP);
+      input.addEventListener('input', () => {
+        this.settings.update({
+          volume: { ...this.settings.current.volume, [channel]: Number(input.value) },
+        });
+      });
+      bindText(input, VOLUME_LABELS[channel], 'aria-label');
+      const value = el('output');
+      const slider = el('span', 'settings-slider');
+      slider.append(input, value);
+      this.volumeInputs.set(channel, input);
+      this.volumeValues.set(channel, value);
+      volumeRows.push(row(VOLUME_LABELS[channel], slider));
+    }
+
     const bindingsTitle = el('h3');
     bindText(bindingsTitle, msg('settings.bindings'));
     const bindings = el('div', 'settings-bindings');
@@ -232,6 +418,15 @@ export class SettingsPanel {
       sizeRow,
       row(msg('settings.sensitivity'), sensitivity),
       shakeRow,
+      volumeTitle,
+      ...volumeRows,
+      qualityRow,
+      perfTitle,
+      this.perfLines,
+      perfRow,
+      this.perfResult,
+      this.perfSend,
+      this.perfSendState,
       bindingsTitle,
       bindings,
       reset,
@@ -254,6 +449,20 @@ export class SettingsPanel {
     });
     this.shake.setAttribute('aria-checked', settings.screenShake ? 'true' : 'false');
     this.shake.textContent = t(settings.screenShake ? 'settings.on' : 'settings.off');
+    for (const channel of VOLUME_CHANNELS) {
+      const level = settings.volume[channel];
+      const input = this.volumeInputs.get(channel);
+      if (input) input.value = String(level);
+      const value = this.volumeValues.get(channel);
+      if (value) value.textContent = t('settings.volumeValue', { percent: Math.round(level * 100) });
+    }
+    for (const [choice, button] of this.qualityButtons) {
+      button.setAttribute('aria-pressed', choice === settings.quality ? 'true' : 'false');
+    }
+    for (const button of this.perfButtons) {
+      const chosen = button.dataset.minutes === String(this.perfMinutes);
+      button.setAttribute('aria-pressed', chosen ? 'true' : 'false');
+    }
     for (const action of ACTIONS) {
       for (let index = 0; index < BINDINGS_PER_ACTION; index++) {
         const button = this.bindingButtons.get(`${action}:${index}`);

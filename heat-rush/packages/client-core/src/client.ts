@@ -16,11 +16,14 @@ import {
   TAKE_ACTIONS_PER_SECOND,
   TICK_MS,
   TICK_RATE,
+  VEHICLE_ACTIONS_PER_SECOND,
   VIEW_DELAY_UNITS_PER_TICK,
   decodeServerMessage,
   encodeClientMessage,
   isValidActionParams,
+  packEnv,
   type ActionCode,
+  type EnvMessage,
   type CharacterState,
   type Faction,
   type KickReason,
@@ -30,18 +33,32 @@ import {
   type ServerEvent,
   type SnapshotMessage,
   type TeamMarker,
+  type VehicleRecordState,
   type WelcomeMessage,
 } from '@heatrush/protocol';
+import { levelHashOf } from '@heatrush/content';
 import {
   FULL_SPEED_SCALE,
+  dayPhaseAt,
   loadSpeedScale,
+  nightQ8,
   substituteInput,
+  type EnvState,
   type SimInput,
   type SimWorld,
   type StepMods,
 } from '@heatrush/sim';
 import { SnapshotInterpolator, type RemoteEntity } from './interpolation';
 import { SnapshotState } from './snapshot';
+import {
+  VehicleInterpolator,
+  VehiclePredictor,
+  obstaclesNear,
+  type DriveContext,
+  type RemoteVehicle,
+  type VehiclePredictionStats,
+  type VehicleRenderState,
+} from './vehicle';
 
 /** Kleinster gemeinsamer Nenner von Browser-WebSocket und der Node-Bibliothek "ws". */
 export interface SocketLike {
@@ -136,6 +153,11 @@ export interface GameClientOptions {
   onActionResult?: (requestId: number, code: ActionCode) => void;
   /** Neue Nachricht Round: nach Welcome und bei jedem Phasenwechsel der Runde. */
   onRound?: (round: Readonly<RoundInfo>) => void;
+  /**
+   * Seit M5: neue Nachricht Env (nach Welcome, beim Beginn eines Wetterwechsels, alle 900
+   * Ticks). Tageszeit und Übergang dazwischen rechnet der Client mit dayPhaseAt und viewRangeAt.
+   */
+  onEnv?: (env: Readonly<EnvState>) => void;
   /** Uhr in Millisekunden. Muss dieselbe Zeitbasis sein wie nowMs in update(). Standard: performance.now(). */
   now?: () => number;
 }
@@ -263,6 +285,9 @@ export class GameClient {
   private readonly options: GameClientOptions;
   private readonly now: () => number;
   private readonly interpolator = new SnapshotInterpolator();
+  /** Seit M5: fremde Fahrzeuge (interpoliert) und das eigene als Fahrer (vorhergesagt). */
+  private readonly vehicleTracks = new VehicleInterpolator();
+  private readonly drive: VehiclePredictor;
   /** Namen der Teammitglieder nach Team-Platz (1 bis 15). */
   private readonly infos = new Map<number, PlayerInfo>();
   /** Der Stand aus den Delta-Snapshots: Entitäten nach Handle, Objekte, Team-Marker. */
@@ -282,6 +307,9 @@ export class GameClient {
     TAKE_ACTIONS_PER_SECOND,
   );
   private readonly otherPacer = new ActionPacer(1, OTHER_ACTIONS_PER_SECOND);
+  /** Seit M5: CallVehicle, Siren, Roadblock und SpikeStrip, jede mit eigenem Budget wie im Server. */
+  private readonly vehiclePacers = new Map<ActionKind, ActionPacer>();
+  private envValue: EnvState | null = null;
 
   /** Tick-Nummer der letzten erzeugten Eingabe. */
   private clientTick = 0;
@@ -337,6 +365,7 @@ export class GameClient {
     this.socket = options.socket;
     this.world = options.world;
     this.now = options.now ?? (() => performance.now());
+    this.drive = new VehiclePredictor(this.world);
 
     this.socket.binaryType = 'arraybuffer';
     this.socket.onopen = () => this.handleOpen();
@@ -370,9 +399,25 @@ export class GameClient {
     return this.welcome?.resumed ?? false;
   }
 
-  /** Wetter und Tageszeit des Shards (siehe unpackEnv, displayRange). 0 vor der Anmeldung. */
+  /**
+   * Wetter und Nacht als gepacktes Byte wie in M3 (unpackEnv, displayRange), seit M5 aus der
+   * Nachricht Env zum letzten Snapshot: Nacht heißt nightQ8 ≥ 128. 0 vor der ersten Env.
+   */
   get env(): number {
-    return this.welcome?.env ?? 0;
+    const env = this.envValue;
+    if (env === null) return 0;
+    const tick = Math.max(env.tick, this.stats.lastSnapshotTick);
+    return packEnv({ weather: env.weather, night: nightQ8(dayPhaseAt(env, tick)) >= 128 });
+  }
+
+  /** Seit M5: Stand aus der letzten Nachricht Env, null vor der ersten. */
+  get envState(): Readonly<EnvState> | null {
+    return this.envValue;
+  }
+
+  /** Seit M5: Fahrzeuge, die dieser Client übertragen bekommt, nach Handle. */
+  getVehicles(): ReadonlyMap<number, VehicleRecordState> {
+    return this.snapshots.vehicles;
   }
 
   /**
@@ -498,7 +543,30 @@ export class GameClient {
     return this.sendAction(ActionKind.ChangeOutfit, outfit);
   }
 
-  /** Zeitbudget der Art: Take eigenes, die übrigen Arten aus M4 ein gemeinsames, Respawn keins. */
+  /** Seit M5: ein Fahrzeug an einer Garage bereitstellen (Modell 1 bis 5). */
+  callVehicle(garage: number, model: number): number | null {
+    return this.sendAction(ActionKind.CallVehicle, garage, model);
+  }
+
+  /** Seit M5: Sirene und Blaulicht (nur am Steuer eines Dienstwagens). */
+  setSiren(on: boolean): number | null {
+    return this.sendAction(ActionKind.Siren, on ? 1 : 0);
+  }
+
+  /** Seit M5: Straßensperre an einer Stelle aus Self.Police anfordern. */
+  requestRoadblock(site: number): number | null {
+    return this.sendAction(ActionKind.Roadblock, site);
+  }
+
+  /** Seit M5: Nagelgurt vor der Figur legen (zu Fuß). */
+  laySpikeStrip(): number | null {
+    return this.sendAction(ActionKind.SpikeStrip);
+  }
+
+  /**
+   * Zeitbudget der Art: Take eigenes, die übrigen Arten aus M4 ein gemeinsames, Respawn keins,
+   * seit M5 jede Fahrzeug- und Polizei-Aktion ein eigenes.
+   */
   private pacerFor(kind: ActionKind): ActionPacer | null {
     switch (kind) {
       case ActionKind.Respawn:
@@ -509,6 +577,17 @@ export class GameClient {
       case ActionKind.Extract:
       case ActionKind.ChangeOutfit:
         return this.otherPacer;
+      case ActionKind.CallVehicle:
+      case ActionKind.Siren:
+      case ActionKind.Roadblock:
+      case ActionKind.SpikeStrip: {
+        let pacer = this.vehiclePacers.get(kind);
+        if (!pacer) {
+          pacer = new ActionPacer(1, VEHICLE_ACTIONS_PER_SECOND);
+          this.vehiclePacers.set(kind, pacer);
+        }
+        return pacer;
+      }
     }
   }
 
@@ -590,7 +669,22 @@ export class GameClient {
         if (this.currentStatus !== 'playing') break;
         this.handleRound(message);
         break;
+      case 'env':
+        if (this.currentStatus !== 'playing') break;
+        this.handleEnv(message);
+        break;
     }
+  }
+
+  private handleEnv(message: EnvMessage): void {
+    this.envValue = {
+      tick: message.tick,
+      dayPhase: message.dayPhase,
+      weather: message.weather,
+      from: message.from,
+      rampLeft: message.rampLeft,
+    };
+    this.options.onEnv?.(this.envValue);
   }
 
   private handleWelcome(message: WelcomeMessage): void {
@@ -603,6 +697,11 @@ export class GameClient {
       this.finish({ kind: 'incompatible', detail: `Server nutzt Level ${message.levelId}` });
       return;
     }
+    // Seit M5: Kacheln einer anderen Version. Der Client zeigt „Neue Version, bitte neu laden“.
+    if (message.levelHash !== levelHashOf(this.world.level)) {
+      this.finish({ kind: 'incompatible', detail: 'level_hash' });
+      return;
+    }
     this.welcome = message;
     // Die Simulationswelt kann von einer früheren Verbindung stammen: Türen zurück auf den
     // Stand der Level-Daten. Was davon abweicht, meldet der Server, sobald die Tür in Sicht ist.
@@ -612,6 +711,8 @@ export class GameClient {
     this.predicted = message.state;
     this.previous = message.state;
     this.lastRealInput = { moveX: 0, moveZ: 0, yaw: message.yaw, buttons: 0 };
+    this.drive.clear();
+    this.vehicleTracks.clear();
 
     // Start der Tick-Uhr: Eine jetzt gesendete Eingabe kommt etwa eine Umlaufzeit nach dem
     // Tick aus der Welcome-Nachricht beim Server an. Dazu kommt der gewünschte Vorlauf.
@@ -773,6 +874,9 @@ export class GameClient {
     const self = this.selfState;
     if (self === null) return false;
     if (self.hidePhase === HidePhase.Hidden) return true;
+    // Seit M5: Insassen werden nicht als Figur simuliert, ihre Lage ist der Sitz. Das Fahrzeug
+    // des Fahrers sagt VehiclePredictor vorher (vehicle.ts).
+    if (self.seat.vehicle !== 0) return true;
     // Seit M4: Steht die Buchung der Extraction aus, ist die Figur unbeweglich. Nach der
     // Extraction ist sie aus der Welt, und nach dem Ende der Runde steht alles.
     if (self.extract.phase === ExtractPhase.Booking) return true;
@@ -808,6 +912,7 @@ export class GameClient {
   private advance(input: SimInput, nowMs: number, synthetic: boolean): void {
     this.previous = this.predicted;
     this.predicted = this.predict(this.predicted, input);
+    this.drive.advance(this.clientTick, this.effectiveInput(input), this.driveContext(nowMs));
     this.pending.push({
       tick: this.clientTick,
       input,
@@ -925,8 +1030,18 @@ export class GameClient {
     const changes = this.snapshots.apply(snapshot);
     for (const record of changes.objects) this.applyObject(record);
     this.interpolator.push(snapshot.tick, changes.removed, changes.updated, nowMs);
+    this.vehicleTracks.push(snapshot.tick, changes.removed, changes.vehicles);
     const self = this.snapshots.self!;
     this.selfState = self;
+    // Seit M5: Abgleich des eigenen Fahrzeugs. Self.Drive gilt nur für den Fahrer.
+    const driving = self.seat.vehicle !== 0 && self.seat.seat === 0;
+    this.drive.reconcile(
+      snapshot.tick,
+      driving ? self.seat.vehicle : 0,
+      driving ? self.drive.state : null,
+      this.driveContext(nowMs),
+      nowMs,
+    );
     const isAlive = self.status === PlayerStatus.Alive;
 
     // --- Abgleich der eigenen Figur
@@ -1045,5 +1160,55 @@ export class GameClient {
   /** Interpolierte Zustände der anderen Spieler für den aktuellen Frame. */
   getRemoteEntities(nowMs: number): RemoteEntity[] {
     return this.interpolator.sample(nowMs);
+  }
+
+  /**
+   * Seit M5: interpolierte fremde Fahrzeuge für den aktuellen Frame. Das eigene Fahrzeug fehlt,
+   * solange es vorhergesagt wird (getOwnVehicleRenderState).
+   */
+  getRemoteVehicles(nowMs: number): RemoteVehicle[] {
+    return this.vehicleTracks.sample(
+      this.interpolator.estimateServerTick(nowMs),
+      this.drive.vehicle,
+    );
+  }
+
+  /** Seit M5: das eigene Fahrzeug als Fahrer (vorhergesagt und geglättet), sonst null. */
+  getOwnVehicleRenderState(nowMs: number): VehicleRenderState | null {
+    return this.drive.render(this.accumulatorMs / TICK_MS, nowMs);
+  }
+
+  /** Seit M5: Zähler der Fahrzeug-Vorhersage (Korrekturen, neu gerechnete Ticks, tile_miss). */
+  get vehicleStats(): Readonly<VehiclePredictionStats> {
+    return this.drive.stats;
+  }
+
+  /**
+   * Was die Fahrzeug-Vorhersage aus dem letzten Snapshot weiß: Modell, Zustand, Reifen, Wetter
+   * und die fremden Fahrzeuge an ihrer dargestellten Stelle.
+   */
+  private driveContext(nowMs: number): DriveContext {
+    const self = this.selfState;
+    const state = this.drive.state;
+    const obstacles =
+      state === null
+        ? []
+        : obstaclesNear(
+            this.vehicleTracks.sample(
+              this.interpolator.estimateServerTick(nowMs),
+              this.drive.vehicle,
+            ),
+            state.x,
+            state.z,
+          );
+    return {
+      model: self?.seat.model ?? 0,
+      health: self?.drive.health ?? 0,
+      tires: self?.drive.tires ?? 0,
+      env: this.envValue,
+      obstacles,
+      control: self === null || self.status === PlayerStatus.Alive,
+      stopped: this.roundStopped(),
+    };
   }
 }

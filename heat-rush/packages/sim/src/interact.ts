@@ -26,6 +26,43 @@ export const INTERACT = Object.freeze({
 });
 
 /**
+ * Fahrzeuge (seit M5, docs/design/M5.md 4.2 und 4.6). Einsteigen hält Interact enterTicks lang
+ * an einer Tür (höchstens doorRange zum Türpunkt), Kurzschließen hotwireTicks an der Fahrertür.
+ * Ein- und Aussteigen nur bis zu den genannten Tempi in m/s.
+ */
+export const VEHICLE_ACT = Object.freeze({
+  enterTicks: 20,
+  hotwireTicks: 150,
+  doorRange: 2.0,
+  enterMaxSpeed: 2,
+  exitMaxSpeed: 8,
+});
+
+/**
+ * Vorhalt der Sichtbarkeit für einen Betrachter im Fahrzeug (Prompt 8.2): zwischen min und max
+ * Metern entlang der Fahrtrichtung. Mehr als 16 m bräuchte ein Fahrzeug über 40 m/s.
+ */
+export const VEHICLE_REACH = Object.freeze({ min: 1, max: 16 });
+
+/**
+ * Weitere Zeiten und Reichweiten der Straße (seit M5). Der Client braucht sie für Hinweise
+ * und den Fortschrittsring, entscheiden tut allein der Server.
+ */
+export const STREET_ACT = Object.freeze({
+  /** Taschendiebstahl: Interact halten, höchstens so weit vom Passanten. */
+  pickpocketTicks: 60,
+  pickpocketRange: 1.5,
+  /** Sicherstellen eines gemeldeten Diebesguts auf Rädern durch die Polizei. */
+  seizeVehicleTicks: 90,
+  /** Fahrzeug aus der Garage rufen. */
+  garageTicks: 60,
+  garageRange: 2.0,
+  /** Nagelgurt auslegen (zu Fuß) und wann er scharf ist. */
+  spikeLayTicks: 60,
+  spikeArmTicks: 30,
+});
+
+/**
  * Liegt ein Punkt in Reichweite einer Figur? Waagerecht höchstens range, senkrecht höchstens
  * INTERACT.heightRange von der Körpermitte: Durch eine Decke hindurch reicht niemand.
  * Ungültige Werte (NaN) sind nie in Reichweite.

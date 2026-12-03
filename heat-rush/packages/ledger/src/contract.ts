@@ -55,6 +55,12 @@ export interface EnterResult {
   accountId: number;
   prybar: boolean;
   charges: number;
+  /**
+   * Seit M5 (docs/design/M5.md 5.2): die Fahrzeug-SKUs des Kontos, sortiert (`vehicle.compact`,
+   * `vehicle.sedan`), leer ohne Käufe. Der Shard merkt sie für die Runde (Garage). Pflicht: Nur
+   * über dieses Feld erreichen gekaufte Fahrzeuge den Shard.
+   */
+  vehicles: readonly string[];
 }
 export interface OpenCrimeResult {
   kind: 'openCrime';

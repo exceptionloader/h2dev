@@ -25,7 +25,8 @@ import {
  * Aus Code erzeugt, aber nur aus festen Zahlen-Literalen und den vier Grundrechenarten: Die
  * Geometrie ist damit auf jeder JavaScript-Engine bitgleich.
  */
-// TODO(HR) M5: durch den dichtesten Bezirk von Port Solano ersetzen, Messungen wiederholen.
+// Testlevel: fog-load und capture messen seit M5 auf Port Solano (Neonmeile bei Nacht). Das
+// Blockviertel bleibt für Tests des Fog-of-War aus M3, die eine kleine, feste Karte brauchen.
 
 /** 20° um X: Rampe steigt in +Z-Richtung an. */
 const ROT_X_NEG_20: Quat = [-0.17364817766693033, 0, 0, 0.984807753012208];

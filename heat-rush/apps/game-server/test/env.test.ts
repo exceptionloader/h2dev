@@ -1,6 +1,13 @@
 import { FOGTEST_LEVEL, type LevelDef } from '@heatrush/content';
-import { Button, Weather, packEnv, type Env, type InputMessage } from '@heatrush/protocol';
-import { SimWorld, VIEW_RANGE, displayRange } from '@heatrush/sim';
+import {
+  Button,
+  WEATHER_RAMP_TICKS,
+  Weather,
+  packEnv,
+  type Env,
+  type InputMessage,
+} from '@heatrush/protocol';
+import { DAY, SimWorld, VIEW_RANGE, displayRange, steadyEnv, viewRangeAt } from '@heatrush/sim';
 import { afterEach, describe, expect, it } from 'vitest';
 import {
   DEFAULT_LIMITS,
@@ -90,18 +97,42 @@ const gets = (viewer: Actor, target: Actor): boolean =>
 // ---------------------------------------------------------------------------
 
 describe('Zustand des Shards (docs/design/M3.md 4.10)', () => {
-  it('ist ohne Angabe klar und Tag, und der Client erfährt ihn im Welcome', async () => {
+  it('ist ohne Angabe klar und Tag, und der Client erfährt ihn mit Env nach Welcome', async () => {
     await setup(CLEAR_DAY, { env: undefined as unknown as Env });
-    expect(env.current()).toEqual(CLEAR_DAY);
-    expect(join('a').conn.welcome()!.env).toBe(0);
+    // Seit M5 ist der Zustand EnvState (docs/design/M5.md 2.3): Tageszeit ab Tick 0, festes Wetter.
+    expect(env.current()).toEqual(steadyEnv(Weather.Clear, 0, 0));
+    expect(env.isNight()).toBe(false);
+    const first = join('a').conn;
+    expect(first.welcome()!.levelHash).toBe(0);
+    expect(first.envs()).toEqual([{ type: 'env', ...steadyEnv(Weather.Clear, 0, 0) }]);
+    // Env kommt direkt nach Welcome und Round, vor dem ersten Snapshot.
+    const types = first.sent.map((m) => m.type);
+    expect(types.slice(0, 3)).toEqual(['welcome', 'round', 'env']);
     h.dispose();
 
     await setup({ weather: Weather.Fog, night: true });
-    expect(env.current()).toEqual({ weather: Weather.Fog, night: true });
-    const welcome = join('a').conn.welcome()!;
-    expect(welcome.env).toBe(packEnv({ weather: Weather.Fog, night: true }));
+    expect(env.current()).toEqual(steadyEnv(Weather.Fog, DAY.midnight, 0));
+    expect(env.isNight()).toBe(true);
+    const message = join('a').conn.env()!;
+    expect(packEnv({ weather: message.weather, night: true })).toBe(
+      packEnv({ weather: Weather.Fog, night: true }),
+    );
     // Der Client blendet danach kurz vor der Übertragungsdistanz in Dunst aus.
-    expect(displayRange(welcome.env)).toBeCloseTo(0.9 * VIEW_RANGE.fog);
+    expect(displayRange(message, h.shard.currentTick, true)).toBeCloseTo(0.9 * VIEW_RANGE.fog);
+  });
+
+  it('schickt Env alle 900 Ticks an alle, mit dem Stand dieses Ticks', async () => {
+    await setup(CLEAR_DAY);
+    const a = join('a');
+    const before = a.conn.envs().length;
+    const start = h.shard.currentTick;
+    const next = Math.ceil((start + 1) / 900) * 900;
+    run(next - start + 1, [a, {}]);
+    expect(a.conn.envs().length).toBe(before + 1);
+    // Das nächste Wetter steht nie darin: nur Stand, Ausgangswetter und Restdauer.
+    expect(Object.keys(a.conn.env()!).sort()).toEqual(
+      ['dayPhase', 'from', 'rampLeft', 'tick', 'type', 'weather'].sort(),
+    );
   });
 
   it('bleibt für die ganze Runde fest und lässt sich über current() nicht verstellen', async () => {
@@ -110,13 +141,14 @@ describe('Zustand des Shards (docs/design/M3.md 4.10)', () => {
     const current = env.current();
     expect(Object.isFrozen(current)).toBe(true);
     expect(() => {
-      (current as { night: boolean }).night = false;
+      (current as { weather: number }).weather = Weather.Clear;
     }).toThrow(TypeError);
     place(a, 0);
     run(300, [a, { moveZ: 127, buttons: Button.Sprint | Button.Fire }]);
     // Dasselbe Objekt in jedem Tick: Die Abfrage legt im Tick nichts an.
     expect(env.current()).toBe(current);
-    expect(env.current()).toEqual({ weather: Weather.Rain, night: true });
+    expect(env.current()).toEqual(steadyEnv(Weather.Rain, DAY.midnight, 0));
+    expect(env.isNight()).toBe(true);
   });
 
   it('lehnt einen ungültigen Zustand beim Start ab, nicht erst im Tick', async () => {
@@ -130,7 +162,7 @@ describe('Zustand des Shards (docs/design/M3.md 4.10)', () => {
     const system = new EnvSystem(given);
     given.night = false;
     given.weather = Weather.Clear;
-    expect(system.current()).toEqual({ weather: Weather.Fog, night: true });
+    expect(system.current()).toEqual(steadyEnv(Weather.Fog, DAY.midnight, 0));
 
     const sim = await SimWorld.create(STRIP);
     try {
@@ -337,5 +369,69 @@ describe('Die Sichtweite gilt im Server: Angriff Fullbright und No Fog (docs/des
     run(8);
     expect(gets(lit, dark)).toBe(true);
     expect(gets(dark, lit)).toBe(true);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Seit M5: Wetterfolge und Übergänge (docs/design/M5.md 4.8)
+// ---------------------------------------------------------------------------
+
+describe('Wetterfolge (docs/design/M5.md 4.8)', () => {
+  const RAINY = {
+    env: {
+      sectionMinTicks: 900,
+      sectionMaxTicks: 900,
+      clearPct: 0,
+      rainPct: 100,
+      fogPct: 0,
+      // Ohne den regelmäßigen Versand: Env kommt nur, weil das Wetter wechselt.
+      broadcastTicks: 1_000_000,
+    },
+  };
+
+  it('beginnt klar und wechselt nach dem ersten Abschnitt, Env geht im Tick des Wechsels an alle', async () => {
+    await setup(CLEAR_DAY, { env: undefined as unknown as Env, limits: RAINY });
+    expect(env.current().weather).toBe(Weather.Clear);
+    const a = join('a');
+    const before = a.conn.envs().length;
+    while (h.shard.currentTick < 899) run(1, [a, {}]);
+    expect(env.current().weather).toBe(Weather.Clear);
+    expect(a.conn.envs().length).toBe(before);
+    run(1, [a, {}]);
+    expect(h.shard.currentTick).toBe(900);
+    expect(env.current()).toEqual({
+      tick: 900,
+      dayPhase: env.current().dayPhase,
+      weather: Weather.Rain,
+      from: Weather.Clear,
+      rampLeft: WEATHER_RAMP_TICKS,
+    });
+    expect(a.conn.envs().length).toBe(before + 1);
+    expect(a.conn.env()).toEqual({ type: 'env', ...env.current() });
+  });
+
+  it('die Sichtweite folgt im Übergang viewRangeAt und endet bei der Sichtweite im Regen', async () => {
+    await setup(CLEAR_DAY, { env: undefined as unknown as Env, limits: RAINY });
+    const a = join('a');
+    place(a, -280);
+    while (h.shard.currentTick < 900 + WEATHER_RAMP_TICKS / 2) run(1, [a, {}]);
+    const tick = h.shard.currentTick;
+    const range = env.viewRange(a.player);
+    expect(range).toBeCloseTo(viewRangeAt(env.current(), tick, false), 6);
+    expect(range).toBeLessThan(VIEW_RANGE.clear);
+    expect(range).toBeGreaterThan(VIEW_RANGE.rain);
+    while (h.shard.currentTick < 900 + WEATHER_RAMP_TICKS) run(1, [a, {}]);
+    expect(env.viewRange(a.player)).toBeCloseTo(VIEW_RANGE.rain, 6);
+  });
+
+  it('Angriff Wetter vorhersagen: Vor dem Wechsel steht das nächste Wetter in keiner Nachricht', async () => {
+    await setup(CLEAR_DAY, { env: undefined as unknown as Env, limits: RAINY });
+    const a = join('a');
+    while (h.shard.currentTick < 899) run(1, [a, {}]);
+    // Alles, was der Client bis hierher bekam, nennt nur klares Wetter.
+    for (const message of a.conn.envs()) {
+      expect(message.weather).toBe(Weather.Clear);
+      expect(message.from).toBe(Weather.Clear);
+    }
   });
 });

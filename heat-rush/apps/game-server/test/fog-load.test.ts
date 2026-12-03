@@ -3,7 +3,7 @@ import { cpus } from 'node:os';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { FOGTEST_LEVEL, FOGTEST_MARKS } from '@heatrush/content';
-import { TICK_MS, TICK_RATE } from '@heatrush/protocol';
+import { ServerOp, TICK_MS, TICK_RATE } from '@heatrush/protocol';
 import {
   CrowdBot,
   FogClient,
@@ -34,6 +34,26 @@ import {
   resolveLimits,
   type StatName,
 } from '../src/index';
+import {
+  DENSEST_DISTRICT,
+  DRIVE_BUDGETS,
+  SystemTimer,
+  createPortSolanoShard,
+  describeDriveLoad,
+  ensurePortSolanoPvs,
+  fleetTick,
+  joinFleet,
+  percentiles as fleetPercentiles,
+  portSolanoTilesDir,
+  runDriveLoad,
+  writeMeasurement as writeDriveMeasurement,
+} from '../../../tools/bots/src/index';
+import {
+  createPedestrianProbe,
+  type InterestSystem,
+  type PedestrianProbe,
+} from '../src/systems/interest';
+import type { PedestriansSystem } from '../src/systems/pedestrians';
 import { SECRET } from './helpers';
 
 /**
@@ -346,6 +366,235 @@ describe('Sichtbarkeit unter Last (Blockviertel, echter Worker, gebackene Tabell
       expect(result.counters.vis_budget_exceeded_total ?? 0).toBe(0);
       expect(result.passP99Ms).toBeLessThanOrEqual(resolveLimits().fog.passBudgetMs);
       expect(result.raysPerSecond).toBeLessThanOrEqual(60_000);
+    },
+  );
+});
+
+/**
+ * Seit M5 (docs/design/M5.md 8.3 "Sichtbarkeit unter Last"): Port Solano, Neonmeile bei Nacht,
+ * 80 Bots, davon 40 am Steuer, voller NPC-Verkehr, echter Worker mit gebackener Tabelle. Geprüft
+ * wird der Worker: p99 eines Durchlaufs, Strahlen pro Sekunde, kein Rückfall. Die Zeiten des
+ * Haupt-Threads misst load-drive.test.ts. FOG_LOAD_PS_TICKS stellt die Länge ein.
+ */
+describe('Sichtbarkeit unter Last (Port Solano mit Fahrzeugen und NPCs)', () => {
+  it(
+    '80 Bots, 40 davon fahrend: Worker p99 ≤ 10 ms, höchstens 60.000 Strahlen/s, kein Rückfall',
+    // Zeiten hängen an der Maschine: Ein zweiter Versuch fängt Ausreißer durch andere Prozesse ab.
+    { timeout: 1_200_000, retry: 1 },
+    async () => {
+      portSolanoTilesDir();
+      ensurePortSolanoPvs();
+      const result = await runDriveLoad({
+        secret: SECRET,
+        players: 80,
+        drivers: 40,
+        ticks: Number(process.env.FOG_LOAD_PS_TICKS ?? 900),
+      });
+      console.log(describeDriveLoad('fog-load Port Solano (80 Bots, 40 fahrend)', result));
+      writeDriveMeasurement('fog-load-portsolano', result);
+      expect(result.kicks).toBe(0);
+      expect(result.protocolErrors).toBe(0);
+      expect(result.vis.workerRestarts).toBe(0);
+      expect(result.vis.fallbacks).toBe(0);
+      expect(result.counters.vis_worker_down ?? 0).toBe(0);
+      expect(result.vis.durationP99Ms).toBeLessThanOrEqual(resolveLimits().fog.passBudgetMs);
+      expect(result.raysPerSecond).toBeLessThanOrEqual(60_000);
+      // Der Verkehr läuft voll: Der Worker rechnet die NPCs mit.
+      expect(result.npc.driving).toBe(resolveLimits().traffic.maxDriving);
+      expect(result.npc.pedestrians).toBe(resolveLimits().ped.maxInstances);
+    },
+  );
+});
+
+/**
+ * Messung für die Entscheidung M5-2 (docs/ENTSCHEIDUNGEN.md, Entwurf M5 10.2 Frage 2): Was
+ * kosten Passanten bis 40 m, wenn sie wie Figuren behandelt werden, also mit Strahlen geprüft,
+ * nur bei Sichtkontakt übertragen und mit 30 Hz statt 10 oder 5 Hz? Zwei Läufe mit demselben
+ * Startwert, Port Solano, Neonmeile bei Nacht, 48 Bots (die Hälfte am Steuer), 200 Passanten,
+ * echter Worker mit gebackener Tabelle: einmal wie in Produktion, einmal mit dem Messschalter
+ * InterestSystem.pedestrianProbe. Die Voreinstellung in Produktion bleibt aus.
+ *
+ * Kein Budget: Der Test druckt die Werte (Quelle für docs/M5.md) und prüft nur, dass die Messung
+ * wirklich stattfand. Zeitmessung, deshalb in der Gruppe fog-load allein. FOG_LOAD_PED_TICKS
+ * stellt die Länge ein.
+ */
+const PED_PLAYERS = 48;
+const PED_DRIVERS = 24;
+const PROBE_RANGE = 40;
+
+interface PedestrianMeasurement {
+  /** Strahlen und Sphere-Casts des Workers pro Sekunde. */
+  raysPerSecond: number;
+  /** Durchläufe des Workers und ihr 99. Perzentil (größtes Fenster) in ms. */
+  passes: number;
+  workerP99Ms: number;
+  fallbacks: number;
+  /** Bytes pro Client und Sekunde (alle Nachrichten) und größter Snapshot. */
+  bytesPerClientSecond: number;
+  maxSnapshotBytes: number;
+  /** Anteil net (interest und Snapshots) pro Tick in ms. */
+  netP50Ms: number;
+  netP99Ms: number;
+  tickP99Ms: number;
+  /** Höchststand der Passanten im Lauf. */
+  pedestrians: number;
+  /** Im Mittel pro Betrachter übertragene Figuren (mit Passanten). */
+  entitiesPerViewer: number;
+  kicks: number;
+  protocolErrors: number;
+}
+
+async function measurePedestrians(
+  probe: PedestrianProbe | null,
+  ticks: number,
+): Promise<PedestrianMeasurement> {
+  const clock = { now: 1_000_000 };
+  const telemetry = new MemoryTelemetry();
+  const rig = await createPortSolanoShard({
+    secret: SECRET,
+    maxPlayers: PED_PLAYERS,
+    visibility: 'worker',
+    seed: 0xd21e,
+    telemetry,
+    now: () => clock.now,
+  });
+  try {
+    rig.shard.world.system<InterestSystem>('interest').pedestrianProbe = probe;
+    const bots = joinFleet(rig, {
+      bots: PED_PLAYERS,
+      drivers: PED_DRIVERS,
+      district: DENSEST_DISTRICT,
+      prefix: 'passant',
+    });
+    const bytes = bots.map(() => 0);
+    let maxSnapshot = 0;
+    bots.forEach((bot, index) => {
+      const connection = bot.link.connection;
+      const send = connection.send.bind(connection);
+      connection.send = (data) => {
+        bytes[index] = bytes[index]! + data.byteLength;
+        if (data[0] === ServerOp.Snapshot) maxSnapshot = Math.max(maxSnapshot, data.byteLength);
+        send(data);
+      };
+    });
+    const timer = new SystemTimer(rig.shard, { net: DRIVE_BUDGETS.net!.systems });
+    const pedestrians = rig.shard.world.system<PedestriansSystem>('pedestrians');
+    const warmup = 150;
+    const counters: Partial<Record<StatName, number>> = {};
+    const vis = emptyVisRow();
+    const windowP99: number[] = [];
+    const tickTimes: number[] = [];
+    let peakPedestrians = 0;
+    let entities = 0;
+    let samples = 0;
+    const collect = (): void => {
+      const stats = rig.shard.drainStats();
+      for (const [name, value] of Object.entries(stats.counters) as [StatName, number][]) {
+        counters[name] = (counters[name] ?? 0) + value;
+      }
+      addVisStats(vis, stats.vis);
+      if (stats.vis.passes > 0) windowP99.push(stats.vis.durationP99Ms);
+    };
+    for (let pass = 0; pass < warmup + ticks; pass++) {
+      if (pass === warmup) {
+        collect();
+        for (const name of Object.keys(counters) as StatName[]) delete counters[name];
+        Object.assign(vis, emptyVisRow());
+        windowP99.length = 0;
+        timer.reset();
+        bytes.fill(0);
+        maxSnapshot = 0;
+        if (probe !== null) Object.assign(probe, createPedestrianProbe(probe.range));
+      }
+      const elapsed = await fleetTick(rig, bots, clock);
+      timer.next();
+      if (pass < warmup) continue;
+      tickTimes.push(elapsed);
+      peakPedestrians = Math.max(peakPedestrians, pedestrians.count());
+      if (pass % 150 === 0) {
+        collect();
+        for (const bot of bots) entities += bot.client.entities.size;
+        samples += bots.length;
+      }
+    }
+    collect();
+    const seconds = ticks / TICK_RATE;
+    const net = fleetPercentiles(timer.samples.get('net') ?? []);
+    return {
+      raysPerSecond: vis.rays / seconds,
+      passes: vis.passes,
+      workerP99Ms: windowP99.length > 0 ? Math.max(...windowP99) : 0,
+      fallbacks: vis.fallbacks,
+      bytesPerClientSecond: bytes.reduce((sum, value) => sum + value, 0) / bots.length / seconds,
+      maxSnapshotBytes: maxSnapshot,
+      netP50Ms: net.p50,
+      netP99Ms: net.p99,
+      tickP99Ms: fleetPercentiles(tickTimes).p99,
+      pedestrians: peakPedestrians,
+      entitiesPerViewer: samples > 0 ? entities / samples : 0,
+      kicks: telemetry.count('kick'),
+      protocolErrors: bots.reduce((sum, bot) => sum + bot.client.protocolErrors, 0),
+    };
+  } finally {
+    await rig.dispose();
+  }
+}
+
+function describePedestrians(title: string, result: PedestrianMeasurement): string {
+  return (
+    `${title}: ${result.raysPerSecond.toFixed(0)} Strahlen/s, Worker ${result.passes} ` +
+    `Durchläufe, p99 ${result.workerP99Ms.toFixed(2)} ms, Rückfälle ${result.fallbacks}; ` +
+    `${(result.bytesPerClientSecond / 1000).toFixed(2)} kB/s pro Client, größter Snapshot ` +
+    `${result.maxSnapshotBytes} B; net p50 ${result.netP50Ms.toFixed(2)} ms, p99 ` +
+    `${result.netP99Ms.toFixed(2)} ms; Tick p99 ${result.tickP99Ms.toFixed(2)} ms; ` +
+    `${result.pedestrians} Passanten, im Mittel ${result.entitiesPerViewer.toFixed(1)} Figuren ` +
+    `pro Betrachter`
+  );
+}
+
+describe('Messung: Passanten wie Figuren (Port Solano, Neonmeile bei Nacht)', () => {
+  it(
+    `misst, was Passanten bis ${PROBE_RANGE} m mit Strahlen und 30 Hz kosten (48 Bots, 200 Passanten)`,
+    { timeout: 1_800_000 },
+    async () => {
+      portSolanoTilesDir();
+      ensurePortSolanoPvs();
+      const ticks = Number(process.env.FOG_LOAD_PED_TICKS ?? 900);
+      const plain = await measurePedestrians(null, ticks);
+      const probe = createPedestrianProbe(PROBE_RANGE);
+      const probed = await measurePedestrians(probe, ticks);
+      const slotsPerFrame = probe.frames > 0 ? probe.slotted / probe.frames : 0;
+      console.log(describePedestrians('Passanten wie heute (Plan-Regel, 10/5 Hz)', plain));
+      console.log(describePedestrians(`Passanten bis ${PROBE_RANGE} m wie Figuren`, probed));
+      console.log(
+        `Mehrkosten: ${(probed.raysPerSecond - plain.raysPerSecond).toFixed(0)} Strahlen/s, ` +
+          `Worker p99 ${(probed.workerP99Ms - plain.workerP99Ms).toFixed(2)} ms, ` +
+          `${((probed.bytesPerClientSecond - plain.bytesPerClientSecond) / 1000).toFixed(2)} kB/s ` +
+          `pro Client, net p99 ${(probed.netP99Ms - plain.netP99Ms).toFixed(2)} ms; im Mittel ` +
+          `${slotsPerFrame.toFixed(1)} Passanten pro Frame in der Berechnung (höchstens ` +
+          `${probe.peak}), ${probe.overflow} Mal ohne freien Platz; Entscheidungen bis ` +
+          `${PROBE_RANGE} m: ${probe.seen} gesehen, ${probe.hidden} verdeckt, ${probe.planned} ` +
+          `nach Plan-Regel (Zeile kannte den Platz noch nicht)`,
+      );
+      writeDriveMeasurement('fog-load-pedestrians', {
+        cpu: cpus()[0]?.model ?? 'unbekannt',
+        cores: cpus().length,
+        ticks,
+        range: PROBE_RANGE,
+        plain,
+        probed,
+        probe: { ...probe, slotsPerFrame },
+      });
+
+      // Nur die Gültigkeit der Messung, kein Budget: Beide Läufe hatten die volle Menge, und
+      // der Schalter hat wirklich Passanten in die Berechnung gebracht.
+      for (const result of [plain, probed]) {
+        expect(result.kicks).toBe(0);
+        expect(result.protocolErrors).toBe(0);
+        expect(result.pedestrians).toBe(resolveLimits().ped.maxInstances);
+      }
+      expect(probe.frames).toBeGreaterThanOrEqual(ticks);
+      expect(probe.slotted).toBeGreaterThan(0);
     },
   );
 });

@@ -19,7 +19,7 @@ import {
   type KnownPoint,
   type SelfState,
 } from '@heatrush/protocol';
-import { ROUND, extractionTicks } from '@heatrush/sim';
+import { ROUND, extractionTicks, speedOf } from '@heatrush/sim';
 import { isLoopContent, type ExtractionPointDef } from '../content/loop.server';
 import type { LedgerOutcome } from '../ledger/types';
 import type { LootRunEnd } from '../telemetry';
@@ -34,8 +34,11 @@ import type {
   LootApi,
   MovementApi,
   RoundApi,
+  Vehicle,
+  VehiclesApi,
 } from './api';
 import { roundRunning } from './round';
+import type { StreetSystem } from './streetcrime';
 import type { LeaveReason } from './system';
 
 export interface ExtractState {
@@ -49,6 +52,8 @@ export interface ExtractState {
   reports?: number[];
   /** Ausstehende Buchung extract, 0 oder fehlt = keine. */
   opSeq?: number;
+  /** Seit M5: Diebesgut auf Rädern dieser Extraction (Vehicle.id), 0 oder fehlt = keins. */
+  vehicle?: number;
   /** Zuletzt gesendetes Self.Extract. Wird nie verändert, nur ersetzt. */
   wire?: ExtractWire;
 }
@@ -106,6 +111,7 @@ export class ExtractionSystem implements ExtractionApi {
   private life: LifeSource | undefined;
   private interact: InteractSystem | undefined;
   private movement: MovementApi | undefined;
+  private vehicles: VehiclesApi | undefined;
   /** opSeq -> Figur der ausstehenden Buchung extract. */
   private readonly bookings = new Map<number, Player>();
 
@@ -119,6 +125,7 @@ export class ExtractionSystem implements ExtractionApi {
     this.life = world.findSystem<LifeSource & { name: string }>('lifecycle');
     this.interact = world.findSystem<InteractSystem>('interact');
     this.movement = world.findSystem<MovementApi>('movement');
+    this.vehicles = world.findSystem<VehiclesApi>('vehicles');
     // 4 von 6 zufällig: Fisher-Yates mit dem Zufall der Welt. Die Auswahl wechselt jede Runde.
     const ids = this.points.map((point) => point.id as number);
     for (let i = ids.length - 1; i > 0; i--) {
@@ -156,6 +163,7 @@ export class ExtractionSystem implements ExtractionApi {
       lastReport: -1,
       reports: [],
       opSeq: 0,
+      vehicle: 0,
       wire: EMPTY_WIRE,
     };
   }
@@ -179,10 +187,14 @@ export class ExtractionSystem implements ExtractionApi {
       return ActionError.InvalidState;
     }
     const carried = this.loot?.carried(player);
-    if (!carried || carried.items === 0 || !roundRunning(this.round)) {
+    // Seit M5 (4.6): Wer das Diebesgut seines Teams fährt, hat auch ohne getragene Beute etwas
+    // abzugeben.
+    const lootVehicle = this.street()?.driverLootVehicle(player);
+    if (!carried || (carried.items === 0 && !lootVehicle) || !roundRunning(this.round)) {
       return ActionError.InvalidState;
     }
     if (state.phase !== ExtractPhase.None || carried.locked) return ActionError.Busy;
+    if (lootVehicle?.locked) return ActionError.Busy;
     // Ein Stück, das noch genommen oder gebucht wird, gehört schon zur Beute.
     const loot = player.comp.loot;
     if (loot.taking || loot.pending !== null) return ActionError.Busy;
@@ -195,6 +207,7 @@ export class ExtractionSystem implements ExtractionApi {
       !this.active.has(point.id) ||
       !this.inZone(player, point) ||
       !this.fitsPoint(carried.weight, carried.volume, point) ||
+      !this.fitsVehicle(player, point, lootVehicle) ||
       this.interact?.canAct(player) === false
     ) {
       return ActionError.Denied;
@@ -202,6 +215,7 @@ export class ExtractionSystem implements ExtractionApi {
     state.point = point.id;
     state.progress = 0;
     state.phase = ExtractPhase.Running;
+    state.vehicle = lootVehicle?.id ?? 0;
     this.reportStart(player, point.id);
     return ACTION_OK;
   }
@@ -218,21 +232,28 @@ export class ExtractionSystem implements ExtractionApi {
     state.phase = ExtractPhase.None;
     state.point = 0;
     state.progress = 0;
+    const vehicle = this.bookedVehicle(state);
+    state.vehicle = 0;
     const result = outcome.result;
     const loot = this.loot;
     if (!result.ok || result.data.kind !== 'extract') {
-      if (!result.ok && result.error === 'conflict') {
+      const gone = !result.ok && result.error === 'conflict';
+      if (gone) {
         // Die Items sind nicht mehr im Umlauf: Der Shard übernimmt den Stand der Datenbank.
         loot?.removeAll(player);
       } else {
         loot?.unlock(player);
       }
+      if (vehicle) this.street()?.unlockExtract(vehicle, gone);
       if (present) this.notify(player, BookingCode.Rejected);
       return;
     }
     loot?.endRun?.(player, 'extracted');
     loot?.removeAll(player);
+    // Das Fahrzeug verschwindet erst nach dem Commit (Abschnitt 7 "Dupe"). Insassen steigen aus.
+    if (vehicle) this.street()?.onExtracted(vehicle);
     if (!present) return;
+    if (player.mount !== null) this.vehicles?.eject(player, 'leave');
     this.heat?.clear(player);
     this.movement?.detach(player, player.state);
     this.life?.setStatus(player, PlayerStatus.Extracted, ROUND.reentryTicks);
@@ -271,7 +292,9 @@ export class ExtractionSystem implements ExtractionApi {
 
   writeSelf(player: Player, out: SelfState): void {
     const state = player.comp.extract;
-    const carrying = (this.loot?.carried(player).items ?? 0) > 0;
+    const carrying =
+      (this.loot?.carried(player).items ?? 0) > 0 ||
+      this.street()?.driverLootVehicle(player) !== undefined;
     const points = carrying ? this.known : NO_POINTS;
     const left =
       state.phase === ExtractPhase.Running
@@ -340,6 +363,11 @@ export class ExtractionSystem implements ExtractionApi {
     // Läuft für das Konto noch eine andere Buchung, wartet die Extraction einen Tick.
     if (!ledger.healthy() || ledger.busy(player)) return;
     const itemIds = carriedIds(player);
+    // Das Diebesgut auf Rädern ist ab jetzt gesperrt: Niemand steigt ein, niemand stellt sicher.
+    const vehicle = this.bookedVehicle(state);
+    const vehicleItem = vehicle ? this.street()?.lockForExtract(vehicle) : undefined;
+    if (vehicleItem === undefined) state.vehicle = 0;
+    else itemIds.push(vehicleItem);
     if (itemIds.length === 0) {
       this.stop(player);
       return;
@@ -362,14 +390,23 @@ export class ExtractionSystem implements ExtractionApi {
     state.phase = ExtractPhase.None;
     state.point = 0;
     state.progress = 0;
+    state.vehicle = 0;
   }
 
   private stillValid(player: Player, point: ExtractionPointDef): boolean {
     if (!roundRunning(this.round) || player.detached) return false;
     if (this.statusOf(player) !== PlayerStatus.Alive) return false;
     const carried = this.loot?.carried(player);
-    if (!carried || carried.items === 0) return false;
+    const state = player.comp.extract;
+    // Mit dem Fahrzeug begonnen: Der Fahrer bleibt am Steuer desselben Diebesguts.
+    let vehicle: Vehicle | undefined;
+    if ((state.vehicle ?? 0) !== 0) {
+      vehicle = this.street()?.driverLootVehicle(player);
+      if (vehicle?.id !== state.vehicle) return false;
+    }
+    if (!carried || (carried.items === 0 && !vehicle)) return false;
     if (!this.fitsPoint(carried.weight, carried.volume, point)) return false;
+    if (!this.fitsVehicle(player, point, vehicle)) return false;
     // Ein Versteck oder eine ungültige Position: Die Figur wirkt nicht, sie extrahiert auch nicht.
     if (this.interact?.canAct(player) === false) return false;
     return this.inZone(player, point);
@@ -382,6 +419,31 @@ export class ExtractionSystem implements ExtractionApi {
     const dz = at.z - point.center[2];
     if (dx * dx + dz * dz > point.radius * point.radius) return false;
     return Math.abs(at.y - point.center[1]) <= this.world.limits.extract.heightRange;
+  }
+
+  /**
+   * Seit M5 (4.6, 4.10): Punkt 6 (footOnly) lehnt Insassen ab. Mit Diebesgut auf Rädern steht
+   * das Fahrzeug höchstens mit extractMaxSpeed (1 m/s).
+   */
+  private fitsVehicle(
+    player: Player,
+    point: ExtractionPointDef,
+    vehicle: Vehicle | undefined,
+  ): boolean {
+    if (point.footOnly && player.mount !== null) return false;
+    if (!vehicle) return true;
+    return speedOf(vehicle.state) <= this.world.limits.street.extractMaxSpeed;
+  }
+
+  /** Das Diebesgut dieser Extraction, wenn es noch in der Welt ist. */
+  private bookedVehicle(state: ExtractState): Vehicle | undefined {
+    const id = state.vehicle ?? 0;
+    return id === 0 ? undefined : this.world.vehicles.get(id);
+  }
+
+  private street(): StreetSystem | undefined {
+    const street = this.world.findSystem<StreetSystem>('street');
+    return typeof street?.driverLootVehicle === 'function' ? street : undefined;
   }
 
   /** Punkt 6 (Kanal) nimmt nur kleine Beute: höchstens 10 kg und 30 l. */

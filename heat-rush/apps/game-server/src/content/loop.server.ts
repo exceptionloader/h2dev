@@ -7,7 +7,7 @@
  * NUR SERVERSEITIG. Nichts aus diesem Ordner darf in den Client gelangen (ESLint-Regel,
  * Vite-Plugin, check:bundle).
  */
-// TODO(HR) M5: Daten der Südstadt von Port Solano, platziert vom Level-Editor.
+// Testlevel: Ziele, Kameras und Punkte von Port Solano stehen in portsolano.server.ts (erzeugt).
 import {
   CAMERA_ID_BASE,
   CRIME_TARGET_ID_BASE,

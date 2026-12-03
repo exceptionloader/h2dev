@@ -2,7 +2,15 @@
 // liefern (Entwurf 8.1), deshalb stehen Eingabeprüfung und Fingerabdruck nur hier.
 import { createHash } from 'node:crypto';
 import type { ApiError, InventoryLine, ShardOp, ShardOutcome } from './contract';
-import { bountyCash, ECONOMY, pairFactorPct, rankForSeize, repForValue } from './rules';
+import {
+  bountyCash,
+  CRIME_KIND_MAX,
+  ECONOMY,
+  isVehicleSku,
+  pairFactorPct,
+  rankForSeize,
+  repForValue,
+} from './rules';
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 
@@ -89,7 +97,7 @@ export function validateOp(op: ShardOp): ShardOutcome | undefined {
       if (
         !isAccountId(op.accountId) ||
         !isText(op.targetKey, 64) ||
-        !isInt(op.crime, 1, 6) ||
+        !isInt(op.crime, 1, CRIME_KIND_MAX) ||
         !isInt(op.tick, 0, 0x7fff_ffff) ||
         typeof op.reported !== 'boolean' ||
         typeof op.useCharge !== 'boolean'
@@ -193,6 +201,13 @@ export function checkSellShape(period: number, itemIds: unknown): ApiError | und
 
 export function qtyOf(inv: InventoryLine[], sku: string): number {
   return inv.find((l) => l.sku === sku)?.qty ?? 0;
+}
+
+/** Fahrzeug-SKUs eines Bestands, sortiert und ohne Doppel (docs/design/M5.md 5.2, enter). */
+export function vehicleSkus(inv: InventoryLine[]): string[] {
+  const out = new Set<string>();
+  for (const line of inv) if (line.qty > 0 && isVehicleSku(line.sku)) out.add(line.sku);
+  return [...out].sort();
 }
 
 /**

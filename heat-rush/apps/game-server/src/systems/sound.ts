@@ -17,7 +17,7 @@ import type { EventRecipients } from '../net/events';
 import { VIS_SLOTS } from '../visibility/types';
 import type { Player } from '../world/player';
 import type { World } from '../world/world';
-import type { HideSystem, InterestSystem, SoundSystem as SoundApi } from './api';
+import type { HideSystem, InterestSystem, SoundSystem as SoundApi, Vehicle } from './api';
 import type { LeaveReason } from './system';
 
 /**
@@ -68,8 +68,10 @@ interface StatusSource {
 
 /** Ein Geräusch, das auf die Verteilung wartet. Die Einträge werden wiederverwendet. */
 interface Noise {
-  /** Die Figur, null für ein Geräusch an einem Ort (Alarm, Hubschrauber). */
+  /** Die Figur, null für ein Geräusch an einem Ort (Alarm, Hubschrauber) oder ein Fahrzeug. */
   source: Player | null;
+  /** Seit M5: das Fahrzeug. Wer es im Snapshot hat, bekommt das Geräusch nicht. */
+  vehicle: Vehicle | null;
   /** Shard-ID der Figur oder Objekt-ID des Orts (beide Bereiche überschneiden sich nicht). */
   sourceId: number;
   kind: SoundKind;
@@ -117,6 +119,27 @@ const UNITS_PER_RADIAN = ANGLE_UNITS_PER_TURN / (2 * Math.PI);
 const MAX_RANGE_SPREAD = 0.9;
 
 /**
+ * Seit M5 (4.9): Hörweiten der Fahrzeug-Geräusche in Metern. Die Limits kennen sie noch nicht
+ * (docs/OFFEN.md), darum stehen sie hier.
+ */
+export const VEHICLE_SOUND_RANGE = Object.freeze({
+  engine: 60,
+  siren: 150,
+  crash: 80,
+  tires: 40,
+});
+/**
+ * Ein Dauergeräusch (Motor, Sirene) geht alle so viele Ticks hinaus, also höchstens 2 pro Sekunde
+ * und Paar aus Hörer und Fahrzeug. Jedes Fahrzeug hat seine eigene Phase (Vehicle.id).
+ */
+export const LOOP_INTERVAL_TICKS = TICK_RATE / 2;
+/**
+ * Quellen-ID eines Fahrzeugs: über allen Shard-IDs und Objekt-IDs, damit seine Abweichung pro
+ * Hörer eine eigene bleibt. Motor und Sirene teilen sie (eine Richtung pro Fahrzeug).
+ */
+export const VEHICLE_SOURCE_BASE = 0x2000_0000;
+
+/**
  * Geräusche (docs/design/M3.md 4.9, Prompt 8.2): Schritte, Schüsse, Türen und Verstecke als
  * grobe Richtung für Hörer, denen die Quelle nicht übertragen wird. Besitzt player.comp.sound:
  * die Schritt-Phase pro Quelle und die Abweichung pro Paar aus Hörer und Quelle.
@@ -138,8 +161,10 @@ const MAX_RANGE_SPREAD = 0.9;
  * - Tote und Häftlinge hören nichts (sie sehen auch nichts, Prompt 8.2 "Globale Kanäle"). Wer
  *   im Versteck sitzt, hört, macht selbst aber kein Geräusch.
  * - Pro Hörer und Tick höchstens Limits.sound.maxPerTick Geräusche, die nächsten zuerst.
+ * - Seit M5: Fahrzeuge (4.9). Motor (wer am Steuer sitzt) und Sirene laufen als Dauergeräusch,
+ *   das alle LOOP_INTERVAL_TICKS Ticks hinausgeht. Aufprall und Reifen einzeln. Wer das
+ *   Fahrzeug im Snapshot hat, bekommt nichts. NPC-Verkehr macht keine Geräusch-Ereignisse.
  */
-// TODO(HR) M5: Dauergeräusche (Motor, Sirene) mit höchstens 2 Aktualisierungen pro Sekunde.
 export class SoundSystem implements SoundApi {
   readonly name = 'sound';
   /** Geräusche, die wegen MAX_QUEUED_NOISES verworfen wurden. Soll 0 sein. */
@@ -154,6 +179,12 @@ export class SoundSystem implements SoundApi {
   private queued = 0;
   /** Objekt-ID -> Tick des letzten Geräuschs an diesem Ort. */
   private readonly placeTicks = new Map<number, number>();
+  /** Seit M5: Vehicle.id -> letzter Tick, in dem loop(vehicle, Siren) gemeldet wurde. */
+  private readonly sirenTicks = new Map<number, number>();
+  /** Seit M5: Vehicle.id -> letzter Tick, in dem loop(vehicle, Engine) gemeldet wurde. */
+  private readonly engineTicks = new Map<number, number>();
+  /** Arbeitsfeld für den Ort eines Fahrzeugs. */
+  private readonly vehicleAt = { x: 0, y: 0, z: 0 };
 
   // Arbeitsfelder der Verteilung. Die inneren Schleifen rechnen nur mit Zahlen aus flachen
   // Feldern. Im Tick entsteht pro gesendetem Geräusch nur der Umschlag für world.emit.
@@ -235,6 +266,28 @@ export class SoundSystem implements SoundApi {
    * sourceId ist die Objekt-ID. Höchstens eins pro Sekunde und Ort, häufigere Aufrufe verfallen.
    * Hörer bekommen es wie jedes andere Geräusch: Sektor, Stufe, Lautstärke, nie den Ort.
    */
+  /**
+   * Seit M5: Das Dauergeräusch läuft in diesem Tick (ein Aufruf pro Tick und Fahrzeug, solange
+   * es läuft). Hinaus geht es in loops(), höchstens alle LOOP_INTERVAL_TICKS Ticks.
+   */
+  loop(vehicle: Vehicle, kind: SoundKind): void {
+    if (vehicle.origin === 'npc') return;
+    if (kind === SoundKind.Siren) this.sirenTicks.set(vehicle.id, this.world.tick);
+    else if (kind === SoundKind.Engine) this.engineTicks.set(vehicle.id, this.world.tick);
+  }
+
+  /** Seit M5: Aufprall oder Reifen am Ort des Fahrzeugs. NPC-Verkehr bleibt still. */
+  vehicleNoise(vehicle: Vehicle, kind: SoundKind): void {
+    if (vehicle.origin === 'npc') return;
+    const range =
+      kind === SoundKind.Crash
+        ? VEHICLE_SOUND_RANGE.crash
+        : kind === SoundKind.Tires
+          ? VEHICLE_SOUND_RANGE.tires
+          : 0;
+    this.pushVehicle(vehicle, kind, range);
+  }
+
   noiseAt(sourceId: number, position: Vec3, kind: SoundKind): void {
     if (kind !== SoundKind.Alarm && kind !== SoundKind.Helicopter) return;
     const tick = this.world.tick;
@@ -258,6 +311,46 @@ export class SoundSystem implements SoundApi {
     // entschieden. Danach die Schritte dieses Ticks, sie warten wie alles andere einen Tick.
     this.deliver(tick);
     this.steps();
+    this.loops(tick);
+  }
+
+  /**
+   * Dauergeräusche der Fahrzeuge (seit M5). Der Motor läuft, solange jemand am Steuer eines
+   * heilen Fahrzeugs sitzt, die Sirene, solange sie an ist oder ptools sie meldet. Jedes
+   * Fahrzeug ist alle LOOP_INTERVAL_TICKS Ticks dran, zu seiner eigenen Phase.
+   */
+  private loops(tick: number): void {
+    const vehicles = this.world.vehicles;
+    if (vehicles.size === 0) {
+      if (this.sirenTicks.size > 0) this.sirenTicks.clear();
+      if (this.engineTicks.size > 0) this.engineTicks.clear();
+      return;
+    }
+    for (const vehicle of vehicles.values()) {
+      if (vehicle.origin === 'npc') continue;
+      if ((tick + vehicle.id) % LOOP_INTERVAL_TICKS !== 0) continue;
+      const engine =
+        (vehicle.health > 0 && (vehicle.seats[0] ?? 0) !== 0) ||
+        tick - (this.engineTicks.get(vehicle.id) ?? -LOOP_INTERVAL_TICKS) <= 1;
+      if (engine) this.pushVehicle(vehicle, SoundKind.Engine, VEHICLE_SOUND_RANGE.engine);
+      const siren =
+        vehicle.siren || tick - (this.sirenTicks.get(vehicle.id) ?? -LOOP_INTERVAL_TICKS) <= 1;
+      if (siren) this.pushVehicle(vehicle, SoundKind.Siren, VEHICLE_SOUND_RANGE.siren);
+    }
+    // Abgeräumte Fahrzeuge fallen aus den Tabellen.
+    for (const id of this.sirenTicks.keys()) if (!vehicles.has(id)) this.sirenTicks.delete(id);
+    for (const id of this.engineTicks.keys()) if (!vehicles.has(id)) this.engineTicks.delete(id);
+  }
+
+  /** Ein Geräusch in der Mitte eines Fahrzeugs (Bodenpunkt plus halbe Höhe). */
+  private pushVehicle(vehicle: Vehicle, kind: SoundKind, range: number): void {
+    const state = vehicle.state;
+    const at = this.vehicleAt;
+    at.x = state.x;
+    at.y = state.y + vehicle.def.half.y;
+    at.z = state.z;
+    const noise = this.push(null, VEHICLE_SOURCE_BASE + vehicle.id, at, kind, range);
+    if (noise !== null) noise.vehicle = vehicle;
   }
 
   // -------------------------------------------------------------------------
@@ -337,20 +430,32 @@ export class SoundSystem implements SoundApi {
     at: Vec3,
     kind: SoundKind,
     range: number,
-  ): void {
+  ): Noise | null {
     // Die Vergleiche schließen NaN aus.
-    if (!(range > 0) || !Number.isFinite(at.x + at.y + at.z)) return;
+    if (!(range > 0) || !Number.isFinite(at.x + at.y + at.z)) return null;
     if (this.queued >= MAX_QUEUED_NOISES) {
       this.overflow++;
-      return;
+      return null;
     }
     let noise = this.queue[this.queued];
     if (noise === undefined) {
-      noise = { source, sourceId, kind, range, x: 0, y: 0, z: 0, tick: 0, cell: CELL_UNKNOWN };
+      noise = {
+        source,
+        vehicle: null,
+        sourceId,
+        kind,
+        range,
+        x: 0,
+        y: 0,
+        z: 0,
+        tick: 0,
+        cell: CELL_UNKNOWN,
+      };
       this.queue[this.queued] = noise;
     }
     this.queued++;
     noise.source = source;
+    noise.vehicle = null;
     noise.sourceId = sourceId;
     noise.kind = kind;
     noise.range = range;
@@ -361,6 +466,7 @@ export class SoundSystem implements SoundApi {
     noise.z = at.z;
     noise.tick = this.world.tick;
     noise.cell = CELL_UNKNOWN;
+    return noise;
   }
 
   // -------------------------------------------------------------------------
@@ -482,8 +588,10 @@ export class SoundSystem implements SoundApi {
     } else if (inReach <= DIRECT_LOOKUPS) {
       for (let index = 0; index < inReach; index++) {
         const order = candOrder[index]!;
-        const source = queue[order]!.source;
+        const noise = queue[order]!;
+        const source = noise.source;
         if (source !== null && interest.handleOf(listener, source) !== 0) continue;
+        if (noise.vehicle !== null && interest.seesVehicle(listener, noise.vehicle)) continue;
         candOrder[candidates] = order;
         candDistSq[candidates] = candDistSq[index]!;
         candidates++;
@@ -500,6 +608,8 @@ export class SoundSystem implements SoundApi {
         const order = candOrder[index]!;
         const slot = slots[order]!;
         if (slot !== NO_SLOT && seen[slot] === ids[order]) continue;
+        const vehicle = queue[order]!.vehicle;
+        if (vehicle !== null && interest.seesVehicle(listener, vehicle)) continue;
         candOrder[candidates] = order;
         candDistSq[candidates] = candDistSq[index]!;
         candidates++;

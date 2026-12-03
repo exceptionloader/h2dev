@@ -28,6 +28,7 @@ import { CUFF_HOLD_TICKS } from '../src/systems/arrest';
 import { DEFAULT_LIMITS } from '../src/limits';
 import type { DispatchSystem } from '../src/systems/dispatch';
 import type { CarriedItem, LootSystem } from '../src/systems/loot';
+import type { VehiclesSystem } from '../src/systems/vehicles';
 import {
   VisBit,
   WORLD_TARGET_SLOT_BASE,
@@ -1067,5 +1068,97 @@ describe('Einsatzzuteilung: Hubschrauber (Kapitel 6, Prompt 8.2 Punkt 7)', () =>
     // Unter der Plattform (Decke 1,85 m) trifft der Strahl Geometrie.
     const roof = await spotted(0, 30, 1);
     expect(roof.every((n) => n === 0)).toBe(true);
+  });
+});
+
+describe('Einsatzzuteilung: Fahrzeug im Lagebild (docs/design/M5.md 4.10)', () => {
+  it('Modell und Lack nur aus einer erlaubten Sichtung im Fahrzeug, zu Fuß 0 und 0', async () => {
+    const r = await rig();
+    r.vis.defaultBits = VisBit.Potential;
+    const cops = [0, 1].map((i) => r.join(`c${i}`, 'police'));
+    cops.forEach((cop, i) => place(cop.player, -40 + i, -40));
+    const robber = r.join('r').player;
+    place(robber, -20, -30);
+    r.heat.setHeat(robber, 2);
+    const vehicles = r.h.system<VehiclesSystem>('vehicles');
+    const car = vehicles.spawn(2, { x: -30, y: 0, z: -25 }, 0, 'owned', { paint: 3 });
+    expect(car).toBeDefined();
+    r.dispatch.report(CrimeKind.Kiosk, at(-31, -31), [robber]);
+    r.run(1);
+    expect(incidents(cops[0]!.conn).at(-1)).toMatchObject({
+      state: IncidentState.New,
+      seenAge: SEEN_AGE_NONE,
+      seenModel: 0,
+      seenPaint: 0,
+    });
+    // Ohne Sichtung nennt das Lagebild kein Fahrzeug, auch wenn der Täter längst fährt.
+    expect(vehicles.board(robber, car!, 0)).toBe(true);
+    r.run(r.h.world.limits.dispatch.lastSeenTicks + 1);
+    expect(incidents(cops[0]!.conn).every((e) => e.seenModel === 0 && e.seenPaint === 0)).toBe(
+      true,
+    );
+    // Eine Kamera sieht ihn im Fahrzeug: Modell und Lack gehen mit der Sichtung an die Zugeteilten.
+    r.dispatch.sighting(robber, 'camera');
+    r.run(1);
+    const inCar = incidents(cops[1]!.conn).at(-1)!;
+    expect(inCar).toMatchObject({
+      state: IncidentState.Changed,
+      seenAge: 0,
+      seenModel: 2,
+      seenPaint: 3,
+      seenX: quantizeMarker(robber.state.x),
+    });
+    // Ein Zeuge weckt nur, er nennt weder Ort noch Fahrzeug (seine Meldung kommt 150 Ticks spät).
+    r.run(r.h.world.limits.dispatch.lastSeenTicks + 1);
+    vehicles.eject(robber, 'leave');
+    place(robber, 20, 20);
+    const count = incidents(cops[1]!.conn).length;
+    r.dispatch.sighting(robber, 'witness');
+    r.run(2);
+    expect(incidents(cops[1]!.conn)).toHaveLength(count);
+    // Wieder gesehen, jetzt zu Fuß: 0 und 0, der neue Ort.
+    r.dispatch.sighting(robber, 'camera');
+    r.run(1);
+    expect(incidents(cops[1]!.conn).at(-1)).toMatchObject({
+      state: IncidentState.Changed,
+      seenAge: 0,
+      seenModel: 0,
+      seenPaint: 0,
+      seenX: quantizeMarker(20),
+    });
+    // incidentHeat (für ptools): das höchste Heat der Täter, -1 ohne Einsatz.
+    const id = r.dispatch.incidentOf(robber);
+    expect(r.dispatch.incidentHeat(id)).toBe(2);
+    r.heat.setHeat(robber, 4);
+    expect(r.dispatch.incidentHeat(id)).toBe(4);
+    expect(r.dispatch.incidentHeat(0)).toBe(-1);
+    expect(r.dispatch.incidentHeat(id + 1000)).toBe(-1);
+    r.heat.setHeat(robber, 0);
+    r.run(2);
+    expect(r.dispatch.incidentHeat(id)).toBe(-1);
+  });
+
+  it('ein Zeuge weckt einen ruhenden Einsatz, ohne ein Lagebild mit Ort', async () => {
+    const quietTicks = 300;
+    const r = await rig({ limits: { dispatch: { quietTicks } } });
+    r.vis.defaultBits = VisBit.Potential;
+    const cops = [0, 1].map((i) => r.join(`c${i}`, 'police'));
+    cops.forEach((cop, i) => place(cop.player, -40 + i, -40));
+    const robber = r.join('r').player;
+    place(robber, 40, 40);
+    r.heat.setHeat(robber, 2);
+    r.dispatch.report(CrimeKind.Kiosk, at(-35, -35), [robber]);
+    r.run(quietTicks + 2);
+    expect(assignedTo(r, robber, cops)).toEqual([]);
+    r.dispatch.sighting(robber, 'witness');
+    expect(assignedTo(r, robber, cops)).toHaveLength(2);
+    r.run(1);
+    expect(incidents(cops[0]!.conn).at(-1)).toMatchObject({
+      state: IncidentState.New,
+      seenAge: SEEN_AGE_NONE,
+      seenX: 0,
+      seenZ: 0,
+      seenModel: 0,
+    });
   });
 });

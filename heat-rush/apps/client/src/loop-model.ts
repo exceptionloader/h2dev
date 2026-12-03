@@ -5,6 +5,9 @@ import {
   EXTRACTION_NAMES,
   OUTFITS,
   SHOP_SKUS,
+  VEHICLE_NAMES,
+  VEHICLE_PAINT_NAMES,
+  VEHICLE_PAINTS,
   type Side,
   type TextKey,
 } from '@heatrush/content';
@@ -383,8 +386,37 @@ export class OutfitTracker {
 // Ereignisse: Einsatz, Gutschrift, Verlust, Buchung
 // ---------------------------------------------------------------------------
 
+/**
+ * Seit M5: Taschendiebstahl (7) und Autodiebstahl (8). Solange CRIME_KINDS in packages/content
+ * sie nicht nennt, stehen die Namen hier (die Texte gibt es schon in beiden Sprachen).
+ */
+const STREET_CRIME_KEYS: Readonly<Record<number, TextKey>> = Object.freeze({
+  7: 'crime.kindPickpocket',
+  8: 'crime.kindCarTheft',
+});
+
 export function crimeKindName(crime: number): TextKey {
-  return Object.hasOwn(CRIME_KINDS, crime) ? CRIME_KINDS[crime]!.nameKey : 'crime.kindShots';
+  if (Object.hasOwn(CRIME_KINDS, crime)) return CRIME_KINDS[crime]!.nameKey;
+  return Object.hasOwn(STREET_CRIME_KEYS, crime) ? STREET_CRIME_KEYS[crime]! : 'crime.kindShots';
+}
+
+/**
+ * Fahrzeug der letzten Sichtung (Incident.seenModel und seenPaint, seit M5): Modell und Lack als
+ * Text und Farbfeld. 'foot': zu Fuß gesehen. null: keine Sichtung oder Modell unbekannt.
+ */
+export type SeenVehicle =
+  'foot' | { readonly model: TextKey; readonly paint: TextKey; readonly color: string };
+
+export function seenVehicle(event: IncidentEvent): SeenVehicle | null {
+  if (event.seenAge === SEEN_AGE_NONE) return null;
+  if (event.seenModel === 0) return 'foot';
+  if (!Object.hasOwn(VEHICLE_NAMES, event.seenModel)) return null;
+  const paint = Math.max(0, Math.min(VEHICLE_PAINTS.length - 1, event.seenPaint | 0));
+  return {
+    model: VEHICLE_NAMES[event.seenModel as keyof typeof VEHICLE_NAMES],
+    paint: VEHICLE_PAINT_NAMES[paint] ?? 'vehicle.paintWhite',
+    color: VEHICLE_PAINTS[paint] ?? '#ffffff',
+  };
 }
 
 export interface IncidentCard {
@@ -394,6 +426,8 @@ export interface IncidentCard {
   readonly alarm: { readonly x: number; readonly z: number };
   /** Letzte erlaubte Sichtung mit Alter in Sekunden, null ohne. */
   readonly seen: { readonly x: number; readonly z: number; readonly seconds: number } | null;
+  /** Seit M5: Fahrzeug der letzten Sichtung (seenVehicle). */
+  readonly vehicle: SeenVehicle | null;
   /** Gemeldeter Extraction-Punkt, null ohne. */
   readonly extract: {
     readonly id: number;
@@ -452,6 +486,7 @@ export class IncidentBoard {
               z: dequantizeMarker(event.seenZ),
               seconds: event.seenAge + elapsed,
             },
+      vehicle: seenVehicle(event),
       extract:
         point >= 1 && point <= 6
           ? {
@@ -496,6 +531,8 @@ const LOOT_LOST_KEYS: Readonly<Record<LootLostReason, TextKey>> = Object.freeze(
   [LootLostReason.RoundEnd]: 'lootlost.roundEnd',
   [LootLostReason.Dropped]: 'lootlost.dropped',
   [LootLostReason.BagExpired]: 'lootlost.bagExpired',
+  [LootLostReason.VehicleSeized]: 'lootlost.vehicleSeized',
+  [LootLostReason.VehicleExpired]: 'lootlost.vehicleExpired',
 });
 
 export function lootLostMessages(event: LootLostEvent): Message[] {
@@ -514,6 +551,7 @@ const BOOKING_REJECTED: Readonly<Record<BookingOp, TextKey>> = Object.freeze({
   [BookingOp.Break]: 'booking.breakRejected',
   [BookingOp.Extract]: 'booking.extractRejected',
   [BookingOp.Enter]: 'booking.enterRejected',
+  [BookingOp.Hotwire]: 'booking.hotwireRejected',
 });
 
 /** Stand einer eigenen Buchung als Meldung, null wenn es nichts zu sagen gibt. */

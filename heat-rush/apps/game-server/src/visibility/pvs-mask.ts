@@ -82,6 +82,9 @@ export class PvsMask {
     for (let viewer = 0; viewer < VIS_SLOTS; viewer++) {
       const wholeRow = rowDirty[viewer] === 1;
       const sees = (roles[viewer]! & VisFlag.Viewer) !== 0;
+      // Eine Zeile ohne Betrachter ist schon leer: Sie wurde beim letzten Wechsel der Rolle ganz
+      // neu gesetzt. Seit M5 hat der Frame 384 Slots, aber nur die Figuren sind Betrachter.
+      if (!sees && !wholeRow) continue;
       const from = cells[viewer]!;
       const base = viewer * VIS_MASK_ROW_BYTES;
       for (let target = 0; target < VIS_SLOTS; target++) {

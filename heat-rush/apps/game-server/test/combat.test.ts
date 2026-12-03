@@ -1,5 +1,5 @@
 import { MemoryShotSink, SHOT_ANGLE_HISTORY, isValidShotRecord } from '@heatrush/anticheat';
-import { GRAYBOX_LEVEL, defaultOutfit, type LevelDef } from '@heatrush/content';
+import { GRAYBOX_LEVEL, defaultOutfit, type BoxDef, type LevelDef } from '@heatrush/content';
 import {
   Button,
   EventType,
@@ -18,12 +18,17 @@ import {
   HitZone,
   LOADOUTS,
   SimWorld,
+  VEHICLES,
+  VehiclePart,
   WEAPONS,
   WeaponId,
   cameraPosition,
   muzzlePosition,
   rayVsCharacter,
+  rayVsVehicle,
+  vehicleSpawn,
   viewDirection,
+  type VehicleModelId,
   type Vec3,
   type WeaponDef,
 } from '@heatrush/sim';
@@ -43,6 +48,11 @@ import { DEFAULT_LIMITS } from '../src/limits';
 import type { Player } from '../src/world/player';
 import type { World } from '../src/world/world';
 import { HISTORY_TICKS, PoseHistory, type Pose } from '../src/systems/history';
+import { PORTSOLANO_SERVER, type PortSolanoServerDef } from '../src/content/portsolano.server';
+import { yawUnitsOf, type TrafficSystem } from '../src/systems/traffic';
+import { recordObjectIds } from '../src/visibility/pvs';
+import { OpenPvs } from '../src/visibility/types';
+import { NpcFlag, NpcKind, NpcState } from '../src/world/npcs';
 import { createHarness, type FakeConnection, type Harness } from './helpers';
 
 type Fields = NonNullable<Parameters<Harness['input']>[1]>;
@@ -650,6 +660,114 @@ describe('Ziele ohne Schaden', () => {
     }
     expect(eventsOf(shooter.conn, EventType.HitConfirm)).toHaveLength(0);
     expect(eventsOf(target.conn, EventType.Damage)).toHaveLength(0);
+  });
+});
+
+describe('Echte NPC-Fahrzeuge halten Schüsse auf (docs/design/M5.md 4.4)', () => {
+  /** Ebene Fläche über Port Solano mit dessen Fahrplan und Parkplätzen (wie traffic.test.ts). */
+  const floor: BoxDef = {
+    id: 'floor',
+    kind: 'ground',
+    center: [0, -1, 0],
+    halfExtents: [1100, 1, 1100],
+  };
+  const flat: LevelDef = {
+    ...GRAYBOX_LEVEL,
+    boxes: [floor],
+    bounds: { center: [0, 40, 0], halfExtents: [1100, 80, 1100] },
+    safeZones: [],
+  };
+  const content: PortSolanoServerDef = { ...PORTSOLANO_SERVER, cameras: [] };
+
+  it('trifft ein Ziel hinter einem geparkten NPC-Fahrzeug nicht, und das Fahrzeug bleibt unverändert', async () => {
+    const a = await arena({
+      level: flat,
+      content,
+      pvs: new OpenPvs(flat, recordObjectIds(flat, content)),
+    });
+    const spot = content.parking[0]!;
+    const [px, py, pz] = spot.position;
+    // Quer zur Fahrzeugachse (yaw in rad, 0 = +z): Schütze 7 m auf der einen, Ziel 3 m auf der
+    // anderen Seite. Seitlich versetzt steht ein zweites Ziel ohne Auto dazwischen.
+    const sideX = Math.cos(spot.yaw);
+    const sideZ = -Math.sin(spot.yaw);
+    const alongX = Math.sin(spot.yaw);
+    const alongZ = Math.cos(spot.yaw);
+    const shooter = a.join('shooter', 'crew', px + sideX * 7, pz + sideZ * 7);
+    const target = a.join('target', 'police', px - sideX * 3, pz - sideZ * 3);
+    const free = a.join(
+      'free',
+      'police',
+      px - sideX * 3 + alongX * 12,
+      pz - sideZ * 3 + alongZ * 12,
+    );
+    a.settle();
+    a.run(30);
+    const traffic = a.h.system<TrafficSystem>('traffic');
+    const npc = traffic.parkedAt(0);
+    expect(npc).toBeGreaterThanOrEqual(0);
+    const npcs = a.h.world.npcs;
+    expect(npcs.kind[npc]).toBe(NpcKind.Car);
+    expect(npcs.flags[npc]! & NpcFlag.Parked).toBe(NpcFlag.Parked);
+    expect(npcs.state[npc]).toBe(NpcState.Plan);
+    a.life.breakProtection(target.player);
+    a.life.breakProtection(free.player);
+
+    // Vorbedingung: Der Strahl von der Mündung auf die Beine des Ziels trifft Karosserie oder
+    // Rad des Parkautos, nicht die Kabine.
+    const aim = aimAt(a.h.sim, shooter.player.state, at(target.player.state, LEGS));
+    const muzzle = muzzlePosition(shooter.player.state, aim.yaw);
+    const legs = at(target.player.state, LEGS);
+    const length = Math.hypot(legs.x - muzzle.x, legs.y - muzzle.y, legs.z - muzzle.z);
+    const dir = {
+      x: (legs.x - muzzle.x) / length,
+      y: (legs.y - muzzle.y) / length,
+      z: (legs.z - muzzle.z) / length,
+    };
+    const parked = vehicleSpawn({ x: px, y: py, z: pz }, yawUnitsOf(spot.yaw));
+    const def = VEHICLES[npcs.model[npc]! as VehicleModelId];
+    const crossing = rayVsVehicle(muzzle, dir, parked, def, length);
+    expect(crossing).not.toBeNull();
+    expect(crossing!.part).not.toBe(VehiclePart.Cabin);
+
+    const before = {
+      state: npcs.state[npc],
+      flags: npcs.flags[npc],
+      x: npcs.x[npc],
+      y: npcs.y[npc],
+      z: npcs.z[npc],
+      yaw: npcs.yaw[npc],
+      vehicle: npcs.vehicle[npc],
+      generation: npcs.generation[npc],
+    };
+    a.shots.clear();
+    a.fireOnce(shooter.conn, aim);
+    expect(a.shots.shots).toHaveLength(1);
+    expect(a.shots.shots[0]!.zone).toBe(0);
+    expect(target.player.comp.life.health).toBe(100);
+    expect(eventsOf(shooter.conn, EventType.HitConfirm)).toHaveLength(0);
+    expect(eventsOf(target.conn, EventType.Damage)).toHaveLength(0);
+    // Der Einschlag liegt am Auto, nicht beim Ziel dahinter.
+    const shot = eventsOf(shooter.conn, EventType.Shot).at(-1)!;
+    expect(shot.impact).toBe(ShotImpact.World);
+    // Keine Wirkung am NPC: kein Schaden, keine Störung, kein simuliertes Fahrzeug.
+    expect({
+      state: npcs.state[npc],
+      flags: npcs.flags[npc],
+      x: npcs.x[npc],
+      y: npcs.y[npc],
+      z: npcs.z[npc],
+      yaw: npcs.yaw[npc],
+      vehicle: npcs.vehicle[npc],
+      generation: npcs.generation[npc],
+    }).toEqual(before);
+    expect(a.h.world.vehicles.size).toBe(0);
+
+    // Gegenprobe: ohne Auto dazwischen trifft derselbe Schütze.
+    a.run(WEAPONS[WeaponId.Pistol].recoilRecoveryTicks);
+    a.fireOnce(shooter.conn, aimAt(a.h.sim, shooter.player.state, at(free.player.state, CHEST)));
+    expect(a.shots.shots.at(-1)!.zone).toBe(HitZone.Torso);
+    expect(free.player.comp.life.health).toBeLessThan(100);
   });
 });
 

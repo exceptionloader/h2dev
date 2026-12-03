@@ -1,15 +1,15 @@
 /**
- * Schnittstellen aller Systeme, die mit M3 und M4 dazukommen oder sich ändern
- * (docs/design/M3.md 4, docs/design/M4.md 4). Systeme sprechen einander nur über diese
- * Schnittstellen an: world.system<InterestSystem>('interest'). So lässt sich jedes System
- * einzeln bauen und testen.
+ * Schnittstellen aller Systeme, die mit M3, M4 und M5 dazukommen oder sich ändern
+ * (docs/design/M3.md 4, docs/design/M4.md 4, docs/design/M5.md 4). Systeme sprechen einander nur
+ * über diese Schnittstellen an: world.system<InterestSystem>('interest'). So lässt sich jedes
+ * System einzeln bauen und testen.
  */
 import type { DoorDef, HideSpotDef, Side } from '@heatrush/content';
 import type {
   Activity,
   CharacterState,
   CrimeKind,
-  Env,
+  GarageType,
   HidePhase,
   LootLostReason,
   ObjectState,
@@ -17,12 +17,16 @@ import type {
   RoundPhase,
   SoundKind,
 } from '@heatrush/protocol';
-import type { Vec3 } from '@heatrush/sim';
+import type { EnvState, Vec3, VehicleModelId, VehicleState } from '@heatrush/sim';
 import type { CrimeTargetDef } from '../content/loop.server';
 import type { ContainerDef } from '../content/types';
 import type { InterestView } from '../net/interest';
 import { Player } from '../world/player';
+import type { EntityRef, Vehicle, VehicleOrigin } from '../world/vehicle';
 import type { System } from './system';
+
+export type { EntityRef, Vehicle, VehicleLoot, VehicleOrigin, VehicleTeam } from '../world/vehicle';
+export type { EnvState } from '@heatrush/sim';
 
 // ---------------------------------------------------------------------------
 // Welt-Objekte
@@ -53,6 +57,29 @@ export interface ContainerObject extends WorldObjectBase {
   readonly def: ContainerDef;
 }
 
+/**
+ * Eine Garage (seit M5, docs/design/M5.md 4.2): Hier ruft man ein eigenes Fahrzeug oder den
+ * Dienstwagen. Fest im Level, aber nur in den Server-Daten (ServerLevelDef.garages): Der Client
+ * erfährt sie wie eine Tür erst aus Zellen mit Sicht (ObjectRecord 8).
+ */
+export interface GarageDef {
+  /** 0xFC10..0xFC7F (isGarageId). */
+  id: number;
+  /** 1 Crew, 2 Polizei. */
+  type: GarageType;
+  /** Zielpunkt des Schalters (Reichweite und Sicht beim Rufen). */
+  position: Vec3;
+  /** Richtung der Garage in Protokoll-Einheiten (65536 = 360°). */
+  yaw: number;
+  /** Stellplatz: Bodenpunkt unter der Mitte und Richtung (rad) des bereitgestellten Fahrzeugs. */
+  pad: { position: Vec3; yaw: number };
+}
+
+export interface GarageObject extends WorldObjectBase {
+  readonly kind: 'garage';
+  readonly def: GarageDef;
+}
+
 /** Ein Delikt-Ziel (M4): Kiosk-Kasse, Tankstellen-Kasse oder Geldautomat. Fest im Level. */
 export interface CrimeTargetObject extends WorldObjectBase {
   readonly kind: 'crimeTarget';
@@ -74,15 +101,66 @@ export interface BagObject {
 }
 
 /**
- * Ein festes Objekt der Welt, mit dem man interagieren kann. Die Liste steht in World.objects.
- * Kameras und der Hubschrauber sind keine Ziele: Sie gehören cameras und dispatch.
+ * Ein Nagelgurt (seit M5, 4.7). Entsteht und verschwindet zur Laufzeit wie eine Tasche: ptools
+ * führt ihn, interest löst seine ID nur auf, solange er dem Betrachter übertragen wird.
  */
-export type WorldObject = DoorObject | HideSpotObject | ContainerObject | CrimeTargetObject;
+export interface SpikeObject {
+  readonly kind: 'spike';
+  /** Zufällige ID aus 0xFD00..0xFDFF (isSpikeId). */
+  readonly id: number;
+  /** Bodenpunkt unter der Mitte. */
+  readonly position: Vec3;
+  /** Richtung quer zur Spur in rad. */
+  readonly yaw: number;
+  /** Player.id des Polizisten, der ihn gelegt hat. */
+  readonly owner: number;
+  /** Scharf (30 Ticks nach dem Legen) und ausgelöst (erster Treffer). */
+  armed: boolean;
+  triggered: boolean;
+}
 
-/** Alles, was ein Client als Ziel nennen kann, außer Figuren. */
-export type TargetObject = WorldObject | BagObject;
+/**
+ * Ein Fahrzeug als Ziel einer Interaktion (seit M5): Einsteigen, Kurzschließen, Sicherstellen.
+ * interest liefert es aus resolve, solange der Betrachter das Fahrzeug übertragen bekommt.
+ * position ist der Bodenpunkt unter der Mitte des Fahrzeugs in diesem Tick (wie VehicleState in
+ * packages/sim), den Zielpunkt (Tür) nennt der Handler.
+ */
+export interface VehicleTarget {
+  readonly kind: 'vehicle';
+  /**
+   * Handle, unter dem der Betrachter das Fahrzeug kennt. interest liefert für dasselbe Handle
+   * dasselbe Objekt, solange es gilt (interact vergleicht in jedem Tick mit resolve).
+   */
+  readonly id: number;
+  readonly vehicle: Vehicle;
+  readonly position: Vec3;
+}
 
-/** Ziel einer Interaktion: eine Figur, ein Welt-Objekt oder eine Tasche. */
+/**
+ * Ein NPC als Ziel (seit M5): Taschendiebstahl an einem Passanten. index und generation zeigen in
+ * World.npcs. position ist die Brust in diesem Tick.
+ */
+export interface NpcTarget {
+  readonly kind: 'npc';
+  /** Handle, unter dem der Betrachter den NPC kennt (wie VehicleTarget.id). */
+  readonly id: number;
+  readonly index: number;
+  readonly generation: number;
+  readonly position: Vec3;
+}
+
+/**
+ * Ein festes Objekt der Welt, mit dem man interagieren kann. Die Liste steht in World.objects.
+ * Kameras und der Hubschrauber sind keine Ziele: Sie gehören cameras und dispatch. Seit M5 auch
+ * Garagen.
+ */
+export type WorldObject =
+  DoorObject | HideSpotObject | ContainerObject | CrimeTargetObject | GarageObject;
+
+/** Alles, was ein Client als Ziel nennen kann, außer Figuren. Seit M5 auch Fahrzeuge und NPCs. */
+export type TargetObject = WorldObject | BagObject | SpikeObject | VehicleTarget | NpcTarget;
+
+/** Ziel einer Interaktion: eine Figur, ein Welt-Objekt, eine Tasche, ein Fahrzeug, ein NPC. */
 export type InteractTarget = Player | TargetObject;
 
 export function isPlayerTarget(target: InteractTarget | undefined): target is Player {
@@ -125,6 +203,44 @@ export interface EntityView {
   activityTicks: number;
 }
 
+/**
+ * Was ein Betrachter von einem Fahrzeug sieht (seit M5), bevor net es auf Leitungs-Einheiten
+ * rundet (VehicleRecord). net füllt Lage und Modell, danach trägt jedes System über writeVehicle
+ * seinen Teil ein (vehicles: Schaden, Reifen, Licht, Sitze; street: seizable; ptools: Sirene).
+ * Winkel für die Leitung rechnet net aus der Quaternion, nicht packages/sim.
+ */
+export interface VehicleEntity {
+  model: number;
+  /** Bodenpunkt unter der Mitte in Metern (wie VehicleState in packages/sim). */
+  x: number;
+  y: number;
+  z: number;
+  /** Lage als Quaternion (Länge 1). */
+  qx: number;
+  qy: number;
+  qz: number;
+  qw: number;
+  /** Tempo längs der Fahrtrichtung in m/s (negativ rückwärts). */
+  speed: number;
+  /** Lenkeinschlag -1..1. */
+  steer: number;
+  /** Lack 0..15, platte Reifen (Bits 0..3), Schadensstufe 0..3. */
+  paint: number;
+  flat: number;
+  damage: number;
+  light: boolean;
+  siren: boolean;
+  /** Gehört dem Betrachter oder seinem Team oder ist Diebesgut seines Teams. */
+  mine: boolean;
+  /** Nur für einen Polizisten, der dieses gemeldete Diebesgut sicherstellen darf. */
+  seizable: boolean;
+  /**
+   * Insassen je Sitz (Player.id, 0 = frei). net übersetzt sie in Handles des Betrachters und
+   * zwingt jeden übertragenen Insassen in den Snapshot (4.9).
+   */
+  seats: [number, number, number, number];
+}
+
 // ---------------------------------------------------------------------------
 // movement (Erweiterung, docs/design/M3.md 4.1)
 // ---------------------------------------------------------------------------
@@ -151,6 +267,19 @@ export interface MovementApi extends System {
    * gelieferte Feld gehört movement und gilt nur bis zum nächsten Aufruf.
    */
   near(x: number, z: number, radius: number): readonly Player[];
+  /**
+   * Seit M5 (docs/design/M5.md 4.1): Die Figur steigt in ein Fahrzeug. Nur movement setzt
+   * player.mount. Insassen werden nicht als Figur simuliert, ihre Lage ist der Sitz (vehicles
+   * setzt sie in jedem Tick).
+   */
+  mount(player: Player, vehicle: Vehicle, seat: number): void;
+  /** Die Figur steigt aus und steht bei at mit Blick yaw. Den Punkt sucht vehicles. */
+  unmount(player: Player, at: Vec3, yaw: number): void;
+  /**
+   * Schiebt eine Figur waagerecht um (dx, dz) mit dem Controller, also nie in eine Wand
+   * (collisions: Fahrzeug gegen Figur). Liefert die Strecke, die sie wirklich kam.
+   */
+  push(player: Player, dx: number, dz: number): number;
 }
 
 // ---------------------------------------------------------------------------
@@ -195,13 +324,33 @@ export interface InterestSystem extends System {
   removeWorldTarget(id: number): void;
   /** Sieht der Betrachter dieses Welt-Ziel gerade? Falsch für unbekannte IDs. */
   seesObject(viewer: Player, id: number): boolean;
+  /**
+   * Seit M5 (4.9): Bekommt viewer dieses Fahrzeug gerade übertragen? Wird ein Insasse
+   * übertragen, wird sein Fahrzeug erzwungen.
+   */
+  seesVehicle(viewer: Player, vehicle: Vehicle): boolean;
+  /** Handle, unter dem viewer eine Figur, ein Fahrzeug oder einen NPC bekommt. 0 = gar nicht. */
+  handleOfRef(viewer: Player, ref: EntityRef): number;
+  /** Alle Beobachter bekommen das Fahrzeug neu als vollen Datensatz (Einsteigen, Spawn). */
+  refreshVehicle(vehicle: Vehicle): void;
 }
 
 // ---------------------------------------------------------------------------
 // interact (docs/design/M3.md 4.6)
 // ---------------------------------------------------------------------------
 
-export type InteractKind = 'player' | 'door' | 'hideSpot' | 'container' | 'crimeTarget' | 'bag';
+export type InteractKind =
+  | 'player'
+  | 'door'
+  | 'hideSpot'
+  | 'container'
+  | 'crimeTarget'
+  | 'bag'
+  // Seit M5 (4.1): Fahrzeuge (vehicles, street), Passanten (street), Garagen, Nagelgurte.
+  | 'vehicle'
+  | 'npc'
+  | 'garage'
+  | 'spike';
 
 /** Warum eine laufende Interaktion endet, ohne abgeschlossen zu sein. */
 export type CancelReason =
@@ -232,6 +381,12 @@ export interface InteractHandler {
   complete(player: Player, target: InteractTarget): void;
   /** Die Interaktion wurde abgebrochen. */
   cancel?(player: Player, target: InteractTarget, reason: CancelReason): void;
+  /**
+   * Seit M5: Zielpunkt für Reichweite und Sicht, wenn er nicht target.position ist (Fahrzeug:
+   * die Tür des Sitzes aus doorPosition, NPC: die Brust). Das gelieferte Objekt darf dem Handler
+   * gehören und gilt bis zum nächsten Aufruf.
+   */
+  aimPoint?(player: Player, target: InteractTarget): Vec3;
 }
 
 export interface InteractSystem extends System {
@@ -303,13 +458,31 @@ export interface SoundSystem extends System {
    * häufigere Aufrufe verfallen; andere Arten gehören zu einer Figur und werden ignoriert.
    */
   noiseAt(sourceId: number, position: Vec3, kind: SoundKind): void;
+  /**
+   * Seit M5 (4.9): Dauergeräusch eines Fahrzeugs (Motor, Sirene), höchstens 2 Aktualisierungen
+   * pro Sekunde und Paar, nur für Hörer ohne das Fahrzeug im Snapshot. Ein Aufruf pro Tick und
+   * Fahrzeug, solange es läuft. NPC-Verkehr erzeugt keine Geräusche.
+   */
+  loop(vehicle: Vehicle, kind: SoundKind): void;
+  /** Seit M5: ein Geräusch am Ort eines Fahrzeugs (Aufprall, Reifen). */
+  vehicleNoise(vehicle: Vehicle, kind: SoundKind): void;
 }
 
 export interface EnvSystem extends System {
-  /** Wetter und Tageszeit des Shards. */
-  current(): Env;
-  /** So weit (Meter) ist diese Figur gerade zu sehen: Wetter, Nacht, Licht, Mündungsfeuer. */
-  viewRange(target: Player): number;
+  /**
+   * Wetter und Tageszeit des Shards (seit M5 wie die Nachricht Env, docs/design/M5.md 4.8).
+   * Zwischen zwei Wechseln rechnet man mit dayPhaseAt, nightQ8, rainQ8 und viewRangeAt weiter.
+   */
+  current(): EnvState;
+  /**
+   * So weit (Meter) ist dieses Ziel gerade zu sehen: Wetter, Tageszeit, Licht, Mündungsfeuer
+   * (viewRangeAt). Seit M5 auch für Fahrzeuge und NPCs (EntityRef), eine Figur geht direkt.
+   */
+  viewRange(target: Player | EntityRef): number;
+  /** Nacht im Sinn der Sichtweite: nightQ8 ab der Hälfte (128). */
+  isNight(): boolean;
+  /** Regen in Q8 (256 = voller Regen) für vehicleMods. */
+  rain(): number;
 }
 
 // ---------------------------------------------------------------------------
@@ -355,8 +528,11 @@ export type HeatCause =
   | 'passenger'
   | 'ram';
 
-/** Quelle einer Untergrenze für Heat. */
-export type HeatFloorSource = 'reportedLoot';
+/**
+ * Quelle einer Untergrenze für Heat. Seit M5: gemeldetes Diebesgut auf Rädern (4.6) und Mitfahrer
+ * eines Gesuchten (4.10, heat.onSeat).
+ */
+export type HeatFloorSource = 'reportedLoot' | 'reportedVehicle' | 'passenger';
 
 export interface HeatApi extends System {
   /** Fahndungsstufe 0 bis MAX_HEAT. */
@@ -379,6 +555,11 @@ export interface HeatApi extends System {
   onShot(shooter: Player, lethal: boolean): void;
   /** Treffer des Schützen auf victim (combat). */
   onHit(shooter: Player, victim: Player): void;
+  /**
+   * Seit M5 (4.10): Die Figur hat einen Sitz eingenommen oder verlassen (vehicle null). Setzt
+   * die Untergrenze 1 für jeden, der mit einem Insassen ab Heat 1 im selben Fahrzeug sitzt.
+   */
+  onSeat(player: Player, vehicle: Vehicle | null): void;
 }
 
 export interface CamerasApi extends System {
@@ -386,8 +567,11 @@ export interface CamerasApi extends System {
   sees(player: Player): boolean;
 }
 
-/** Erlaubte Quellen für die letzte Sichtung eines Einsatzes (docs/design/M4.md 4.5). */
-export type SightingSource = 'police' | 'camera' | 'helicopter';
+/**
+ * Erlaubte Quellen für die letzte Sichtung eines Einsatzes (docs/design/M4.md 4.5). Seit M5
+ * auch Zeugen (Passanten, 4.5).
+ */
+export type SightingSource = 'police' | 'camera' | 'helicopter' | 'witness';
 
 export interface DispatchApi extends System {
   /** Ein Delikt wird gemeldet. pos ist der Ort des Alarms, nie die Position eines Täters. */
@@ -479,9 +663,20 @@ export interface ExtractionApi extends System {
 /** Ergebnis der Einsatzregeln: voller Schaden, nur nicht tödlich oder gar keiner. */
 export type DamageRule = 'full' | 'nonlethal' | 'none';
 
+/**
+ * Seit M5: Waffe im Sinn der Einsatzregeln. Eine WeaponId oder ein Mittel ohne Waffe: Rammen und
+ * Nagelgurt zählen als nicht tödlich (Kapitel 6).
+ */
+export type EngagementWeapon = number | 'ram' | 'spike';
+
 export interface EngagementApi extends System {
   /** Darf attacker victim mit dieser Waffe schaden? (Tabelle in docs/design/M4.md 4.9) */
   mayDamage(attacker: Player, victim: Player, weapon: number): DamageRule;
+  /**
+   * Seit M5 (4.10): Darf attacker diesem Fahrzeug schaden? none bei leerem Fahrzeug, Modell 7,
+   * NPC und in Rundenphase 3 oder 4. Sonst das stärkste Ergebnis von mayDamage über die Insassen.
+   */
+  mayDamageVehicle(attacker: Player, vehicle: Vehicle, weapon: EngagementWeapon): DamageRule;
   /** Steht die Figur in einer Schutzzone? */
   inSafeZone(player: Player): boolean;
 }
@@ -495,4 +690,141 @@ export interface BountyApi extends System {
   onPoliceKo(cop: Player, victim: Player): void;
   /** Ein Polizist hat eine Tasche sichergestellt. */
   onBagSeized(cop: Player, bag: BagObject): void;
+  /** Seit M5 (4.6): Ein Polizist hat Diebesgut auf Rädern sichergestellt (Buchung seize). */
+  onVehicleSeized(cop: Player, vehicle: Vehicle): void;
+}
+
+// ---------------------------------------------------------------------------
+// M5: Fahrzeuge, Kollisionen, NPC-Verkehr, Passanten, Straßendelikte, Polizei-Werkzeuge
+// (docs/design/M5.md 4.2 bis 4.7)
+// ---------------------------------------------------------------------------
+
+/** Warum eine Figur ein Fahrzeug unfreiwillig verlässt (4.2 Hinauswurf). */
+export type EjectReason = 'knockout' | 'cuffed' | 'water' | 'despawn' | 'roundEnd' | 'leave';
+
+/** Ursache von Schaden an einem Fahrzeug (VehicleDamage.cause auf der Leitung). */
+export type VehicleDamageCause = 'shot' | 'crash' | 'spike' | 'water';
+
+/** Zusätze beim Anlegen eines Fahrzeugs (vehicles.spawn). */
+export interface VehicleSpawnExtras {
+  /** Lack 0 bis 15 (größere Werte werden auf 4 Bit gekürzt). */
+  paint?: number;
+  /** Index des NPCs in world.npcs, nur für origin 'npc' (traffic). */
+  npc?: number;
+}
+
+export interface VehiclesApi extends System {
+  /** Fahrzeug, in dem die Figur sitzt, sonst undefined. */
+  vehicleOf(player: Player): Vehicle | undefined;
+  /** Insassen nach Sitz (Fahrer zuerst). Das Feld gehört vehicles und gilt bis zum nächsten Aufruf. */
+  occupants(vehicle: Vehicle): readonly Player[];
+  /**
+   * Setzt ein neues Fahrzeug in die Welt (Garage, Sperre, gestörtes NPC-Fahrzeug). undefined,
+   * wenn die Obergrenze erreicht ist und nichts weichen kann.
+   */
+  spawn(
+    model: VehicleModelId,
+    pos: Vec3,
+    yaw: number,
+    origin: VehicleOrigin,
+    extras?: VehicleSpawnExtras,
+  ): Vehicle | undefined;
+  /** Nimmt ein Fahrzeug aus der Welt. Insassen steigen vorher aus (eject mit 'despawn'). */
+  despawn(vehicle: Vehicle): void;
+  /** Setzt die Figur aus dem Fahrzeug (Punktsuche wie beim Aussteigen, notfalls letzte Lage). */
+  eject(player: Player, reason: EjectReason): void;
+  /** Schaden an der Karosserie (nach engagement.mayDamageVehicle). Insassen nehmen keinen. */
+  applyDamage(vehicle: Vehicle, amount: number, cause: VehicleDamageCause): void;
+  /** Ein Reifen wird platt (Treffer am Rad, Nagelgurt). wheel 0..3. */
+  burstTire(vehicle: Vehicle, wheel: number): void;
+  /** Zustand zum Sicht-Tick viewTick aus der Historie (combat). undefined: zu alt oder unbekannt. */
+  rewind(vehicle: Vehicle, viewTick: number): VehicleState | undefined;
+  /** Fahrzeuge im Umkreis (waagerecht). Das Feld gehört vehicles und gilt bis zum nächsten Aufruf. */
+  near(x: number, z: number, radius: number): readonly Vehicle[];
+  /** Ein NPC-Fahrzeug wird Spielerfahrzeug (Kurzschließen, 4.6). undefined: kein Platz frei. */
+  adopt(npc: number): Vehicle | undefined;
+  /**
+   * Setzt die Figur auf einen freien Sitz, ohne Interact (street nach dem Kurzschließen, 4.6).
+   * Dieselben Folgen wie beim Einsteigen. false, wenn Figur, Sitz oder Fahrzeug nicht passen.
+   */
+  board(player: Player, vehicle: Vehicle, seat: number): boolean;
+}
+
+export interface CollisionsApi extends System {
+  /** Steht die Figur unter der Ramm-Sperrfrist (4.3)? */
+  isRamImmune(player: Player): boolean;
+}
+
+/** Ein NPC-Fahrzeug laut Fahrplan bei einem Tick: Lage, Richtung (rad), Tempo (m/s). */
+export interface PlanPose {
+  x: number;
+  y: number;
+  z: number;
+  yaw: number;
+  speed: number;
+}
+
+export interface TrafficApi extends System {
+  /**
+   * Lage des NPCs laut Fahrplan bei tick, reine Funktion aus Rundenzeit und geheimem Startwert.
+   * Schreibt in out und liefert false für einen unbekannten NPC.
+   */
+  planAt(npc: number, tick: number, out: PlanPose): boolean;
+  /** Ist der NPC gestört (nicht auf dem Plan)? */
+  isDisturbed(npc: number): boolean;
+  /** Ein Fahrzeug hat den NPC getroffen. Beginnt eine Störung, wenn Plätze frei sind (4.4). */
+  onHit(npc: number, vehicle: Vehicle, impulse: number): void;
+  /** NPC-Index des geparkten Fahrzeugs auf diesem Parkplatz, -1: keins instanziiert. */
+  parkedAt(spot: number): number;
+  /** Gibt den NPC frei, ohne ihn zu entfernen (Kurzschließen, danach vehicles.adopt). */
+  release(npc: number): void;
+}
+
+/** Tat, die ein Passant bezeugen kann (4.5). */
+export type WitnessActKind = 'crime' | 'pickpocket' | 'carTheft' | 'lethalShot' | 'ram';
+
+export interface PedestriansApi extends System {
+  /**
+   * Eine Tat am Ort pos. Passanten bis 20 m mit freier Sicht werden Zeugen. witness: ein
+   * bestimmter Passant (bemerkter Taschendiebstahl), sonst -1.
+   */
+  witnessAct(actor: Player, kind: WitnessActKind, pos: Vec3, witness?: number): void;
+  /** Ein Fahrzeug kommt auf den Passanten zu: Er weicht aus (Störung nach der Schattenregel). */
+  dodge(npc: number, vehicle: Vehicle): void;
+  /** Zustand des Passanten (NpcState), -1 für einen unbekannten Index. */
+  stateOf(npc: number): number;
+  /** Der Passant wurde bestohlen (nur einmal pro Runde). */
+  markPicked(npc: number): void;
+}
+
+export interface StreetApi extends System {
+  /** Diebesgut auf Rädern, das player gerade fährt oder zuletzt verließ, sonst undefined. */
+  lootVehicleOf(player: Player): Vehicle | undefined;
+  /** Darf dieser Polizist das Fahrzeug sicherstellen (leer, gemeldet, Diebesgut)? */
+  seizable(cop: Player, vehicle: Vehicle): boolean;
+  /** Verhaftung (arrest): Diebesgut im oder nahe beim Verhafteten geht in die Buchung seize. */
+  onArrest(suspect: Player): void;
+  /** Extraction mit dem Fahrzeug ist gebucht: Das Fahrzeug verschwindet. */
+  onExtracted(vehicle: Vehicle): void;
+}
+
+export interface PtoolsApi extends System {
+  /** Wirkt dieser scharfe Nagelgurt auf das Fahrzeug (Insasse ab Heat 1, kein Dienstwagen, kein NPC)? */
+  affects(strip: SpikeObject, vehicle: Vehicle): boolean;
+  /** Alle Nagelgurte, die gerade liegen. Das Feld gehört ptools. */
+  strips(): readonly SpikeObject[];
+}
+
+// ---------------------------------------------------------------------------
+// M5: Fahrzeuge im Snapshot (System.writeVehicle, docs/design/M5.md 4.1)
+// ---------------------------------------------------------------------------
+
+declare module './system' {
+  interface System {
+    /**
+     * Seit M5: Was viewer von einem Fahrzeug sieht. net ruft das nur für Fahrzeuge, die viewer
+     * laut interest bekommt, nach den Grundwerten aus dem Zustand.
+     */
+    writeVehicle?(viewer: Player, vehicle: Vehicle, out: VehicleEntity): void;
+  }
 }

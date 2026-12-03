@@ -4,7 +4,7 @@
  */
 
 /** Wird bei jeder inkompatiblen Änderung am Nachrichtenformat erhöht. */
-export const PROTOCOL_VERSION = 4;
+export const PROTOCOL_VERSION = 5;
 
 /** Simulationsrate des Servers und der Client-Prediction. */
 export const TICK_RATE = 30;
@@ -88,7 +88,10 @@ export const Button = {
   Reload: 16,
   Interact: 32,
   Surrender: 64,
-  /** Für Fahrzeuge (M5) reserviert und schon gültig. */
+  /**
+   * Seit M5: Handbremse, nur als Fahrer wirksam. Der Client meldet nie, dass er fährt: Der Server
+   * deutet jede Taste nach seinem eigenen Zustand (docs/design/M5.md 2.2).
+   */
   Handbrake: 128,
 } as const;
 export const BUTTON_MASK = maskOf(Button);
@@ -188,6 +191,18 @@ export const CAMERA_ID_BASE = 0xf400;
 export const BAG_ID_BASE = 0xf800;
 export const HELICOPTER_ID = 0xfc00;
 export const M4_OBJECTS_PER_KIND = 1024;
+/**
+ * Seit M5 (docs/design/M5.md 2.1): Garagen haben feste IDs 0xFC10..0xFC7F, Nagelgurte zufällige
+ * aus 0xFD00..0xFDFF (wie Taschen: eine laufende Nummer verriete ihre Zahl). Fahrzeuge und NPCs
+ * haben nur Handles wie fremde Figuren, auch das eigene Fahrzeug. Der Rest ab 0xFC01 bleibt ein
+ * Fehler.
+ */
+export const GARAGE_ID_BASE = 0xfc10;
+export const GARAGE_ID_COUNT = 0x70;
+export const SPIKE_ID_BASE = 0xfd00;
+export const SPIKE_ID_COUNT = 0x100;
+/** Stellen für Straßensperren: siteId 1..SITE_ID_MAX, nur in Self.Police und in der Aktion Roadblock. */
+export const SITE_ID_MAX = 1023;
 
 export function isTeamSlot(id: number): boolean {
   return Number.isInteger(id) && id >= TEAM_SLOT_MIN && id <= TEAM_SLOT_MAX;
@@ -238,6 +253,14 @@ export function isHelicopterId(id: number): boolean {
   return id === HELICOPTER_ID;
 }
 
+export function isGarageId(id: number): boolean {
+  return inBlock(id, GARAGE_ID_BASE, GARAGE_ID_COUNT);
+}
+
+export function isSpikeId(id: number): boolean {
+  return inBlock(id, SPIKE_ID_BASE, SPIKE_ID_COUNT);
+}
+
 export function isObjectId(id: number): boolean {
   return (
     isDoorId(id) ||
@@ -246,23 +269,27 @@ export function isObjectId(id: number): boolean {
     isCrimeTargetId(id) ||
     isCameraId(id) ||
     isBagId(id) ||
-    isHelicopterId(id)
+    isHelicopterId(id) ||
+    isGarageId(id) ||
+    isSpikeId(id)
   );
 }
 
 /**
- * Objekte, die verschwinden können (Taschen, Hubschrauber), stehen dann im Abschnitt Removed
- * neben den Entitäten. Feste Objekte (Türen, Container, Delikt-Ziele, Kameras) verschwinden nie.
+ * Objekte, die verschwinden können (Taschen, Hubschrauber, seit M5 Nagelgurte), stehen dann im
+ * Abschnitt Removed neben den Entitäten. Fahrzeuge und NPCs haben Handles und sind damit schon
+ * enthalten. Feste Objekte (Türen, Container, Delikt-Ziele, Kameras, Garagen) verschwinden nie.
  */
 export function isRemovableId(id: number): boolean {
-  return isEntityId(id) || isBagId(id) || isHelicopterId(id);
+  return isEntityId(id) || isBagId(id) || isHelicopterId(id) || isSpikeId(id);
 }
 
 /**
- * Gültige Form von Input.target: nichts, eine Entität oder ein Welt-Objekt, mit dem man etwas
- * tun kann (Tür, Versteck, Container, seit M4 Delikt-Ziel und Tasche). Kameras und der
- * Hubschrauber sind nie ein Ziel, 16 bis 255 und ab 0xFC01 ist alles reserviert: Das ist ein
- * Protokollfehler. Ob das Ziel dem Client je übertragen wurde, entscheidet allein der Server.
+ * Gültige Form von Input.target: nichts, eine Entität (seit M5 auch Fahrzeug oder NPC über ihr
+ * Handle) oder ein Welt-Objekt, mit dem man etwas tun kann (Tür, Versteck, Container, seit M4
+ * Delikt-Ziel und Tasche, seit M5 Garage und Nagelgurt). Kameras und der Hubschrauber sind nie
+ * ein Ziel, 16 bis 255 und der Rest ab 0xFC01 ist reserviert: Das ist ein Protokollfehler. Ob das
+ * Ziel dem Client je übertragen wurde, entscheidet allein der Server.
  */
 export function isTargetId(id: number): boolean {
   return (
@@ -272,7 +299,9 @@ export function isTargetId(id: number): boolean {
     isHideSpotId(id) ||
     isContainerId(id) ||
     isCrimeTargetId(id) ||
-    isBagId(id)
+    isBagId(id) ||
+    isGarageId(id) ||
+    isSpikeId(id)
   );
 }
 
@@ -334,7 +363,14 @@ export const SelfField = {
   Extract: 1024,
   /** Seit M4: Ladungen des Brecheisens. */
   Gear: 2048,
+  /** Seit M5: Sitz in einem Fahrzeug (Handle, Sitz, Modell, Flags). */
+  Seat: 4096,
+  /** Seit M5, nur als Fahrer: voller Fahrzeugzustand, Schaden und platte Reifen. */
+  Drive: 8192,
+  /** Seit M5, nur Polizei: Nagelgurte, Sperre, Abklingzeiten und die Stellen für Sperren. */
+  Police: 16384,
 } as const;
+/** Bit 15 bleibt frei und ist ein Fehler. */
 export const SELF_FIELD_MASK = maskOf(SelfField);
 
 /** Abschnitte eines Snapshots, in dieser Reihenfolge. */
@@ -343,6 +379,8 @@ export const SnapshotSection = {
   Entities: 2,
   Objects: 4,
   Team: 8,
+  /** Seit M5: Fahrzeuge (VehicleRecord). */
+  Vehicles: 16,
 } as const;
 export const SNAPSHOT_SECTION_MASK = maskOf(SnapshotSection);
 
@@ -358,7 +396,10 @@ export const EntityField = {
   Activity: 128,
 } as const;
 
-/** Art einer Entität. Fahrzeuge und NPCs kommen mit M5 und sind bis dahin im Decoder ein Fehler. */
+/**
+ * Art einer Entität. Seit M5 ist Npc (ein Passant) gültig. Fahrzeuge haben einen eigenen
+ * Abschnitt (VehicleRecord): Vehicle bleibt im EntityRecord ein Fehler (docs/design/M5.md 10.1).
+ */
 export const EntityKind = {
   Character: 1,
   Vehicle: 2,
@@ -366,7 +407,7 @@ export const EntityKind = {
 } as const;
 export type EntityKind = (typeof EntityKind)[keyof typeof EntityKind];
 export function isEntityKind(value: number): boolean {
-  return value === EntityKind.Character;
+  return value === EntityKind.Character || value === EntityKind.Npc;
 }
 
 /**
@@ -379,6 +420,8 @@ export function isEntityStatus(value: number): value is PlayerStatus {
 
 /** Übertragungsstufe einer Entität: 30, 15, 10 oder 5 Aktualisierungen pro Sekunde. */
 export const TIER_COUNT = 4;
+/** Passanten (EntityKind.Npc) gehen nur mit Stufe 2 oder 3 hinaus (Prompt Kapitel 9). */
+export const NPC_MIN_TIER = 2;
 export const TIER_INTERVAL_TICKS: readonly number[] = Object.freeze([1, 2, 3, 6]);
 
 const POSE_PITCH_MASK = 0x0f;
@@ -443,6 +486,11 @@ export const LootTier = {
   Crate: 2,
 } as const;
 export type LootTier = (typeof LootTier)[keyof typeof LootTier];
+
+/** Übertragungsstufe aus einem Pose-Byte, ohne den Rest zu entpacken. */
+export function poseTier(pose: number): number {
+  return (pose >> POSE_TIER_SHIFT) & 0x03;
+}
 
 /** Höchste Waffen-Nummer im Aussehen (WeaponId aus packages/sim, 0 = keine Waffe in der Hand). */
 export const LOOK_WEAPON_MAX = 5;
@@ -520,6 +568,14 @@ export function isValidLook(look: number): boolean {
   );
 }
 
+/**
+ * Aussehen eines Passanten (EntityKind.Npc): nur das Outfit, keine Waffe, keine Beute, keine
+ * Heat (docs/design/M5.md 2.3).
+ */
+export function isNpcLook(look: number): boolean {
+  return isValidLook(look) && (look & ~(LOOK_OUTFIT_MASK << LOOK_OUTFIT_SHIFT)) === 0;
+}
+
 /** true: Dieses Outfit ist eine Uniform der Polizei. */
 export function isPoliceOutfit(outfit: number): boolean {
   return outfit >= POLICE_OUTFIT_MIN && outfit < OUTFIT_COUNT;
@@ -542,9 +598,25 @@ export const Activity = {
   Outfit: 8,
   /** Seit M4: Extraction. Fremde bekommen sie nie (docs/design/M4.md 2.4), nur das eigene Team. */
   Extract: 9,
+  /**
+   * Seit M5: sitzt in einem Fahrzeug. left ist hier der Sitz 0..3, der Datensatz trägt keine
+   * Pos-Deltas: Der Client hängt die Figur an den Sitz aus VehicleRecord.seats.
+   */
+  InVehicle: 10,
+  /** Seit M5: schließt ein Fahrzeug kurz. */
+  Hotwire: 11,
+  /** Seit M5: Taschendiebstahl. */
+  Pickpocket: 12,
+  /** Seit M5: legt einen Nagelgurt. */
+  SpikeStrip: 13,
+  /** Seit M5, nur Passanten (EntityKind.Npc): flieht. */
+  Flee: 14,
 } as const;
 export type Activity = (typeof Activity)[keyof typeof Activity];
 export const isActivity = memberOf(Activity);
+
+/** Sitze eines Fahrzeugs: 0 ist der Fahrer, 1 bis 3 Mitfahrer. */
+export const VEHICLE_SEATS = 4;
 
 /** Restzeit einer Aktivität auf der Leitung: Zehntelsekunden in einem Byte. */
 export const ACTIVITY_LEFT_UNITS_PER_SECOND = 10;
@@ -575,6 +647,10 @@ export const ObjectKind = {
   Bag: 5,
   /** Seit M4: der Hubschrauber-Spotter. Verschwindet über den Abschnitt Removed. */
   Helicopter: 6,
+  /** Seit M5: ein Nagelgurt. Verschwindet über den Abschnitt Removed. */
+  SpikeStrip: 7,
+  /** Seit M5: eine Garage (Fahrzeug rufen). */
+  Garage: 8,
 } as const;
 export type ObjectKind = (typeof ObjectKind)[keyof typeof ObjectKind];
 
@@ -622,7 +698,22 @@ export function unpackCrimeTargetState(state: number): { phase: CrimeTargetPhase
 /** BagRecord.state Bit 0: Dieser Betrachter darf die Tasche aufheben oder sicherstellen. */
 export const BAG_STATE_REACHABLE = 1;
 
-/** Wetter eines Shards (Welcome.env, Bits 0..1). */
+/** SpikeStripRecord.state (seit M5): Bit 0 scharf, Bit 1 ausgelöst. */
+export const SpikeState = {
+  Armed: 1,
+  Triggered: 2,
+} as const;
+export const SPIKE_STATE_MASK = maskOf(SpikeState);
+
+/** GarageRecord.garageType (seit M5): Crew-Garage oder Garage der Polizei. */
+export const GarageType = {
+  Crew: 1,
+  Police: 2,
+} as const;
+export type GarageType = (typeof GarageType)[keyof typeof GarageType];
+export const isGarageType = memberOf(GarageType);
+
+/** Wetter eines Shards (Nachricht Env seit Protokoll 5, Welcome.env bis Protokoll 4). */
 export const Weather = {
   Clear: 0,
   Rain: 1,
@@ -634,12 +725,17 @@ export const isWeather = memberOf(Weather);
 const ENV_WEATHER_MASK = 0x03;
 const ENV_NIGHT_BIT = 0x04;
 
+/**
+ * Grober Stand von Wetter und Nacht in einem Byte. Seit Protokoll 5 nicht mehr auf der Leitung
+ * (dort steht die Nachricht Env mit Tageszeit und Übergang). Der Server benutzt das Byte weiter
+ * im VisFrame für die Sichtbarkeitsberechnung.
+ */
 export interface Env {
   weather: Weather;
   night: boolean;
 }
 
-/** Welcome.env: Bits 0..1 Wetter, Bit 2 Nacht, der Rest muss 0 sein. */
+/** Bits 0..1 Wetter, Bit 2 Nacht, der Rest muss 0 sein. */
 export function packEnv(env: Env): number {
   if (!isWeather(env.weather)) throw new RangeError(`Ungültiges Wetter ${String(env.weather)}`);
   return env.weather | (env.night ? ENV_NIGHT_BIT : 0);
@@ -673,6 +769,14 @@ export const SoundKind = {
   Alarm: 6,
   /** Seit M4: Hubschrauber, höchstens einer pro Sekunde. */
   Helicopter: 7,
+  /** Seit M5: Motor, höchstens 2 pro Sekunde und Quelle. */
+  Engine: 8,
+  /** Seit M5: Sirene, höchstens 2 pro Sekunde und Quelle. */
+  Siren: 9,
+  /** Seit M5: Aufprall. */
+  Crash: 10,
+  /** Seit M5: quietschende Reifen. */
+  Tires: 11,
 } as const;
 export type SoundKind = (typeof SoundKind)[keyof typeof SoundKind];
 export const isSoundKind = memberOf(SoundKind);
@@ -717,6 +821,14 @@ export const ActionKind = {
   Extract: 4,
   /** Seit M4: Kleidung wechseln (nur Crew). a = Outfit. */
   ChangeOutfit: 5,
+  /** Seit M5: ein Fahrzeug an einer Garage bereitstellen. a = Garagen-ID, b = Modell 1..5. */
+  CallVehicle: 6,
+  /** Seit M5: Sirene und Blaulicht. a = 0 aus, 1 an. */
+  Siren: 7,
+  /** Seit M5: Straßensperre anfordern. a = siteId 1..SITE_ID_MAX. */
+  Roadblock: 8,
+  /** Seit M5: Nagelgurt. a = 0 legen, 1 eigenen einsammeln. */
+  SpikeStrip: 9,
 } as const;
 export type ActionKind = (typeof ActionKind)[keyof typeof ActionKind];
 export const isActionKind = memberOf(ActionKind);
@@ -735,6 +847,11 @@ export const MAX_CARRY_ITEMS = 12;
  */
 export const TAKE_ACTIONS_PER_SECOND = 4;
 export const OTHER_ACTIONS_PER_SECOND = 1;
+/** Seit M5: jede der Aktionen CallVehicle, Siren, Roadblock und SpikeStrip einzeln so oft pro Sekunde. */
+export const VEHICLE_ACTIONS_PER_SECOND = 1;
+/** Fahrzeug-Modelle 1..VEHICLE_MODEL_MAX (VEHICLES in packages/sim). Bis 5 kann man rufen. */
+export const VEHICLE_MODEL_MAX = 7;
+export const CALLABLE_MODEL_MAX = 5;
 
 /**
  * Gültige Parameter einer Aktion. Ein Wert außerhalb ist ein Protokollfehler: So bleibt jedes
@@ -756,6 +873,13 @@ export function isValidActionParams(kind: ActionKind, a: number, b: number): boo
       return Number.isInteger(a) && a >= 1 && a <= EXTRACTION_POINTS && b === 0;
     case ActionKind.ChangeOutfit:
       return Number.isInteger(a) && a >= 0 && a < POLICE_OUTFIT_MIN && b === 0;
+    case ActionKind.CallVehicle:
+      return isGarageId(a) && Number.isInteger(b) && b >= 1 && b <= CALLABLE_MODEL_MAX;
+    case ActionKind.Siren:
+    case ActionKind.SpikeStrip:
+      return (a === 0 || a === 1) && b === 0;
+    case ActionKind.Roadblock:
+      return Number.isInteger(a) && a >= 1 && a <= SITE_ID_MAX && b === 0;
   }
 }
 
@@ -778,6 +902,8 @@ export const ActionError = {
   Full: 6,
   /** Seit M4: Das Ledger ist im Rückstau, Wirtschafts-Aktionen beginnen gerade nicht. */
   Unavailable: 7,
+  /** Seit M5: Eine Abklingzeit läuft (Garage, Sperre, Nagelgurt). */
+  Cooldown: 8,
 } as const;
 export type ActionError = (typeof ActionError)[keyof typeof ActionError];
 export type ActionCode = typeof ACTION_OK | ActionError;
@@ -805,6 +931,10 @@ export const EventType = {
   LootLost: 12,
   /** Seit M4: Stand einer Buchung, nur an den Spieler. */
   Booking: 13,
+  /** Seit M5: Aufprall eines Fahrzeugs, an die Zeugen dieses Fahrzeugs. */
+  Crash: 14,
+  /** Seit M5: Schaden am eigenen Fahrzeug, nur an die Insassen. */
+  VehicleDamage: 15,
 } as const;
 export type EventType = (typeof EventType)[keyof typeof EventType];
 
@@ -813,6 +943,10 @@ export const HitZone = {
   Head: 1,
   Torso: 2,
   Legs: 3,
+  /** Seit M5: Karosserie eines übertragenen Fahrzeugs. */
+  Body: 4,
+  /** Seit M5: Reifen eines übertragenen Fahrzeugs. */
+  Tire: 5,
 } as const;
 export type HitZone = (typeof HitZone)[keyof typeof HitZone];
 export const isHitZone = memberOf(HitZone);
@@ -822,6 +956,8 @@ export const ShotImpact = {
   None: 0,
   World: 1,
   Character: 2,
+  /** Seit M5: ein Fahrzeug. */
+  Vehicle: 3,
 } as const;
 export type ShotImpact = (typeof ShotImpact)[keyof typeof ShotImpact];
 export const isShotImpact = memberOf(ShotImpact);
@@ -920,6 +1056,10 @@ export const CrimeKind = {
   Atm: 3,
   Shots: 4,
   AssaultOnPolice: 5,
+  /** Seit M5. */
+  Pickpocket: 7,
+  /** Seit M5. */
+  CarTheft: 8,
 } as const;
 export type CrimeKind = (typeof CrimeKind)[keyof typeof CrimeKind];
 export const isCrimeKind = memberOf(CrimeKind);
@@ -953,6 +1093,10 @@ export const LootLostReason = {
   RoundEnd: 3,
   Dropped: 4,
   BagExpired: 5,
+  /** Seit M5: Diebesgut-Fahrzeug sichergestellt. */
+  VehicleSeized: 6,
+  /** Seit M5: Diebesgut-Fahrzeug verfallen. */
+  VehicleExpired: 7,
 } as const;
 export type LootLostReason = (typeof LootLostReason)[keyof typeof LootLostReason];
 export const isLootLostReason = memberOf(LootLostReason);
@@ -963,6 +1107,8 @@ export const BookingOp = {
   Break: 2,
   Extract: 3,
   Enter: 4,
+  /** Seit M5: Kurzschließen (openCrime, beim geparkten NPC-Fahrzeug mit mintLoot). */
+  Hotwire: 5,
 } as const;
 export type BookingOp = (typeof BookingOp)[keyof typeof BookingOp];
 export const isBookingOp = memberOf(BookingOp);
@@ -978,3 +1124,164 @@ export const isBookingCode = memberOf(BookingCode);
 
 /** Self.Carry: Gewicht in 0,1 kg und Volumen in 0,1 l (CARRY in packages/sim rechnet so). */
 export const CARRY_UNITS_PER_KG = 10;
+
+// ---------------------------------------------------------------------------
+// Fahrzeuge, Umgebung und Polizei-Werkzeuge (seit M5, docs/design/M5.md 2)
+// ---------------------------------------------------------------------------
+
+/** Ursache eines Fahrzeugschadens (VehicleDamage.cause). */
+export const VehicleDamageCause = {
+  Shot: 1,
+  Impact: 2,
+  Spike: 3,
+  Water: 4,
+} as const;
+export type VehicleDamageCause = (typeof VehicleDamageCause)[keyof typeof VehicleDamageCause];
+export const isVehicleDamageCause = memberOf(VehicleDamageCause);
+
+/** Crash.force: 1 leicht bis 3 schwer. */
+export const CRASH_FORCE_MAX = 3;
+
+/** Self.Seat.flags */
+export const SeatFlag = {
+  /** Das Fahrzeug gehört dem Spieler oder seinem Team oder ist Diebesgut seines Teams. */
+  Mine: 1,
+  /** Das Fahrzeug ist Diebesgut (nur für die eigenen Insassen). */
+  Loot: 2,
+  /** Sirene und Blaulicht laufen. */
+  Siren: 4,
+} as const;
+export const SEAT_FLAG_MASK = maskOf(SeatFlag);
+
+/** VehicleState.flags: Bits 0..3 Rad am Boden, Bit 4 Handbremse. */
+export const VehicleStateFlag = {
+  Wheel0: 1,
+  Wheel1: 2,
+  Wheel2: 4,
+  Wheel3: 8,
+  Handbrake: 16,
+} as const;
+export const VEHICLE_STATE_FLAG_MASK = maskOf(VehicleStateFlag);
+
+/**
+ * Grenzen eines Fahrzeugzustands auf der Leitung. Dieselben Zahlen gelten im Server als harte
+ * Grenzen (VEHICLE_LIMITS in packages/sim): Kein Modell fährt schneller als hardSpeed.
+ */
+export const VEHICLE_WIRE = Object.freeze({
+  /** Tempo in m/s. */
+  hardSpeed: 45,
+  /** Zulässige Länge der Quaternion. */
+  quatMin: 0.99,
+  quatMax: 1.01,
+});
+
+/** Felder eines VehicleRecord (VehicleRecord.mask). Full steht immer allein, Bit 7 bleibt 0. */
+export const VehicleField = {
+  Full: 1,
+  Pos8: 2,
+  Pos16: 4,
+  Rot: 8,
+  Drive: 16,
+  Look: 32,
+  Seats: 64,
+} as const;
+export const VEHICLE_FIELD_MASK = maskOf(VehicleField);
+
+/** Fahrzeug-Tempo auf der Leitung in 0,5 m/s (int8, vorwärts positiv). */
+export const VEHICLE_SPEED_UNIT = 2;
+/** Neigung und Rollen auf der Leitung: 127 = 90°. */
+export const VEHICLE_TILT_MAX = 127;
+/** Schadensstufe eines Fahrzeugs (VehicleLook.damage). */
+export const VehicleDamageLevel = {
+  Intact: 0,
+  Damaged: 1,
+  Heavy: 2,
+  Wreck: 3,
+} as const;
+/** Lackfarben eines Fahrzeugs: 0..VEHICLE_PAINT_COUNT - 1 (VEHICLE_PAINTS in packages/content). */
+export const VEHICLE_PAINT_COUNT = 16;
+
+/** Was man einem Fahrzeug ansieht (VehicleRecord.look, docs/design/M5.md 2.3). */
+export interface VehicleLook {
+  /** Lack 0..15. */
+  paint: number;
+  siren: boolean;
+  light: boolean;
+  /** Platte Reifen als Bitmaske 0..15. */
+  flat: number;
+  /** Schadensstufe 0..3 (VehicleDamageLevel). */
+  damage: number;
+  /** Übertragungsstufe 0..3. */
+  tier: number;
+  /** Gehört dem Betrachter oder seinem Team oder ist Diebesgut seines Teams. */
+  mine: boolean;
+  /** Nur für einen Polizisten, der dieses gemeldete Diebesgut sicherstellen darf. */
+  seizable: boolean;
+}
+
+const VLOOK_PAINT_MASK = 0x000f;
+const VLOOK_SIREN = 0x0010;
+const VLOOK_LIGHT = 0x0020;
+const VLOOK_FLAT_SHIFT = 6;
+const VLOOK_DAMAGE_SHIFT = 10;
+const VLOOK_TIER_SHIFT = 12;
+const VLOOK_MINE = 0x4000;
+const VLOOK_SEIZABLE = 0x8000;
+
+/** VehicleRecord.look (uint16): Bits 0..3 Lack, 4 Sirene, 5 Licht, 6..9 platte Reifen, 10..11 Schaden, 12..13 Stufe, 14 Mine, 15 Seizable. */
+export function packVehicleLook(look: VehicleLook): number {
+  const { paint, flat, damage, tier } = look;
+  if (!Number.isInteger(paint) || paint < 0 || paint >= VEHICLE_PAINT_COUNT) {
+    throw new RangeError(`Ungültiger Lack ${paint}`);
+  }
+  if (!Number.isInteger(flat) || flat < 0 || flat > 0x0f) {
+    throw new RangeError(`Ungültige Reifen ${flat}`);
+  }
+  if (!Number.isInteger(damage) || damage < 0 || damage > VehicleDamageLevel.Wreck) {
+    throw new RangeError(`Ungültiger Schaden ${damage}`);
+  }
+  if (!Number.isInteger(tier) || tier < 0 || tier >= TIER_COUNT) {
+    throw new RangeError(`Ungültige Übertragungsstufe ${tier}`);
+  }
+  return (
+    paint |
+    (look.siren ? VLOOK_SIREN : 0) |
+    (look.light ? VLOOK_LIGHT : 0) |
+    (flat << VLOOK_FLAT_SHIFT) |
+    (damage << VLOOK_DAMAGE_SHIFT) |
+    (tier << VLOOK_TIER_SHIFT) |
+    (look.mine ? VLOOK_MINE : 0) |
+    (look.seizable ? VLOOK_SEIZABLE : 0)
+  );
+}
+
+export function unpackVehicleLook(value: number): VehicleLook {
+  return {
+    paint: value & VLOOK_PAINT_MASK,
+    siren: (value & VLOOK_SIREN) !== 0,
+    light: (value & VLOOK_LIGHT) !== 0,
+    flat: (value >> VLOOK_FLAT_SHIFT) & 0x0f,
+    damage: (value >> VLOOK_DAMAGE_SHIFT) & 0x03,
+    tier: (value >> VLOOK_TIER_SHIFT) & 0x03,
+    mine: (value & VLOOK_MINE) !== 0,
+    seizable: (value & VLOOK_SEIZABLE) !== 0,
+  };
+}
+
+/** Jede Zahl 0..0xFFFF ist ein gültiges Aussehen: Alle Bits sind belegt. */
+export function isValidVehicleLook(value: number): boolean {
+  return Number.isInteger(value) && value >= 0 && value <= 0xffff;
+}
+
+export function isVehicleModel(value: number): boolean {
+  return Number.isInteger(value) && value >= 1 && value <= VEHICLE_MODEL_MAX;
+}
+
+/** Self.Police: höchstens so viele Stellen für Sperren und so viele eigene Nagelgurte. */
+export const MAX_POLICE_SITES = 4;
+export const MAX_OWN_SPIKES = 2;
+
+/** Env (seit Protokoll 5): Ein Tageszyklus hat 65536 Einheiten dayPhase. */
+export const DAY_PHASE_UNITS = 65536;
+/** Env.rampLeft: höchstens so viele Ticks dauert ein Wetterwechsel (WEATHER in packages/sim). */
+export const WEATHER_RAMP_TICKS = 900;

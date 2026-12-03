@@ -18,14 +18,16 @@ import {
   ObjectState,
   PlayerStatus,
   ROUND_MESSAGE_BYTES,
+  ENV_MESSAGE_BYTES,
   SELF_FIELD_MASK,
+  SelfField,
   SNAPSHOT_HEADER_BYTES,
   Weather,
   isHandle,
   packEnv,
   quantizeMarker,
 } from '@heatrush/protocol';
-import { SimWorld } from '@heatrush/sim';
+import { DAY, SimWorld, steadyEnv } from '@heatrush/sim';
 import { afterEach, describe, expect, it } from 'vitest';
 import { isServerCode } from '../../client/vite.config';
 import {
@@ -66,6 +68,12 @@ import {
   type FakeConnection,
   type Harness,
 } from './helpers';
+
+/**
+ * Seit M5: ganzer eigener Zustand einer Figur zu Fuß (fullSelfMask). Drive bekommt nur der
+ * Fahrer, ein leerer Sitz und leere Polizei-Werkzeuge stehen nicht im ersten Snapshot.
+ */
+const FOOT_SELF_MASK = SELF_FIELD_MASK & ~SelfField.Drive & ~SelfField.Seat & ~SelfField.Police;
 
 let h: Harness;
 
@@ -708,25 +716,29 @@ describe('Sichtbarkeit nach Drehbuch und Tabelle "alles möglich"', () => {
 });
 
 describe('Welcome, Zähler, Grenzwerte, Verstöße', () => {
-  it('nennt im Welcome Wetter und Tageszeit des Shards', async () => {
+  it('nennt nach dem Welcome Wetter und Tageszeit des Shards (seit M5 in Env)', async () => {
     h = await createHarness();
-    expect(h.join('a').welcome()!.env).toBe(0);
-    expect(h.system<EnvSystem>('env').current()).toEqual({ weather: Weather.Clear, night: false });
+    const a = h.join('a');
+    expect(a.welcome()!.levelHash).toBe(0);
+    expect(a.env()!.weather).toBe(Weather.Clear);
+    expect(h.system<EnvSystem>('env').current()).toEqual(steadyEnv(Weather.Clear, 0, 0));
     h.dispose();
     h = await createHarness({ env: { weather: Weather.Fog, night: true } });
-    expect(h.join('a').welcome()!.env).toBe(packEnv({ weather: Weather.Fog, night: true }));
+    const b = h.join('a');
+    expect(b.env()).toEqual({ type: 'env', ...steadyEnv(Weather.Fog, DAY.midnight, 0) });
+    expect(h.system<EnvSystem>('env').isNight()).toBe(true);
   });
 
   it('schickt als ersten Snapshot einer Verbindung den ganzen eigenen Zustand', async () => {
     h = await createHarness();
     const conn = h.join('a');
     h.ticks(1, () => h.input(conn));
-    expect(conn.snapshots()[0]!.raw.selfMask).toBe(SELF_FIELD_MASK);
+    expect(conn.snapshots()[0]!.raw.selfMask).toBe(FOOT_SELF_MASK);
     // Auch nach einem Reconnect: Der neue Client hält noch nichts.
     h.disconnect(conn);
     const again = h.join('a');
     h.ticks(1, () => h.input(again));
-    expect(again.snapshots()[0]!.raw.selfMask).toBe(SELF_FIELD_MASK);
+    expect(again.snapshots()[0]!.raw.selfMask).toBe(FOOT_SELF_MASK);
   });
 
   it('zählt Snapshots und ihre Bytes und setzt die Zähler beim Abholen zurück', async () => {
@@ -981,9 +993,12 @@ describe('Mitschnitt (CaptureSink)', () => {
       const uid = h.playerOf(conn).uid;
       const logged = sentLog.filter((entry) => entry.viewer === uid);
       expect(conn.sent[1]).toMatchObject({ type: 'round' });
-      const afterWelcome = conn.sent.length - 2;
+      // Welcome, Round und seit M5 Env stehen vor dem ersten Interest-Protokoll.
+      const afterWelcome = conn.sent.length - 3;
       expect(logged).toHaveLength(afterWelcome);
-      const welcomeBytes = 42 + ROUND_MESSAGE_BYTES;
+      // Seit M5: Welcome hat 45 Byte (levelHash statt env), danach kommt Env (auch nicht im
+      // Mitschnitt, erst die alle 900 Ticks).
+      const welcomeBytes = 45 + ROUND_MESSAGE_BYTES + ENV_MESSAGE_BYTES;
       expect(logged.reduce((sum, entry) => sum + entry.bytes, 0)).toBe(
         conn.totalBytes - welcomeBytes,
       );

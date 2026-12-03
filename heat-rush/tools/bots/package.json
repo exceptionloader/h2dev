@@ -1,0 +1,21 @@
+{
+  "name": "@heatrush/bots",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "scripts": {
+    "drive": "tsx src/drive.ts",
+    "typecheck": "tsc --noEmit -p tsconfig.json"
+  },
+  "dependencies": {
+    "@heatrush/content": "workspace:*",
+    "@heatrush/game-server": "workspace:*",
+    "@heatrush/protocol": "workspace:*",
+    "@heatrush/redteam": "workspace:*",
+    "@heatrush/session": "workspace:*",
+    "@heatrush/sim": "workspace:*"
+  }
+}

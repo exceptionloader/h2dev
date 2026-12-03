@@ -1,4 +1,11 @@
-import { FOGTEST_LEVEL, FOGTEST_MARKS, type Vec3 } from '@heatrush/content';
+import {
+  FOGTEST_LEVEL,
+  FOGTEST_MARKS,
+  GRAYBOX_LEVEL,
+  type BoxDef,
+  type LevelDef,
+  type Vec3,
+} from '@heatrush/content';
 import {
   Button,
   EventType,
@@ -27,7 +34,16 @@ import {
   type WsLink,
 } from '@heatrush/redteam';
 import { issueTicket, type TicketSide } from '@heatrush/session';
+import { VEHICLES, doorPosition, vehicleSpawn, type VehicleModelId } from '@heatrush/sim';
 import { afterEach, beforeAll, describe, expect, it } from 'vitest';
+import { serverContentFor } from '../src/content/loop.server';
+import { PORTSOLANO_SERVER } from '../src/content/portsolano.server';
+import type { StreetSystem } from '../src/systems/streetcrime';
+import { yawUnitsOf, type TrafficSystem } from '../src/systems/traffic';
+import type { VehiclesSystem } from '../src/systems/vehicles';
+import { recordObjectIds } from '../src/visibility/pvs';
+import { OpenPvs } from '../src/visibility/types';
+import type { Vehicle } from '../src/world/vehicle';
 import {
   checkCapture,
   ensurePvs,
@@ -50,7 +66,13 @@ import {
 } from '../src/index';
 import type { BagObject } from '../src/systems/api';
 import type { LootSystem } from '../src/systems/loot';
-import { SECRET, createHarness, type Harness } from './helpers';
+import {
+  SECRET,
+  ScriptedVisibility,
+  createHarness,
+  type Harness,
+  type HarnessOptions,
+} from './helpers';
 
 /**
  * Abnahme "ESP" (docs/design/M3.md 1.3 und 8.3 Punkt 3, Prompt Kapitel 12 M3): Ein ESP-Client
@@ -838,5 +860,246 @@ describe('Red-Team: Angriffe auf IDs, Vorhalt, Verstecke, Türen und Geräusche'
     // Mit Geduld wird es besser. Das ist gewollte Spielinformation (Entwurf Abschnitt 7).
     expect(overall).toBeLessThan(perWindow);
     h.dispose();
+  });
+});
+
+// ---------------------------------------------------------------------------------------------
+// Seit M5: Fahrzeug-ESP (docs/design/M5.md Abschnitt 7 "Fahrzeug-ESP")
+// ---------------------------------------------------------------------------------------------
+
+/** Ebene Fläche (wie vehicles.test.ts), optional mit weiteren Quadern. */
+function flatLevel(boxes: readonly BoxDef[] = [], half = 400): LevelDef {
+  return {
+    ...GRAYBOX_LEVEL,
+    boxes: [
+      { id: 'floor', kind: 'ground', center: [0, -1, 0], halfExtents: [half, 1, half] },
+      ...boxes,
+    ],
+    bounds: { center: [0, 40, 0], halfExtents: [half, 80, half] },
+    safeZones: [],
+  };
+}
+
+/** Ein Harness mit echter Sichtbarkeit (ohne visible) oder mit einer eigenen. */
+async function vehicleHarness(level: LevelDef, options: HarnessOptions = {}): Promise<Harness> {
+  const content = serverContentFor(level.id, level.killY);
+  return createHarness({
+    level,
+    content,
+    pvs: new OpenPvs(level, recordObjectIds(level, content)),
+    ...options,
+  });
+}
+
+/** Ein EspClient direkt am Shard des Harness, mit frischem Ticket. */
+function attachEsp(
+  h: Harness,
+  client: FogClient,
+  uid: string,
+  side: TicketSide,
+  party?: number,
+): Player {
+  connectDirect(h.shard, client);
+  client.hello(
+    issueTicket({
+      uid,
+      name: uid,
+      secret: SECRET,
+      side,
+      now: h.clock.now,
+      ...(party === undefined ? {} : { party }),
+    }),
+  );
+  for (let i = 0; i < 60 && !h.shard.getPlayerByUid(uid); i++) h.ticks(1);
+  h.ticks(2);
+  return h.player(uid);
+}
+
+function stepAll(
+  h: Harness,
+  clients: readonly FogClient[],
+  ticks: number,
+  after?: () => void,
+): void {
+  for (let i = 0; i < ticks; i++) {
+    for (const client of clients) if (client.welcome && !client.closed) client.input({});
+    h.ticks(1);
+    after?.();
+  }
+}
+
+/** Vergisst alles bisher Empfangene (Spawn-Punkte liegen nebeneinander, das ist kein ESP). */
+function forget(esp: EspClient): void {
+  esp.raw.length = 0;
+  esp.seen.clear();
+  esp.seenVehicles.clear();
+  esp.seatHandles.clear();
+}
+
+function carFor(h: Harness, owner: Player, x: number, z: number, model = 1): Vehicle {
+  const vehicles = h.system<VehiclesSystem>('vehicles');
+  const car = vehicles.spawn(
+    model as VehicleModelId,
+    { x, y: 0, z },
+    0,
+    model === 5 ? 'service' : 'owned',
+  )!;
+  car.owner = owner.id;
+  car.team = { faction: owner.faction, party: owner.party };
+  return car;
+}
+
+describe('Fahrzeug-ESP (docs/design/M5.md Abschnitt 7)', () => {
+  it('Fahrzeug hinter der Wand: 10 Sekunden, kein Datensatz und kein Byte mit seiner Lage', async () => {
+    const wall: BoxDef = { id: 'wall', kind: 'wall', center: [0, 4, 0], halfExtents: [60, 4, 0.5] };
+    const h = await vehicleHarness(flatLevel([wall]));
+    const esp = new EspClient();
+    const witness = new EspClient();
+    const espPlayer = attachEsp(h, esp, 'esp', 'crew');
+    const driver = attachEsp(h, new FogClient(), 'driver', 'police');
+    const witnessPlayer = attachEsp(h, witness, 'witness', 'crew', 3);
+    place(espPlayer, [0, 0.05, -12]);
+    place(witnessPlayer, [8, 0.05, 20]);
+    const car = carFor(h, driver, 0, 14, 5);
+    expect(h.system<VehiclesSystem>('vehicles').board(driver, car, 0)).toBe(true);
+    // Erst ausklingen lassen, was vom gemeinsamen Spawn noch nachläuft.
+    stepAll(h, [esp, witness], 90);
+    forget(esp);
+    const carAt: Point[] = [];
+    stepAll(h, [esp, witness], 300, () =>
+      carAt.push({ x: car.state.x, y: car.state.y, z: car.state.z }),
+    );
+    expect(esp.seenVehicles.size).toBe(0);
+    expect(found(esp, carAt)).toBe(0);
+    // Auch der Fahrer (Insasse, Figur mit eigener Sichtprüfung) kommt nicht durch die Wand.
+    expect(esp.seen.size).toBe(0);
+    // Gegenprobe: Wer freie Sicht hat, bekommt das Auto, seine Lage steht in den Bytes.
+    expect(witness.seenVehicles.size).toBe(1);
+    expect(found(witness, carAt)).toBeGreaterThan(0);
+    h.dispose();
+  });
+
+  it('Fahrer ohne Sichtkontakt fehlt in Seats: das Auto kommt, der Sitz bleibt 0', async () => {
+    const visibility = new ScriptedVisibility();
+    const h = await vehicleHarness(flatLevel(), { visibility });
+    const esp = new EspClient();
+    const espPlayer = attachEsp(h, esp, 'esp', 'crew');
+    const driver = attachEsp(h, new FogClient(), 'driver', 'police');
+    place(espPlayer, [0, 0.05, -20]);
+    const car = carFor(h, driver, 0, 10, 5);
+    expect(h.system<VehiclesSystem>('vehicles').board(driver, car, 0)).toBe(true);
+    // Das Auto ist sichtbar, der Fahrer darin nicht (z. B. getönte Scheibe im Gegenlicht: der
+    // Strahl zum Kopf ist verdeckt, die neun Punkte des Autos nicht).
+    visibility.hide(espPlayer, driver);
+    // In jedem Tick: Ein Sitz nennt nur ein Handle, das der Client gerade als Figur bekommt (im
+    // Nachlauf nach dem Verdecken noch, danach nicht mehr).
+    const seatsKnown = (): void => {
+      for (const state of esp.vehicles.values()) {
+        for (const seat of state.seats) if (seat !== 0) expect(esp.entities.has(seat)).toBe(true);
+      }
+    };
+    stepAll(h, [esp], 150, seatsKnown);
+    expect(esp.vehicles.size).toBe(1);
+    expect([...esp.vehicles.values()][0]!.seats).toEqual([0, 0, 0, 0]);
+    expect(h.handleOf(espPlayer, driver)).toBe(0);
+    // Gegenprobe: Mit Sichtkontakt steht sein Handle im Sitz.
+    visibility.reset(espPlayer, driver);
+    stepAll(h, [esp], 30, seatsKnown);
+    expect([...esp.vehicles.values()][0]!.seats[0]).toBe(h.handleOf(espPlayer, driver));
+    expect(h.handleOf(espPlayer, driver)).not.toBe(0);
+    h.dispose();
+  });
+
+  it('kein Byte unterscheidet fremdes Diebesgut von einem gewöhnlichen Auto', async () => {
+    const level = flatLevel([], 1100);
+    const content = { ...PORTSOLANO_SERVER, cameras: [] };
+    const spot = content.parking[0]!;
+    /** Ein Auto auf Platz 0: im ersten Lauf kurzgeschlossen, im zweiten gekauft. Danach schaut ein
+     * fremder Räuber aus 15 m zu. Geliefert: sein voller Datensatz ohne Handle. */
+    const watch = async (stolen: boolean): Promise<string> => {
+      const h = await createHarness({
+        level,
+        content,
+        pvs: new OpenPvs(level, recordObjectIds(level, content)),
+        limits: { traffic: { maxDriving: 0 }, ped: { maxInstances: 0 } },
+      });
+      const thiefClient = new FogClient();
+      const esp = new EspClient();
+      const thief = attachEsp(h, thiefClient, 'thief', 'crew', 1);
+      const viewer = attachEsp(h, esp, 'viewer', 'crew', 2);
+      place(viewer, [spot.position[0] + 600, 0.05, spot.position[2]]);
+      place(thief, [spot.position[0] + 8, 0.05, spot.position[2]]);
+      stepAll(h, [thiefClient, esp], 6);
+      const traffic = h.system<TrafficSystem>('traffic');
+      const npc = traffic.parkedAt(spot.index);
+      expect(npc).toBeGreaterThanOrEqual(0);
+      const npcs = h.world.npcs;
+      const model = npcs.model[npc]! as VehicleModelId;
+      const paint = npcs.paint[npc]!;
+      const pose = vehicleSpawn(
+        { x: spot.position[0], y: spot.position[1], z: spot.position[2] },
+        yawUnitsOf(spot.yaw),
+      );
+      let car: Vehicle;
+      if (stolen) {
+        const door = doorPosition(pose, VEHICLES[model], 0);
+        const dx = door.x - pose.x;
+        const dz = door.z - pose.z;
+        const length = Math.hypot(dx, dz);
+        place(thief, [door.x + (dx / length) * 0.6, 0.05, door.z + (dz / length) * 0.6]);
+        stepAll(h, [esp], 2);
+        let handle = 0;
+        for (let i = 0; i < 30 && handle === 0; i++) {
+          handle = h
+            .system<InterestSystem>('interest')
+            .handleOfRef(thief, { kind: 'npc', id: npc });
+          stepAll(h, [esp], 1);
+        }
+        for (let i = 0; i < 200 && thief.mount === null; i++) {
+          if (thiefClient.welcome) thiefClient.input({ buttons: Button.Interact, target: handle });
+          esp.input({});
+          h.ticks(1);
+        }
+        car = h.world.vehicles.get(thief.mount!.vehicle)!;
+        stepAll(h, [thiefClient, esp], 5);
+        expect(h.system<StreetSystem>('street').itemIdOf(car)).toBeDefined();
+      } else {
+        traffic.release(npc);
+        car = carFor(h, thief, spot.position[0], spot.position[2], model);
+        car.state = pose;
+        car.lastValid = pose;
+        car.paint = paint;
+        h.system<VehiclesSystem>('vehicles').board(thief, car, 0);
+        stepAll(h, [thiefClient, esp], 5);
+      }
+      // Der Dieb steigt aus und geht 60 m weg, das Auto steht still.
+      h.system<VehiclesSystem>('vehicles').eject(thief, 'leave');
+      place(thief, [spot.position[0] + 60, 0.05, spot.position[2] + 60]);
+      stepAll(h, [thiefClient, esp], 700);
+      // Jetzt kommt der Zuschauer und bekommt den ersten vollen Datensatz.
+      place(viewer, [spot.position[0] - 15, 0.05, spot.position[2]]);
+      const records: { handle: number; text: string }[] = [];
+      esp.onSnapshot = (message) => {
+        for (const record of message.vehicles) {
+          records.push({ handle: record.handle, text: JSON.stringify({ ...record, handle: 0 }) });
+        }
+      };
+      stepAll(h, [thiefClient, esp], 60);
+      // Das Handle des Autos: der Datensatz an seiner Stelle (der Client kennt nur Handles).
+      let handle = 0;
+      for (const [candidate, state] of esp.vehicles) {
+        const dx = state.x / 64 - car.state.x;
+        const dz = state.z / 64 - car.state.z;
+        if (Math.hypot(dx, dz) < 0.5) handle = candidate;
+      }
+      h.dispose();
+      expect(handle).not.toBe(0);
+      const mine = records.filter((record) => record.handle === handle).map((r) => r.text);
+      expect(mine.length).toBeGreaterThan(0);
+      return mine.join('\n');
+    };
+    const stolen = await watch(true);
+    const bought = await watch(false);
+    expect(stolen).toBe(bought);
   });
 });

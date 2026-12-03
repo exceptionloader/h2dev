@@ -77,7 +77,7 @@ export interface CoreStats {
 }
 
 /** So viele Zellen behält ein Kern ihre Punkte, bevor er alle verwirft und neu erzeugt. */
-// TODO(HR) M5: mit der echten Map messen (Speicher pro Worker, Dauer) und die Grenze nachstellen.
+// TODO(HR) M8: Speicher pro Worker auf der Produktions-Hardware messen und die Grenze nachstellen.
 const POOL_CACHE_LIMIT = 50_000;
 
 export class BakeCore {

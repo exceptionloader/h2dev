@@ -11,6 +11,7 @@ import {
   isUuid,
   payloadHash,
   qtyOf,
+  vehicleSkus,
   seizeReward,
   TX_KIND,
   validateOp,
@@ -23,6 +24,7 @@ import type {
   AccountView,
   ApiError,
   BuyOutcome,
+  EnterResult,
   InventoryLine,
   LedgerApi,
   LedgerClient,
@@ -480,6 +482,7 @@ export class PgLedger implements LedgerClient, LedgerApi {
         accountId,
         prybar: qtyOf(inv, 'tool.prybar') > 0,
         charges: qtyOf(inv, 'tool.prybar.charge'),
+        vehicles: vehicleSkus(inv),
       },
     };
   }
@@ -1246,6 +1249,11 @@ function rejectWith(reason: RejectReason): Body<never> {
 function toOutcome(stored: unknown): ShardOutcome {
   const s = stored as { ok?: unknown; error?: unknown } | null;
   if (s !== null && typeof s === 'object' && 'kind' in s) {
+    // Ein vor M5 gespeichertes enter (Wiederholung derselben Buchung) kennt keine Fahrzeuge. Die
+    // Schnittstelle sagt "immer eine Liste": Damals hatte kein Konto Fahrzeuge.
+    if (s.kind === 'enter' && !Array.isArray((s as { vehicles?: unknown }).vehicles)) {
+      return { ok: true, data: { ...(s as EnterResult), vehicles: [] } };
+    }
     return { ok: true, data: s as ShardResult };
   }
   return s as ShardOutcome;

@@ -28,6 +28,8 @@ export const ACTIONS = [
   'take',
   'dropLoot',
   'outfit',
+  // Seit M5: Punktetafel und Karte der Stadt, solange die Taste unten ist.
+  'scoreboard',
 ] as const;
 export type Action = (typeof ACTIONS)[number];
 
@@ -68,6 +70,9 @@ export const DEFAULT_BINDINGS: Bindings = Object.freeze({
   take: ['KeyQ'],
   dropLoot: ['KeyG'],
   outfit: ['KeyT'],
+  // Tab halten wie in den meisten Spielen. Nur im Spiel, nie bei offenem Menü oder Einstellungen
+  // (InputController nimmt dann keine Taste an).
+  scoreboard: ['Tab'],
 });
 
 /** Aktionen, die beim Drücken einmal wirken. Alle anderen gelten, solange die Taste unten ist. */
@@ -222,6 +227,7 @@ export const ACTION_LABELS: Readonly<Record<Action, Message>> = Object.freeze({
   take: msg('loot.take'),
   dropLoot: msg('loot.drop'),
   outfit: msg('interact.hintOutfit'),
+  scoreboard: msg('action.scoreboard'),
 });
 
 const NAMED_CODES: Readonly<Record<string, Message>> = Object.freeze({

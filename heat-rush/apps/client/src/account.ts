@@ -1,4 +1,5 @@
 import { isSide, type Side } from '@heatrush/content';
+import type { PerfReport } from './perf';
 
 /*
  * Konto, Schließfach, Hehler und Laden über die API (docs/design/M4.md 5.1, 5.2). Der Client
@@ -382,6 +383,14 @@ export class AccountApi {
     const result = await this.call('POST', '/api/shop/buy', { idem, sku, qty }, parseBuy);
     if (result.ok || result.error !== 'network') this.writes.settle(signature);
     return result;
+  }
+
+  /**
+   * Messbericht (docs/design/M5.md 5): Antwort 204 ohne Inhalt. Ohne Schalter PERF_REPORT kennt
+   * die API die Route nicht (404, hier 'unknown'). Nur Zahlen, nichts über das Gerät.
+   */
+  perfReport(report: PerfReport): Promise<ApiResult<true>> {
+    return this.call('POST', '/api/perf-report', report, () => true);
   }
 
   private read<T>(path: string, parse: (body: unknown) => T | null): Promise<ApiResult<T>> {

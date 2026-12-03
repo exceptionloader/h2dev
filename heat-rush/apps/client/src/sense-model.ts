@@ -49,6 +49,10 @@ export const SOUND_KIND_KEYS: Readonly<Record<SoundKind, TextKey>> = Object.free
   [SoundKind.Hide]: 'sound.hide',
   [SoundKind.Alarm]: 'sound.alarm',
   [SoundKind.Helicopter]: 'sound.helicopter',
+  [SoundKind.Engine]: 'sound.engine',
+  [SoundKind.Siren]: 'sound.siren',
+  [SoundKind.Crash]: 'sound.crash',
+  [SoundKind.Tires]: 'sound.tires',
 });
 
 export const SOUND_RANGE_KEYS: Readonly<Record<SoundRange, TextKey>> = Object.freeze({
@@ -66,6 +70,10 @@ export const SOUND_ICONS: Readonly<Record<SoundKind, IconName>> = Object.freeze(
   [SoundKind.Hide]: 'hideSpot',
   [SoundKind.Alarm]: 'alarm',
   [SoundKind.Helicopter]: 'helicopter',
+  [SoundKind.Engine]: 'engine',
+  [SoundKind.Siren]: 'siren',
+  [SoundKind.Crash]: 'crash',
+  [SoundKind.Tires]: 'tires',
 });
 
 export interface SoundMark {

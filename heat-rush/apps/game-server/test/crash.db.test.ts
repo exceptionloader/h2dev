@@ -7,13 +7,44 @@
  *   und höchstens einen Ausgang aus dem Umlauf, und jeder Teilnehmer der abgestürzten Runde
  *   bekommt genau eine Entschädigung.
  * Läuft im Vitest-Projekt db. Startwert fest, bei einem Fehler in der Meldung.
+ *
+ * Seit M5 dazu Diebesgut auf Rädern (docs/design/M5.md 4.6): Der Shard stirbt an je 3 Stellen
+ * für mintLoot, extract und seize eines kurzgeschlossenen Autos. Diese Läufe brauchen den
+ * Fahrplan von Port Solano und laufen im Testprozess: Der Shard hört an der Stelle einfach auf
+ * (kein Tick, keine Antwort, kein Abmelden), wie nach SIGKILL. Danach gelten dieselben Prüfungen.
  */
 import { spawn, type ChildProcess } from 'node:child_process';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { ECONOMY, PgLedger, verifyLedger } from '@heatrush/ledger';
+import { GRAYBOX_LEVEL, type BoxDef, type LevelDef } from '@heatrush/content';
+import {
+  ECONOMY,
+  PgLedger,
+  verifyLedger,
+  type LedgerClient,
+  type ShardOp,
+  type ShardOutcome,
+} from '@heatrush/ledger';
 import { createTestDatabase, type TestDatabase } from '@heatrush/ledger/testing';
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import {
+  ACTION_OK,
+  ActionKind,
+  Button,
+  type ActionResultMessage,
+  type InputMessage,
+} from '@heatrush/protocol';
+import { VEHICLES, doorPosition, vehicleSpawn, type VehicleModelId } from '@heatrush/sim';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
+import { PORTSOLANO_SERVER, type PortSolanoServerDef } from '../src/content/portsolano.server';
+import { ClientLedgerQueue } from '../src/ledger/queue';
+import type { InterestSystem, NpcTarget, VehicleTarget, VehiclesApi } from '../src/systems/api';
+import type { ExtractionSystem } from '../src/systems/extraction';
+import type { StreetSystem } from '../src/systems/streetcrime';
+import { yawUnitsOf, type TrafficSystem } from '../src/systems/traffic';
+import { recordObjectIds } from '../src/visibility/pvs';
+import { OpenPvs } from '../src/visibility/types';
+import type { Vehicle } from '../src/world/vehicle';
+import { createHarness, type FakeConnection, type Harness } from './helpers';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const SERVER_DIR = resolve(HERE, '..');
@@ -246,4 +277,235 @@ describe('Absturz des Shards', () => {
       `Absturz-Test: ${run} Läufe, Buchungen ${tx.rows.map((row) => `${row.kind}=${row.n}`).join(', ')}`,
     );
   }, 600_000);
+});
+
+// ---------------------------------------------------------------------------------------------
+// Seit M5: Absturz mit Diebesgut auf Rädern (docs/design/M5.md 4.6, 5.2)
+// ---------------------------------------------------------------------------------------------
+
+type VehicleCrashOp = 'mintLoot' | 'extract' | 'seize';
+type VehicleCrashPoint = 'before-send' | 'after-commit' | 'before-deliver';
+
+/**
+ * LedgerClient, an dem der Shard "stirbt": Ab der ersten passenden Buchung geht nichts mehr
+ * hinaus und keine Antwort mehr herein. before-send: nicht gesendet. after-commit: gebucht, die
+ * Antwort geht verloren. before-deliver: Die Antwort liegt in der Warteschlange, aber der Shard
+ * tickt nie wieder (der Test hört auf).
+ */
+class StoppingLedger implements LedgerClient {
+  /** Schlüssel der Buchung, an der der Shard starb. */
+  stoppedAt: string | null = null;
+  /** Erfüllt, sobald die Buchung (außer bei before-send) in der Datenbank steht. */
+  committed: Promise<void> = Promise.resolve();
+
+  constructor(
+    private readonly inner: LedgerClient,
+    private readonly op: VehicleCrashOp,
+    private readonly point: VehicleCrashPoint,
+  ) {}
+
+  exec(idem: string, op: ShardOp): Promise<ShardOutcome> {
+    const never = new Promise<ShardOutcome>(() => undefined);
+    if (this.stoppedAt !== null) return never;
+    if (op.kind !== this.op) return this.inner.exec(idem, op);
+    this.stoppedAt = idem;
+    if (this.point === 'before-send') return never;
+    const result = this.inner.exec(idem, op);
+    this.committed = result.then(() => undefined);
+    return this.point === 'after-commit' ? this.committed.then(() => never) : result;
+  }
+
+  heartbeat(roundId: string): Promise<'ok' | 'aborted'> {
+    return this.inner.heartbeat(roundId);
+  }
+}
+
+const STREET_FLOOR: BoxDef = {
+  id: 'floor',
+  kind: 'ground',
+  center: [0, -1, 0],
+  halfExtents: [1100, 1, 1100],
+};
+const STREET_LEVEL: LevelDef = {
+  ...GRAYBOX_LEVEL,
+  boxes: [STREET_FLOOR],
+  bounds: { center: [0, 40, 0], halfExtents: [1100, 80, 1100] },
+  safeZones: [],
+};
+const STREET_CONTENT: PortSolanoServerDef = { ...PORTSOLANO_SERVER, cameras: [] };
+
+/**
+ * Ein Autodiebstahl bis zur Stelle des Absturzes, dann Schluss: Der Shard tickt nie wieder.
+ * Liefert die Runde und den Schlüssel der Buchung, an der er starb.
+ */
+async function vehicleCrash(
+  op: VehicleCrashOp,
+  point: VehicleCrashPoint,
+  run: number,
+): Promise<{ roundId: string; idem: string }> {
+  const pg = new PgLedger(db.poolAs('hr_shard'));
+  const roundId = await pg.openRound(`crash-street-${run}`, 'crash-test');
+  const stopping = new StoppingLedger(pg, op, point);
+  const queue = new ClientLedgerQueue({ client: stopping, roundId });
+  const h: Harness = await createHarness({
+    level: STREET_LEVEL,
+    content: STREET_CONTENT,
+    pvs: new OpenPvs(STREET_LEVEL, recordObjectIds(STREET_LEVEL, STREET_CONTENT)),
+    visible: () => true,
+    ledger: queue,
+  });
+  const shown = new Map<number, Map<number, NpcTarget | VehicleTarget>>();
+  const interest = h.system<InterestSystem>('interest');
+  const resolve = interest.resolve.bind(interest);
+  interest.resolve = (viewer, id) => shown.get(viewer.id)?.get(id) ?? resolve(viewer, id);
+  const show = (viewer: FakeConnection, target: NpcTarget | VehicleTarget): number => {
+    const player = h.playerOf(viewer);
+    if (!shown.has(player.id)) shown.set(player.id, new Map());
+    shown.get(player.id)!.set(target.id, target);
+    return target.id;
+  };
+  const dead = (): boolean => stopping.stoppedAt !== null;
+  const settle = async (): Promise<void> => {
+    const start = Date.now();
+    while (queue.inFlight() > 0 && !dead()) {
+      if (Date.now() - start > 10_000) throw new Error('Zeitüberschreitung: offene Buchungen');
+      await new Promise<void>((done) => setTimeout(done, 2));
+      h.shard.pumpLedger();
+    }
+  };
+  const conns: FakeConnection[] = [];
+  const tick = async (
+    count: number,
+    plan: Map<FakeConnection, Partial<Omit<InputMessage, 'type' | 'tick'>>> = new Map(),
+  ): Promise<void> => {
+    for (let i = 0; i < count && !dead(); i++) {
+      for (const conn of conns) h.input(conn, { ...plan.get(conn), tick: h.shard.currentTick + 1 });
+      h.ticks(1);
+      await settle();
+    }
+  };
+  const place = (conn: FakeConnection, x: number, z: number): void => {
+    h.playerOf(conn).state = { x, y: 0.05, z, vx: 0, vy: 0, vz: 0, flags: 0 };
+  };
+  const standAt = (conn: FakeConnection, center: { x: number; z: number }, door: Vec): void => {
+    const dx = door.x - center.x;
+    const dz = door.z - center.z;
+    const length = Math.hypot(dx, dz);
+    place(conn, door.x + (dx / length) * 0.6, door.z + (dz / length) * 0.6);
+  };
+  try {
+    const thief = h.join(`crash-thief-${run}`, 'Dieb', { side: 'crew' });
+    const cop = h.join(`crash-cop-${run}`, 'Polizist', { side: 'police' });
+    conns.push(thief, cop);
+    await settle();
+    expect(thief.welcome()).toBeDefined();
+    const spot = STREET_CONTENT.parking[0]!;
+    place(thief, spot.position[0] + 8, spot.position[2]);
+    place(cop, spot.position[0] + 30, spot.position[2]);
+    await tick(6);
+    const npc = h.system<TrafficSystem>('traffic').parkedAt(spot.index);
+    expect(npc).toBeGreaterThanOrEqual(0);
+    const npcs = h.world.npcs;
+    const at = { x: npcs.x[npc]!, y: npcs.y[npc]!, z: npcs.z[npc]! };
+    const model = npcs.model[npc]! as VehicleModelId;
+    standAt(
+      thief,
+      at,
+      doorPosition(vehicleSpawn(at, yawUnitsOf(npcs.yaw[npc]!)), VEHICLES[model], 0),
+    );
+    const npcHandle = show(thief, {
+      kind: 'npc',
+      id: 300,
+      index: npc,
+      generation: npcs.generation[npc]!,
+      position: at,
+    });
+    // Alarm (Würfel 0 von 100): Das Diebesgut ist gemeldet, die Polizei darf es sicherstellen.
+    const random = h.world.random;
+    const original = random.int.bind(random);
+    vi.spyOn(random, 'int').mockImplementation((max) => (max === 100 ? 0 : original(max)));
+    await tick(150, new Map([[thief, { buttons: Button.Interact, target: npcHandle }]]));
+    vi.mocked(random.int).mockRestore();
+    await tick(3);
+    if (op !== 'mintLoot') {
+      const mount = h.playerOf(thief).mount;
+      expect(mount).not.toBeNull();
+      const vehicle: Vehicle = h.world.vehicles.get(mount!.vehicle)!;
+      expect(h.system<StreetSystem>('street').itemIdOf(vehicle)).toBeDefined();
+      if (op === 'extract') {
+        const point = STREET_CONTENT.extractionPoints.find((p) => p.id === 1)!;
+        const extraction = h.system<ExtractionSystem>('extraction');
+        (extraction as unknown as { activate(ids: readonly number[]): void }).activate([1]);
+        const state = vehicleSpawn({ x: point.center[0], y: 0, z: point.center[2] }, 0);
+        vehicle.state = state;
+        vehicle.lastValid = state;
+        await tick(30);
+        const id = h.action(thief, { kind: ActionKind.Extract, a: 1, b: 0 });
+        const reply = thief.sent.find(
+          (m): m is ActionResultMessage => m.type === 'actionResult' && m.requestId === id,
+        );
+        expect(reply?.code).toBe(ACTION_OK);
+        await tick(1800);
+      } else {
+        h.system<VehiclesApi>('vehicles').eject(h.playerOf(thief), 'leave');
+        place(thief, vehicle.state.x + 40, vehicle.state.z);
+        await tick(2);
+        standAt(cop, vehicle.state, doorPosition(vehicle.state, vehicle.def, 0));
+        const handle = show(cop, { kind: 'vehicle', id: 301, vehicle, position: vehicle.state });
+        await tick(120, new Map([[cop, { buttons: Button.Interact, target: handle }]]));
+      }
+    }
+    expect(stopping.stoppedAt, `${op}:${point} erreicht`).not.toBeNull();
+    await stopping.committed;
+    // Eine Antwort, die schon in der Warteschlange liegt, wendet der tote Shard nie an.
+    return { roundId, idem: stopping.stoppedAt! };
+  } finally {
+    h.dispose();
+  }
+}
+
+interface Vec {
+  x: number;
+  z: number;
+}
+
+describe('Absturz des Shards mit Diebesgut auf Rädern', () => {
+  const ops: readonly VehicleCrashOp[] = ['mintLoot', 'extract', 'seize'];
+  const points: readonly VehicleCrashPoint[] = ['before-send', 'after-commit', 'before-deliver'];
+  it('verliert und verdoppelt kein Auto: mintLoot, extract und seize an je 3 Stellen', async () => {
+    let run = 100;
+    for (const op of ops) {
+      for (const point of points) {
+        run++;
+        const context = `Diebesgut, ${op}:${point}`;
+        const { roundId, idem } = await vehicleCrash(op, point, run);
+        const booked = await db.pool.query<{ n: number }>(
+          'SELECT count(*)::int AS n FROM ledger_tx WHERE idem_key = $1',
+          [idem],
+        );
+        expect(booked.rows[0]?.n, context).toBe(point === 'before-send' ? 0 : 1);
+        // Wie die API: Runden ohne Lebenszeichen abbrechen, weit hinter den Läufen oben.
+        const now = Date.now() + run * 25 * HOUR + ECONOMY.staleRoundMs + 1000;
+        const aborted = await ledger.abortStaleRounds(now);
+        expect(aborted, context).toBe(1);
+        await checkAfterAbort(roundId, context);
+        // Das Auto dieser Runde: höchstens einmal geprägt (vor dem Senden von mintLoot gar
+        // nicht) und danach genau einmal aus dem Umlauf, ins Schließfach, sichergestellt oder
+        // beim Abbruch verfallen. items.round_id ist danach leer: Gezählt wird über die Buchungen.
+        const cars = await db.pool.query<{ minted: number; left: number }>(
+          `SELECT count(*) FILTER (WHERE m.from_state IS NULL)::int AS minted,
+                  count(*) FILTER (WHERE m.from_state = 'in_play')::int AS left
+             FROM item_moves m
+            WHERE m.item_id IN (
+              SELECT i.id FROM items i
+                JOIN item_moves o ON o.item_id = i.id AND o.from_state IS NULL
+                JOIN ledger_tx t ON t.id = o.tx_id
+               WHERE t.round_id = $1 AND i.category = 6)`,
+          [roundId],
+        );
+        const expected = op === 'mintLoot' && point === 'before-send' ? 0 : 1;
+        expect(cars.rows[0], `${context}: Auto`).toEqual({ minted: expected, left: expected });
+      }
+    }
+  }, 300_000);
 });

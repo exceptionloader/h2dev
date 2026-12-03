@@ -467,10 +467,11 @@ describe('Türzustand als Radar (Red-Team M3-RT-1, gebackene Tabelle)', () => {
     expect(radar.openerSeen).toBe(false);
   });
 
-  // TODO(HR): Bekannte Lücke bis M5 (docs/OFFEN.md, Abschnitt M3, Eintrag M3-RT-1). Heute folgt
-  // der Client des Beobachters jedem Wechsel (offen, zu, offen, zu), der Test scheitert also wie
-  // erwartet. Mit der Ring-Abstimmung in M5 bekommen Zustandswechsel nur noch die Zellen der
-  // Blickpunkte des Betrachters: Dann besteht der Test, it.fails schlägt an und wird zu it.
+  // TODO(HR): Bekannte Lücke bis M6 (docs/OFFEN.md, Abschnitt M3, Eintrag M3-RT-1, verschoben
+  // in M5). Heute folgt der Client des Beobachters jedem Wechsel (offen, zu, offen, zu), der Test
+  // scheitert also wie erwartet. Mit der Ring-Abstimmung in M6 bekommen Zustandswechsel nur noch
+  // die Zellen der Blickpunkte des Betrachters: Dann besteht der Test, it.fails schlägt an und wird
+  // zu it.
   it.fails(
     'ein Beobachter ohne Sicht auf die Tür bekommt keinen der vier Wechsel mit',
     async () => {
@@ -488,7 +489,7 @@ describe('Türzustand als Radar (Red-Team M3-RT-1, gebackene Tabelle)', () => {
     expect(radar.openerSeen).toBe(false);
   });
 
-  // TODO(HR): Dieselbe Lücke bis M5 über denselben Weg (collectObjects mit Ring): Heute geht der
+  // TODO(HR): Dieselbe Lücke bis M6 über denselben Weg (collectObjects mit Ring): Heute geht der
   // Zustand des Tresors beim Beobachter von zu auf offen. Wird mit dem Test oben zu it.
   it.fails('ein Beobachter ohne Sicht auf den Tresor bekommt sein Öffnen nicht mit', async () => {
     expectNoRadar(await stageRadar(SAFE_SCENE));

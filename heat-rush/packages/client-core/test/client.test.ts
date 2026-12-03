@@ -43,7 +43,10 @@ import {
   decodeClientMessage,
   diffEntityState,
   emptyCarry,
+  emptyDrive,
   emptyExtract,
+  emptyPolice,
+  emptySeat,
   encodeServerMessage,
   fullEntityRecord,
   isPoliceOutfit,
@@ -66,7 +69,7 @@ import {
   type ServerMessage,
   type TeamMarker,
 } from '@heatrush/protocol';
-import { CARRY, SimWorld, loadSpeedScale, type SimInput } from '@heatrush/sim';
+import { CARRY, DAY, SimWorld, loadSpeedScale, steadyEnv, type SimInput } from '@heatrush/sim';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import {
   GameClient,
@@ -171,9 +174,19 @@ function selfState(state: CharacterState, overrides: Partial<SelfState> = {}): S
     carry: emptyCarry(),
     extract: emptyExtract(),
     charges: 0,
+    // Seit M5: zu Fuß, ohne Fahrzeug und ohne Polizei-Anzeige.
+    seat: emptySeat(),
+    drive: emptyDrive(),
+    police: emptyPolice(),
     ...overrides,
   };
 }
+
+/**
+ * Ganzer eigener Zustand einer Figur zu Fuß (seit M5, fullSelfMask im Protokoll): ohne Drive, das
+ * nur der Fahrer bekommt, und ohne leeren Sitz und leere Polizei-Werkzeuge.
+ */
+const FOOT_SELF_MASK = SELF_FIELD_MASK & ~SelfField.Drive & ~SelfField.Seat & ~SelfField.Police;
 
 /** Aussehen: Waffe in der Hand und Outfit (ab 32 Uniform der Polizei). */
 const look = (weapon: number, outfit: number): number =>
@@ -273,7 +286,7 @@ function createRig(options: Partial<GameClientOptions> = {}): Rig {
         yaw: 0,
         faction: Faction.Crew,
         resumed: false,
-        env: 0,
+        levelHash: 0,
         state: start,
         ...overrides,
       });
@@ -295,10 +308,11 @@ function createRig(options: Partial<GameClientOptions> = {}): Rig {
         type: 'snapshot',
         tick,
         lead,
-        selfMask: SELF_FIELD_MASK,
+        selfMask: FOOT_SELF_MASK,
         self: selfState(confirmed, self),
         removed,
         entities: records,
+        vehicles: [],
         objects: [],
         team: [],
       });
@@ -309,10 +323,11 @@ function createRig(options: Partial<GameClientOptions> = {}): Rig {
         type: 'snapshot',
         tick,
         lead: LEAD_UNKNOWN,
-        selfMask: extras.selfMask ?? SELF_FIELD_MASK,
+        selfMask: extras.selfMask ?? FOOT_SELF_MASK,
         self: selfState(confirmed, self),
         removed: extras.removed ?? [],
         entities: extras.records ?? [],
+        vehicles: [],
         objects: extras.objects ?? [],
         team: extras.team ?? [],
       });
@@ -335,9 +350,9 @@ function createRig(options: Partial<GameClientOptions> = {}): Rig {
 }
 
 describe('Anmeldung', () => {
-  it('meldet sich mit Protokoll Version 4 und Maus und Tastatur als Standardgerät an', () => {
+  it('meldet sich mit Protokoll Version 5 und Maus und Tastatur als Standardgerät an', () => {
     const { socket, client } = createRig();
-    expect(PROTOCOL_VERSION).toBe(4);
+    expect(PROTOCOL_VERSION).toBe(5);
     expect(socket.sent).toEqual([
       {
         type: 'hello',
@@ -383,6 +398,27 @@ describe('Anmeldung', () => {
     expect(rig.client.cause?.kind).toBe('incompatible');
   });
 
+  it('lehnt einen Server mit anderen Kacheln ab (levelHash, seit M5)', () => {
+    const rig = createRig();
+    rig.welcome({ levelHash: 0x1234abcd });
+    expect(rig.client.status).toBe('closed');
+    expect(rig.client.cause).toEqual({ kind: 'incompatible', detail: 'level_hash' });
+  });
+
+  it('schickt Fahrzeug- und Polizei-Aktionen nur im eigenen Budget von 1 pro Sekunde', () => {
+    const rig = createRig();
+    rig.welcome();
+    expect(rig.client.setSiren(true)).not.toBeNull();
+    // Dieselbe Art gleich danach: abgelehnt, ohne etwas zu senden. Eine andere Art hat ihr Budget.
+    expect(rig.client.setSiren(false)).toBeNull();
+    expect(rig.client.requestRoadblock(1)).not.toBeNull();
+    expect(rig.client.laySpikeStrip()).not.toBeNull();
+    expect(rig.client.callVehicle(0xfc10, 1)).not.toBeNull();
+    // Der Client rechnet mit etwas Abstand zum Budget des Servers: nach gut einer Sekunde wieder.
+    rig.clock.now += 1500;
+    expect(rig.client.setSiren(false)).not.toBeNull();
+  });
+
   it('schließt die Verbindung, wenn der Server etwas Ungültiges schickt', () => {
     const rig = createRig();
     rig.welcome();
@@ -390,10 +426,11 @@ describe('Anmeldung', () => {
       type: 'snapshot',
       tick: WELCOME_TICK + 1,
       lead: LEAD_UNKNOWN,
-      selfMask: SELF_FIELD_MASK,
+      selfMask: FOOT_SELF_MASK,
       self: selfState(rig.start),
       removed: [],
       entities: [],
+      vehicles: [],
       objects: [],
       team: [],
     });
@@ -1033,8 +1070,13 @@ describe('Andere Spieler', () => {
 
   it('merkt sich Türen, Container und Team-Marker', () => {
     const rig = createRig();
-    rig.welcome({ env: packEnv({ weather: Weather.Fog, night: true }) });
+    rig.welcome();
+    // Seit M5 kommen Wetter und Tageszeit mit der Nachricht Env statt im Welcome.
+    expect(rig.client.env).toBe(0);
+    rig.socket.deliver({ type: 'env', ...steadyEnv(Weather.Fog, DAY.midnight, WELCOME_TICK) });
+    expect(rig.client.env).toBe(packEnv({ weather: Weather.Fog, night: true }));
     expect(rig.client.env).toBe(6);
+    expect(rig.client.envState?.weather).toBe(Weather.Fog);
     const doorRecord: ObjectRecord = {
       id: DOOR_ID_BASE + 3,
       kind: ObjectKind.Door,
@@ -1101,7 +1143,7 @@ describe('Delta-Stand (docs/design/M3.md 2.3)', () => {
     rig.snapshot(WELCOME_TICK + 1, { status: PlayerStatus.Dead, statusTicks: 1800, health: 0 });
     expect(rig.client.self!.statusTicks).toBe(1800);
     // Der Server sendet das Feld Status nur bei einem Wechsel. Dazwischen rechnet der Client.
-    const withoutStatus = SELF_FIELD_MASK & ~SelfField.Status;
+    const withoutStatus = FOOT_SELF_MASK & ~SelfField.Status;
     rig.raw(WELCOME_TICK + 2, { selfMask: withoutStatus }, { statusTicks: 7 });
     expect(rig.client.self).toMatchObject({ status: PlayerStatus.Dead, statusTicks: 1799 });
     // Auch über ausgelassene Snapshots hinweg zählen die Ticks des Servers, nicht die Pakete.
@@ -1132,10 +1174,11 @@ describe('Delta-Stand (docs/design/M3.md 2.3)', () => {
     const base = {
       type: 'snapshot' as const,
       lead: LEAD_UNKNOWN,
-      selfMask: SELF_FIELD_MASK,
+      selfMask: FOOT_SELF_MASK,
       self: selfState(standingState()),
       removed: [],
       entities: [],
+      vehicles: [],
       objects: [],
       team: [],
     };

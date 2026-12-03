@@ -5,6 +5,7 @@ import {
   Button,
   EventType,
   Faction,
+  HitZone as WireHitZone,
   PlayerStatus,
   SelfFlag,
   ShotImpact,
@@ -16,6 +17,8 @@ import {
 } from '@heatrush/protocol';
 import {
   CAMERA,
+  HEAD_HEIGHT,
+  HitZone,
   MAX_BURST,
   MAX_WEAPON_RANGE,
   applyAngles,
@@ -25,14 +28,24 @@ import {
   deviate,
   muzzlePosition,
   nextBurst,
+  SEATED,
+  VEHICLES,
+  VehiclePart,
   rayVsCharacter,
+  rayVsVehicle,
   recoilOffset,
+  seatPosition,
   spreadAngle,
+  vehicleSpawn,
   viewDirection,
   weaponInSlot,
-  type HitZone,
+  type BoxPart,
+  type VehicleDef,
+  type VehicleModelId,
+  type VehicleState,
   type Vec3,
   type WeaponDef,
+  yawQuaternion,
 } from '@heatrush/sim';
 import type { OutgoingEvent } from '../net/events';
 import type {
@@ -41,15 +54,20 @@ import type {
   EntityView,
   InteractSystem,
   InterestSystem,
+  PlanPose,
   SoundSystem,
+  TrafficApi,
 } from './api';
+import { NpcFlag, NpcKind, NpcState } from '../world/npcs';
 import { sameTeam, type Player } from '../world/player';
+import type { Vehicle } from '../world/vehicle';
 import type { World } from '../world/world';
 import type { EngagementSystem } from './engagement';
 import { PoseHistory, type Pose } from './history';
 import type { LifecycleSystem } from './lifecycle';
 import type { LeaveReason, System } from './system';
 import type { HeatSystem } from './heat';
+import { vehicleYaw, type VehiclesSystem } from './vehicles';
 
 /** Interpolationsverzögerung der Clients: 100 ms (Prompt 9). */
 export const VIEW_INTERPOLATION_TICKS = 3;
@@ -94,6 +112,11 @@ const NO_BODY: ReadonlySet<PlayerStatus> = new Set([
 ]);
 /** Protokoll-Einheiten pro Bogenmaß (65536 = 2π). */
 const UNITS_PER_RADIAN = 32768 / Math.PI;
+/**
+ * Spielraum für die Vorauswahl der NPC-Fahrzeuge: So weit kann ein Auto zwischen Sicht-Tick und
+ * jetzt gefahren sein (20 m/s über höchstens 15 Ticks), plus seine halbe Länge.
+ */
+const NPC_CAR_MARGIN = 20;
 
 /** Munition eines Slots. */
 export interface SlotAmmo {
@@ -185,9 +208,14 @@ export function hitEffect(weapon: WeaponDef, rule: DamageRule): HitEffect {
   return weapon.stunTicks > 0 ? 'stun' : 'damage';
 }
 
-/** Eine Figur, zurückgespult auf den Sicht-Tick des Schützen. */
+/**
+ * Eine Figur, zurückgespult auf den Sicht-Tick des Schützen. Ein Insasse steht als gedachte
+ * Figur im Sitz (Kopf auf Sitzhöhe plus SEATED.head). vehicle ist dann der Index seines
+ * Fahrzeugs in der Liste des Schusses, sonst -1.
+ */
 interface Body extends Pose {
   player: Player;
+  vehicle: number;
 }
 
 /** Ein Strahl eines Schusses (Schrot: mehrere). */
@@ -202,6 +230,9 @@ interface Pellet {
   impact: ShotImpact;
   target: Player | null;
   zone: HitZone | 0;
+  /** Getroffenes Fahrzeug (Karosserie oder Rad), sonst null. wheel 0..3 bei einem Rad, sonst -1. */
+  vehicle: Vehicle | null;
+  wheel: number;
   /** Mündung bis Einschlag in Metern, 0 ohne Einschlag. */
   distance: number;
   /**
@@ -227,6 +258,14 @@ interface ShotPlan {
   previousAngles: ViewAngles[];
   muzzle: Vec3;
   pellets: Pellet[];
+}
+
+/** Sammelt die Wirkung eines Schusses auf ein Fahrzeug: Schaden an der Karosserie, platte Reifen. */
+interface VehicleHits {
+  vehicle: Vehicle;
+  damage: number;
+  tires: number;
+  pellet: Pellet;
 }
 
 /** Sammelt die Wirkung eines Schusses auf ein Ziel (Schrot: mehrere Kugeln). */
@@ -272,6 +311,7 @@ export class CombatSystem implements System {
   private engagement!: EngagementSystem;
   private sound: SoundSystem | undefined;
   private bounty: BountyApi | undefined;
+  private vehicles: VehiclesSystem | undefined;
   private shotSink: ShotSink;
   /**
    * Munition und Stand der Waffe von Figuren, die wegen eines Verstoßes entfernt wurden, nach
@@ -284,6 +324,22 @@ export class CombatSystem implements System {
   private readonly witnessShots: OutgoingEvent[] = [];
   private readonly bodies: Body[] = [];
   private bodyCount = 0;
+  /** Fahrzeuge dieses Schusses, zurückgespult auf den Sicht-Tick, und ihr Abstand auf dem Strahl. */
+  private readonly shotVehicles: Vehicle[] = [];
+  private readonly shotStates: VehicleState[] = [];
+  private readonly solidDistance: number[] = [];
+  private vehicleCount = 0;
+  /**
+   * Echte NPC-Fahrzeuge (Plan, geparkt, bremsend) zum Sicht-Tick: Sie halten Schüsse auf wie eine
+   * Wand (docs/design/M5.md 4.4), ohne Schaden und ohne Reaktion. Voll simulierte stehen als
+   * Vehicle in shotVehicles. Zustände werden wiederverwendet, kein Objekt pro Schuss.
+   */
+  private readonly npcStates: VehicleState[] = [];
+  private readonly npcDefs: VehicleDef[] = [];
+  private npcCount = 0;
+  private readonly npcPose: PlanPose = { x: 0, y: 0, z: 0, yaw: 0, speed: 0 };
+  private traffic: TrafficApi | undefined;
+  private readonly vehicleHits: VehicleHits[] = [];
   private readonly rayOrigin = { x: 0, y: 0, z: 0 };
   private readonly rayDir = { x: 0, y: 0, z: 0 };
   private readonly carrierPose: Pose = { x: 0, y: 0, z: 0, yaw: 0 };
@@ -306,6 +362,8 @@ export class CombatSystem implements System {
     this.engagement = world.system<EngagementSystem>('engagement');
     this.sound = world.findSystem<SoundSystem>('sound');
     this.bounty = world.findSystem<BountyApi>('bounty');
+    this.vehicles = world.findSystem<VehiclesSystem>('vehicles');
+    this.traffic = world.findSystem<TrafficApi>('traffic');
   }
 
   onJoin(player: Player, resumed: boolean): void {
@@ -386,7 +444,9 @@ export class CombatSystem implements System {
     for (const player of world.players.values()) {
       // Wer nicht Teil der Welt ist (Versteck, Zelle), hat keinen Körper: Auch ein
       // zurückgespulter Schuss trifft ihn für diese Ticks nicht.
-      const present = !player.detached && !NO_BODY.has(player.comp.life.status);
+      // Insassen stehen nicht in der Historie: Sie trifft man nur durch die Kabine (collectBodies).
+      const present =
+        !player.detached && player.mount === null && !NO_BODY.has(player.comp.life.status);
       this.history.record(tick, player.id, player.state, player.yaw, present);
     }
     // 2. Waffen und Schüsse, noch ohne Wirkung.
@@ -424,7 +484,8 @@ export class CombatSystem implements System {
   writeEntity(_viewer: Player, target: Player, out: EntityView): void {
     const combat = target.comp.combat;
     // Andere sehen die Waffe, die der Server führt, nicht den Wunsch aus der Eingabe.
-    out.weapon = weaponInSlot(target.side, combat.slot)?.id ?? 0;
+    // Im Fahrzeug gibt es keine Waffe (docs/design/M5.md 4.10).
+    out.weapon = target.mount !== null ? 0 : (weaponInSlot(target.side, combat.slot)?.id ?? 0);
     // Nachladen sieht man der Figur an. Munition und Magazin stehen nie im Datensatz.
     if (combat.reloadTicks > 0) {
       out.activity = Activity.Reload;
@@ -471,7 +532,12 @@ export class CombatSystem implements System {
     combat.burst = nextBurst(weapon, combat.burst, combat.ticksSinceShot, false);
     let plan: ShotPlan | null = null;
 
-    if (player.comp.life.status === PlayerStatus.Alive) {
+    if (player.mount !== null) {
+      // Im Fahrzeug: kein Schuss, kein Nachladen, kein Waffenwechsel (4.10). Ein gehaltener Abzug
+      // gilt als gehalten: Wer aussteigt, schießt halbautomatisch erst nach dem Loslassen.
+      combat.reloadTicks = 0;
+      combat.fireHeld = fire;
+    } else if (player.comp.life.status === PlayerStatus.Alive) {
       // 1. Slot-Wechsel. Nur Slots der eigenen Ladung, alles andere bleibt ein Wunsch.
       if (input.slot !== combat.slot) {
         const next = weaponInSlot(player.side, input.slot);
@@ -592,8 +658,11 @@ export class CombatSystem implements System {
     this.sound?.noise(shooter, weapon.stunTicks > 0 ? SoundKind.Taser : SoundKind.Shot);
 
     const view = this.viewTickOf(shooter, tick);
-    // Dieselben Figuren für den Zielstrahl der Kamera und für jede Kugel: Sonst bliebe der
-    // Zielpunkt auf einer durchlässigen Figur liegen und die Kugel flöge am Ziel dahinter vorbei.
+    // Dieselben Figuren und Fahrzeuge für den Zielstrahl der Kamera und für jede Kugel: Sonst
+    // bliebe der Zielpunkt auf einer durchlässigen Figur liegen und die Kugel flöge am Ziel
+    // dahinter vorbei. Fahrzeuge zuerst: Ihre Insassen stehen danach als Figuren in der Liste.
+    this.collectVehicles(view.used);
+    this.collectNpcCars(shooter, view.used);
     this.collectBodies(shooter, weapon, view.used);
 
     // Zielpunkt: Strahl von der Kamera, die der Server selbst rechnet, durch das Fadenkreuz.
@@ -616,6 +685,9 @@ export class CombatSystem implements System {
     const sz = camera.z + look.z * skip;
     const wall = sim.raycast(sx, sy, sz, look.x, look.y, look.z, MAX_WEAPON_RANGE);
     let aimDistance = wall ? wall.distance : MAX_WEAPON_RANGE;
+    aimDistance = this.nearestNpcCar(sx, sy, sz, look.x, look.y, look.z, aimDistance);
+    const aimVehicle = this.nearestVehicle(sx, sy, sz, look.x, look.y, look.z, aimDistance);
+    if (aimVehicle) aimDistance = aimVehicle.distance;
     const aimBody = this.nearestBody(sx, sy, sz, look.x, look.y, look.z, aimDistance);
     if (aimBody) aimDistance = aimBody.distance;
     const aimX = sx + look.x * aimDistance;
@@ -655,6 +727,8 @@ export class CombatSystem implements System {
         impact: ShotImpact.World,
         target: null,
         zone: 0,
+        vehicle: null,
+        wheel: -1,
         distance: 0,
         wx: chest.x + cx * t,
         wy: chest.y + cy * t,
@@ -684,18 +758,44 @@ export class CombatSystem implements System {
         world.random.next(),
       );
       const hit = sim.raycast(muzzle.x, muzzle.y, muzzle.z, dir.x, dir.y, dir.z, range);
-      const worldDistance = hit ? hit.distance : range;
-      const worldImpact: ShotImpact = hit ? ShotImpact.World : ShotImpact.None;
+      let worldDistance = hit ? hit.distance : range;
+      let worldImpact: ShotImpact = hit ? ShotImpact.World : ShotImpact.None;
+      // Ein echtes NPC-Fahrzeug hält auf wie eine Wand: Endpunkt für alle, auch verhüllt.
+      const npcCar = this.nearestNpcCar(
+        muzzle.x,
+        muzzle.y,
+        muzzle.z,
+        dir.x,
+        dir.y,
+        dir.z,
+        worldDistance,
+      );
+      if (npcCar < worldDistance) {
+        worldDistance = npcCar;
+        worldImpact = ShotImpact.World;
+      }
       let distance = worldDistance;
       let impact: ShotImpact = worldImpact;
       let target: Player | null = null;
       let zone: HitZone | 0 = 0;
+      let vehicle: Vehicle | null = null;
+      let wheel = -1;
+      // Karosserie und Räder halten auf, die Kabine lässt durch (4.10).
+      const car = this.nearestVehicle(muzzle.x, muzzle.y, muzzle.z, dir.x, dir.y, dir.z, distance);
+      if (car) {
+        distance = car.distance;
+        impact = ShotImpact.Vehicle;
+        vehicle = car.vehicle;
+        wheel = car.wheel;
+      }
       const body = this.nearestBody(muzzle.x, muzzle.y, muzzle.z, dir.x, dir.y, dir.z, distance);
       if (body) {
         distance = body.distance;
         impact = ShotImpact.Character;
         target = body.player;
         zone = body.zone;
+        vehicle = null;
+        wheel = -1;
       }
       plan.pellets.push({
         ex: muzzle.x + dir.x * distance,
@@ -707,6 +807,8 @@ export class CombatSystem implements System {
         impact,
         target,
         zone,
+        vehicle,
+        wheel,
         distance: impact === ShotImpact.None ? 0 : distance,
         wx: muzzle.x + dir.x * worldDistance,
         wy: muzzle.y + dir.y * worldDistance,
@@ -740,14 +842,213 @@ export class CombatSystem implements System {
       }
       let body = this.bodies[count];
       if (!body) {
-        body = { player: other, x: 0, y: 0, z: 0, yaw: 0 };
+        body = { player: other, vehicle: -1, x: 0, y: 0, z: 0, yaw: 0 };
         this.bodies[count] = body;
       }
       if (!this.history.sample(other.id, viewTick, body)) continue;
       body.player = other;
+      body.vehicle = -1;
       count++;
     }
+    // Insassen: eine gedachte Figur im Sitz des zurückgespulten Fahrzeugs. Treffbar nur an Kopf
+    // und Rumpf und nur, bevor der Strahl Karosserie oder Rad erreicht (nearestBody).
+    for (let index = 0; index < this.vehicleCount; index++) {
+      const vehicle = this.shotVehicles[index]!;
+      const state = this.shotStates[index]!;
+      for (let seat = 0; seat < vehicle.def.seats && seat < vehicle.seats.length; seat++) {
+        const id = vehicle.seats[seat]!;
+        if (id === 0 || id === shooter.id) continue;
+        const other = this.world.players.get(id);
+        if (!other || other.mount?.vehicle !== vehicle.id || other.detached) continue;
+        if (NO_BODY.has(other.comp.life.status)) continue;
+        // Erst vor wenigen Ticks eingestiegen: Zum Sicht-Tick stand die Figur noch draußen und
+        // steht schon oben in der Liste. Zweimal treffbar ist niemand.
+        if (this.history.sample(id, viewTick, this.carrierPose)) continue;
+        if (other.faction === Faction.Crew && !sameTeam(shooter, other)) {
+          const rule = this.engagement.mayDamage(shooter, other, weapon.id);
+          if (hitEffect(weapon, rule) === 'none') continue;
+        }
+        let body = this.bodies[count];
+        if (!body) {
+          body = { player: other, vehicle: -1, x: 0, y: 0, z: 0, yaw: 0 };
+          this.bodies[count] = body;
+        }
+        const at = seatPosition(state, vehicle.def, seat);
+        body.player = other;
+        body.vehicle = index;
+        body.x = at.x;
+        body.y = at.y + SEATED.head - HEAD_HEIGHT;
+        body.z = at.z;
+        body.yaw = vehicleYaw(state);
+        count++;
+      }
+    }
     this.bodyCount = count;
+  }
+
+  /**
+   * Alle Fahrzeuge, zurückgespult auf viewTick (gleicher Sicht-Tick wie die Figuren). Ein
+   * Fahrzeug, das es damals noch nicht gab, fehlt.
+   */
+  private collectVehicles(viewTick: number): void {
+    let count = 0;
+    const vehicles = this.vehicles;
+    if (vehicles) {
+      for (const vehicle of this.world.vehicles.values()) {
+        const state = vehicles.rewind(vehicle, viewTick);
+        if (state === undefined) continue;
+        this.shotVehicles[count] = vehicle;
+        this.shotStates[count] = state;
+        count++;
+      }
+    }
+    this.vehicleCount = count;
+  }
+
+  /**
+   * Echte NPC-Fahrzeuge in Reichweite des Schützen, zum Sicht-Tick (docs/design/M5.md 4.4,
+   * "Schatten gibt es für den Server nicht"). Auf dem Plan und geparkt liefert traffic.planAt die
+   * Lage zu jedem Tick (reine Funktion); ein bremsendes Auto steht an seiner echten Lage. Voll
+   * simulierte NPC-Fahrzeuge sind Vehicles und kommen über collectVehicles.
+   */
+  private collectNpcCars(shooter: Player, viewTick: number): void {
+    let count = 0;
+    const npcs = this.world.npcs;
+    if (npcs.count(NpcKind.Car) > 0) {
+      const feet = shooter.state;
+      const reach = MAX_WEAPON_RANGE + NPC_CAR_MARGIN;
+      const pose = this.npcPose;
+      for (let npc = 0; npc < npcs.capacity; npc++) {
+        if (npcs.kind[npc] !== NpcKind.Car || npcs.flags[npc]! & NpcFlag.Simulated) continue;
+        const dx = npcs.x[npc]! - feet.x;
+        const dz = npcs.z[npc]! - feet.z;
+        if (dx * dx + dz * dz > reach * reach) continue;
+        const def = VEHICLES[npcs.model[npc]! as VehicleModelId];
+        if (def === undefined) continue;
+        // Gestört (bremsend, gestohlen): die echte Lage, nie der Plan. Ein gestohlenes Parkauto
+        // liegt außerhalb der Welt und hält nichts mehr auf.
+        const onPlan =
+          npcs.state[npc] === NpcState.Plan && this.traffic?.planAt(npc, viewTick, pose) === true;
+        if (!onPlan) {
+          pose.x = npcs.x[npc]!;
+          pose.y = npcs.y[npc]!;
+          pose.z = npcs.z[npc]!;
+          pose.yaw = npcs.yaw[npc]!;
+        }
+        let state = this.npcStates[count];
+        if (!state) {
+          state = vehicleSpawn({ x: 0, y: 0, z: 0 }, 0);
+          this.npcStates[count] = state;
+        }
+        // Fahrtrichtung in rad (0 = +z, π/2 = +x) in Protokoll-Einheiten wie traffic beim Spawn.
+        const turns = pose.yaw / (2 * Math.PI);
+        const q = yawQuaternion(Math.round((turns - Math.floor(turns)) * 65536) & 0xffff);
+        state.x = pose.x;
+        state.y = pose.y;
+        state.z = pose.z;
+        state.qx = q.qx;
+        state.qy = q.qy;
+        state.qz = q.qz;
+        state.qw = q.qw;
+        this.npcDefs[count] = solidDefOf(def);
+        count++;
+      }
+    }
+    this.npcCount = count;
+  }
+
+  /**
+   * Abstand zum nächsten echten NPC-Fahrzeug auf dem Strahl (Karosserie oder Rad, wie bei
+   * Spielerfahrzeugen), sonst maxDistance. Ein Treffer bleibt ohne jede Wirkung am Fahrzeug.
+   */
+  private nearestNpcCar(
+    ox: number,
+    oy: number,
+    oz: number,
+    dx: number,
+    dy: number,
+    dz: number,
+    maxDistance: number,
+  ): number {
+    if (this.npcCount === 0) return maxDistance;
+    const origin = this.rayOrigin;
+    origin.x = ox;
+    origin.y = oy;
+    origin.z = oz;
+    const dir = this.rayDir;
+    dir.x = dx;
+    dir.y = dy;
+    dir.z = dz;
+    let best = maxDistance;
+    for (let i = 0; i < this.npcCount; i++) {
+      const state = this.npcStates[i]!;
+      const def = this.npcDefs[i]!;
+      // Grobprüfung mit der Kugel um den ganzen Quader.
+      const radius = Math.sqrt(def.half.x ** 2 + def.half.y ** 2 + def.half.z ** 2) + 0.5;
+      const px = state.x - ox;
+      const py = state.y + def.half.y - oy;
+      const pz = state.z - oz;
+      const t = Math.max(0, Math.min(best, px * dx + py * dy + pz * dz));
+      const qx = px - dx * t;
+      const qy = py - dy * t;
+      const qz = pz - dz * t;
+      if (qx * qx + qy * qy + qz * qz > radius * radius) continue;
+      const hit = rayVsVehicle(origin, dir, state, def, best);
+      if (hit && hit.part !== VehiclePart.Cabin && hit.distance < best) best = hit.distance;
+    }
+    return best;
+  }
+
+  /**
+   * Nächstes Fahrzeug auf dem Strahl bis maxDistance: Karosserie oder Rad (die Kabine lässt
+   * durch). Merkt sich für jedes Fahrzeug, wo der Strahl auf Karosserie oder Rad träfe
+   * (solidDistance): Dahinter ist kein Insasse dieses Fahrzeugs mehr treffbar.
+   */
+  private nearestVehicle(
+    ox: number,
+    oy: number,
+    oz: number,
+    dx: number,
+    dy: number,
+    dz: number,
+    maxDistance: number,
+  ): { vehicle: Vehicle; wheel: number; distance: number } | null {
+    const origin = this.rayOrigin;
+    origin.x = ox;
+    origin.y = oy;
+    origin.z = oz;
+    const dir = this.rayDir;
+    dir.x = dx;
+    dir.y = dy;
+    dir.z = dz;
+    let best: { vehicle: Vehicle; wheel: number; distance: number } | null = null;
+    for (let i = 0; i < this.vehicleCount; i++) {
+      this.solidDistance[i] = Number.POSITIVE_INFINITY;
+      const vehicle = this.shotVehicles[i]!;
+      const state = this.shotStates[i]!;
+      const def = vehicle.def;
+      // Grobprüfung mit der Kugel um den ganzen Quader.
+      const radius = Math.sqrt(def.half.x ** 2 + def.half.y ** 2 + def.half.z ** 2) + 0.5;
+      const px = state.x - ox;
+      const py = state.y + def.half.y - oy;
+      const pz = state.z - oz;
+      const t = Math.max(0, Math.min(maxDistance, px * dx + py * dy + pz * dz));
+      const qx = px - dx * t;
+      const qy = py - dy * t;
+      const qz = pz - dz * t;
+      if (qx * qx + qy * qy + qz * qz > radius * radius) continue;
+      const hit = rayVsVehicle(origin, dir, state, solidDefOf(def), maxDistance);
+      if (!hit || hit.part === VehiclePart.Cabin) continue;
+      this.solidDistance[i] = hit.distance;
+      if (best === null || hit.distance < best.distance) {
+        best = {
+          vehicle,
+          wheel: hit.part === VehiclePart.Wheel ? hit.wheel : -1,
+          distance: hit.distance,
+        };
+      }
+    }
+    return best;
   }
 
   /** Nächste zurückgespulte Figur auf dem Strahl bis maxDistance (einschließlich). */
@@ -783,6 +1084,11 @@ export class CombatSystem implements System {
       if (qx * qx + qy * qy + qz * qz > BODY_RADIUS * BODY_RADIUS) continue;
       const hit = rayVsCharacter(origin, dir, body, body.yaw, limit);
       if (!hit || (best !== null && hit.distance >= limit)) continue;
+      if (body.vehicle >= 0) {
+        // Insassen nur durch die Kabine: Kopf oder Rumpf, bevor der Strahl die Karosserie trifft.
+        if (hit.zone !== HitZone.Head && hit.zone !== HitZone.Torso) continue;
+        if (!(hit.distance < this.solidDistance[body.vehicle]!)) continue;
+      }
       best = { player: body.player, zone: hit.zone, distance: hit.distance };
       limit = hit.distance;
     }
@@ -804,14 +1110,27 @@ export class CombatSystem implements System {
     // verhüllte Fassung: Einschlag in der Welt dahinter, ohne Treffer an einer Figur.
     let shown = plan.pellets[0]!;
     for (const pellet of plan.pellets) {
-      world.emit(shotFor(shooter, weapon, muzzle, pellet, { kind: 'player', id: shooter.id }));
+      // Ein Einschlag am Fahrzeug verrät seine Lage: echt nur, wenn der Schütze es übertragen
+      // bekommt. Zeugen bekommen ihn verhüllt (net kennt noch keine Fahrzeuge in needs).
+      const sees = pellet.vehicle !== null && this.interest.seesVehicle(shooter, pellet.vehicle);
+      world.emit(
+        shotFor(shooter, weapon, muzzle, pellet, { kind: 'player', id: shooter.id }, sees),
+      );
       if (shown.impact !== ShotImpact.Character && pellet.impact === ShotImpact.Character) {
         shown = pellet;
       }
     }
     this.witnessShots.push(
-      shotFor(shooter, weapon, muzzle, shown, { kind: 'witnesses', of: [shooter.id] }),
+      shotFor(
+        shooter,
+        weapon,
+        muzzle,
+        shown,
+        { kind: 'witnesses', of: [{ kind: 'player', id: shooter.id }] },
+        false,
+      ),
     );
+    this.resolveVehicles(plan);
 
     // Treffer pro Ziel zusammenfassen (Schrot: mehrere Kugeln, ein Ereignis pro Ziel).
     const hits: TargetHits[] = [];
@@ -879,6 +1198,77 @@ export class CombatSystem implements System {
       device: shooter.device,
     };
     this.shotSink.record(record);
+  }
+
+  /**
+   * Treffer an Fahrzeugen (docs/design/M5.md 4.2, 4.10): Die Karosserie nimmt den Schaden der
+   * Waffe mal shotFactor, ein Rad wird platt. Beides nur, wenn engagement es für dieses Fahrzeug
+   * erlaubt; tödliche Waffen brauchen full, der Taser wirkt nur auf Insassen. Leere Fahrzeuge,
+   * Sperren und NPCs nehmen nie Schaden. Insassen nehmen durch die Karosserie keinen Schaden.
+   */
+  private resolveVehicles(plan: ShotPlan): void {
+    const vehicles = this.vehicles;
+    if (!vehicles) return;
+    const { shooter, weapon } = plan;
+    const hits = this.vehicleHits;
+    hits.length = 0;
+    for (const pellet of plan.pellets) {
+      const vehicle = pellet.vehicle;
+      if (vehicle === null) continue;
+      let entry = hits.find((candidate) => candidate.vehicle === vehicle);
+      if (!entry) {
+        entry = { vehicle, damage: 0, tires: 0, pellet };
+        hits.push(entry);
+      }
+      if (pellet.wheel >= 0) entry.tires |= 1 << pellet.wheel;
+      else entry.damage += damageAt(weapon, HitZone.Torso, pellet.distance);
+    }
+    const factor = this.world.limits.vehicle.shotFactor;
+    for (const hit of hits) {
+      const vehicle = hit.vehicle;
+      // Wer auf einen Dienstwagen mit Polizisten schießt, greift die Polizei an (wie ein Treffer
+      // an der Figur, auch ohne Wirkung).
+      const cop = this.policeOccupant(vehicle);
+      if (cop) this.wanted.onHit(shooter, cop);
+      const rule = this.engagement.mayDamageVehicle(shooter, vehicle, weapon.id);
+      if (hitEffect(weapon, rule) !== 'damage') continue;
+      const fromYaw = yawFrom(hit.pellet);
+      let effect = false;
+      for (let wheel = 0; wheel < 4; wheel++) {
+        if ((hit.tires & (1 << wheel)) === 0 || (vehicle.tires & (1 << wheel)) !== 0) continue;
+        vehicles.burstTire(vehicle, wheel);
+        effect = true;
+      }
+      const damage = hit.damage * factor;
+      if (damage > 0 && vehicle.health > 0) {
+        vehicles.applyDamage(vehicle, damage, 'shot', fromYaw);
+        effect = true;
+      }
+      if (!effect) continue;
+      // Wer wirkt, bleibt für die Insassen sichtbar (Prompt 8.4 Regel 1).
+      for (const occupant of vehicles.occupants(vehicle)) this.reveal(shooter, occupant);
+      // Bestätigung nur für ein Fahrzeug, das der Schütze übertragen bekommt: sonst ein Sonar.
+      if (this.interest.seesVehicle(shooter, vehicle)) {
+        this.world.emit({
+          event: {
+            type: EventType.HitConfirm,
+            zone: hit.tires !== 0 ? WireHitZone.Tire : WireHitZone.Body,
+            lethal: false,
+          },
+          to: { kind: 'player', id: shooter.id },
+        });
+      }
+    }
+    hits.length = 0;
+  }
+
+  private policeOccupant(vehicle: Vehicle): Player | undefined {
+    for (const id of vehicle.seats) {
+      if (id === 0) continue;
+      const occupant = this.world.players.get(id);
+      if (occupant?.faction === Faction.Police) return occupant;
+    }
+    return undefined;
   }
 
   /**
@@ -1014,8 +1404,16 @@ function shotFor(
   muzzle: Vec3,
   pellet: Pellet,
   to: OutgoingEvent['to'],
+  seesVehicle: boolean,
 ): OutgoingEvent {
   const event = shotEvent(shooter, weapon, muzzle, pellet);
+  if (pellet.vehicle !== null && !seesVehicle) {
+    // Einschlag am Fahrzeug ohne dessen Übertragung: derselbe Schuss mit dem Einschlag dahinter.
+    return {
+      event: { ...event, ex: pellet.wx, ey: pellet.wy, ez: pellet.wz, impact: pellet.worldImpact },
+      to,
+    };
+  }
   if (pellet.target === null) return { event, to };
   return {
     event,
@@ -1028,4 +1426,24 @@ function shotFor(
 /** Richtung, aus der der Schuss kam (entgegen der Flugrichtung), als Yaw in Protokoll-Einheiten. */
 function yawFrom(pellet: Pellet): number {
   return Math.round(Math.atan2(-pellet.dx, -pellet.dz) * UNITS_PER_RADIAN) & 0xffff;
+}
+
+/** Kabine, die kein Strahl erreicht: Sie liegt weit unter jeder Welt. */
+const NO_CABIN: BoxPart = Object.freeze({
+  center: Object.freeze({ x: 0, y: -1e6, z: 0 }),
+  half: Object.freeze({ x: 0, y: 0, z: 0 }),
+});
+const SOLID_DEFS = new Map<number, VehicleDef>();
+
+/**
+ * Das Fahrzeug ohne Kabine: rayVsVehicle liefert damit das nächste Teil, das eine Kugel aufhält
+ * (Karosserie oder Rad). Durch die Scheiben fliegt sie weiter (docs/design/M5.md 4.10).
+ */
+function solidDefOf(def: VehicleDef): VehicleDef {
+  let solid = SOLID_DEFS.get(def.id);
+  if (!solid) {
+    solid = Object.freeze({ ...def, cabin: NO_CABIN });
+    SOLID_DEFS.set(def.id, solid);
+  }
+  return solid;
 }

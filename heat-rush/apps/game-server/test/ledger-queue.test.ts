@@ -132,7 +132,7 @@ describe('Ledger-Warteschlange: Ablauf (docs/design/M4.md 4.1)', () => {
     queue.pump();
     client.calls[0]!.resolve({
       ok: true,
-      data: { kind: 'enter', accountId: 42, prybar: false, charges: 0 },
+      data: { kind: 'enter', accountId: 42, prybar: false, charges: 0, vehicles: [] },
     });
     await flush();
     queue.pump();

@@ -7,6 +7,15 @@ const MAX_CELLS_PER_AXIS = 256;
 /** Quader, die mehr Zellen überdecken (der Boden), stehen in einer eigenen kurzen Liste. */
 const LARGE_CELLS = 64;
 /**
+ * Die Liste der großen Quader geht jede Abfrage ganz durch, deshalb bleibt sie kurz: Von den
+ * Quadern über LARGE_CELLS kommen nur die größten hinein, alle anderen ins Raster. Auf Port
+ * Solano überdecken Wasser, Boden und Gehwege der Kacheln je bis zu 18 × 18 Zellen. Ohne diese
+ * Grenze standen dort rund 800 Quader in der Liste, die jeder Beweis einzeln prüfte, und der
+ * Worker lief über seine Abbruchzeit (fog-load.test.ts). Im Raster kostet ein solcher Quader nur
+ * die Zellen, durch die eine Strecke wirklich geht.
+ */
+const LARGE_LIST = 16;
+/**
  * Jeder Quader wird um diesen Betrag verkleinert. Eine Strecke, die den verkleinerten Quader
  * schneidet, geht sicher durch das Innere des echten: Ein Strahl, der eine Fläche nur streift,
  * gilt hier nie als blockiert.
@@ -36,7 +45,9 @@ export const REGION_B = 4;
  * - Sonst entscheidet die SimWorld (Rampen, Türen, alles Knappe).
  *
  * Die SimWorld baut ihre Körper aus denselben Level-Daten (level.boxes, level.doors). Kommt
- * dort eine weitere Quelle dazu, muss sie auch hierher. visibility-proofs.test.ts prüft jede der
+ * dort eine weitere Quelle dazu, muss sie auch hierher. Seit M5 sind das die Kacheln: Für ein
+ * Level in Kacheln baut VisibilityPass dieses Verzeichnis aus deren Quadern (PassOptions.tileBoxes)
+ * und rechnet ohne sie gar keine Beweise. visibility-proofs.test.ts prüft jede der
  * Antworten gegen die SimWorld als einzige Wahrheit.
  *
  * Abfragen legen nichts an.
@@ -141,18 +152,20 @@ export class BoxOccluders {
     // Zwei Gänge: erst zählen, dann eintragen (ein Feld für alle Zellen, ohne Listen pro Zelle).
     const cells = this.columns * this.rows;
     const counts = new Int32Array(cells + 1);
-    const large: number[] = [];
     const spans: [number, number, number, number][] = [];
+    const covers: number[] = [];
     for (let index = 0; index < count; index++) {
       const fromColumn = this.column(this.minX[index]!);
       const toColumn = this.column(this.maxX[index]!);
       const fromRow = this.row(this.minZ[index]!);
       const toRow = this.row(this.maxZ[index]!);
       spans.push([fromColumn, toColumn, fromRow, toRow]);
-      if ((toColumn - fromColumn + 1) * (toRow - fromRow + 1) > LARGE_CELLS) {
-        large.push(index);
-        continue;
-      }
+      covers.push((toColumn - fromColumn + 1) * (toRow - fromRow + 1));
+    }
+    const isLarge = pickLarge(covers, null);
+    for (let index = 0; index < count; index++) {
+      if (isLarge.has(index)) continue;
+      const [fromColumn, toColumn, fromRow, toRow] = spans[index]!;
       for (let row = fromRow; row <= toRow; row++) {
         for (let column = fromColumn; column <= toColumn; column++) {
           counts[row * this.columns + column + 1]!++;
@@ -163,7 +176,6 @@ export class BoxOccluders {
     this.cellStart = counts;
     this.cellItems = new Int32Array(counts[cells]!);
     const cursor = counts.slice(0, cells);
-    const isLarge = new Set(large);
     for (let index = 0; index < count; index++) {
       if (isLarge.has(index)) continue;
       const [fromColumn, toColumn, fromRow, toRow] = spans[index]!;
@@ -173,7 +185,7 @@ export class BoxOccluders {
         }
       }
     }
-    this.large = Int32Array.from(large);
+    this.large = Int32Array.from([...isLarge].sort((a, b) => a - b));
 
     // Zweites Verzeichnis für clear(): wirklich alles, auch was oben fehlt.
     const obstacles: [number, number, number, number, number, number][] = [];
@@ -212,7 +224,8 @@ export class BoxOccluders {
     this.anyMaxY = new Float64Array(total);
     this.anyMaxZ = new Float64Array(total);
     const anyCounts = new Int32Array(cells + 1);
-    const anyLarge: number[] = [];
+    const anyOutside: boolean[] = [];
+    const anyCovers: number[] = [];
     const anySpans: [number, number, number, number][] = [];
     for (let index = 0; index < total; index++) {
       const bounds = obstacles[index]!;
@@ -235,10 +248,13 @@ export class BoxOccluders {
       const fromRow = this.row(bounds[2] - REGISTER_MARGIN);
       const toRow = this.row(bounds[5] + REGISTER_MARGIN);
       anySpans.push([fromColumn, toColumn, fromRow, toRow]);
-      if (outside || (toColumn - fromColumn + 1) * (toRow - fromRow + 1) > LARGE_CELLS) {
-        anyLarge.push(index);
-        continue;
-      }
+      anyOutside.push(outside);
+      anyCovers.push((toColumn - fromColumn + 1) * (toRow - fromRow + 1));
+    }
+    const anyIsLarge = pickLarge(anyCovers, anyOutside);
+    for (let index = 0; index < total; index++) {
+      if (anyIsLarge.has(index)) continue;
+      const [fromColumn, toColumn, fromRow, toRow] = anySpans[index]!;
       for (let row = fromRow; row <= toRow; row++) {
         for (let column = fromColumn; column <= toColumn; column++) {
           anyCounts[row * this.columns + column + 1]!++;
@@ -249,7 +265,6 @@ export class BoxOccluders {
     this.anyStart = anyCounts;
     this.anyItems = new Int32Array(anyCounts[cells]!);
     const anyCursor = anyCounts.slice(0, cells);
-    const anyIsLarge = new Set(anyLarge);
     for (let index = 0; index < total; index++) {
       if (anyIsLarge.has(index)) continue;
       const [fromColumn, toColumn, fromRow, toRow] = anySpans[index]!;
@@ -259,7 +274,7 @@ export class BoxOccluders {
         }
       }
     }
-    this.anyLarge = Int32Array.from(anyLarge);
+    this.anyLarge = Int32Array.from([...anyIsLarge].sort((a, b) => a - b));
   }
 
   /**
@@ -786,4 +801,23 @@ function hitsFlat(
     return false;
   }
   return true;
+}
+
+/**
+ * Welche Quader in die Liste der großen kommen (statt ins Raster): jeder, der über das Raster
+ * hinausragt (outside), und von denen über LARGE_CELLS Zellen die LARGE_LIST größten. Bei
+ * gleicher Größe gewinnt die kleinere Nummer, damit das Ergebnis nur vom Level abhängt.
+ */
+function pickLarge(covers: readonly number[], outside: readonly boolean[] | null): Set<number> {
+  const large = new Set<number>();
+  const candidates: number[] = [];
+  for (let index = 0; index < covers.length; index++) {
+    if (outside?.[index] === true) large.add(index);
+    else if (covers[index]! > LARGE_CELLS) candidates.push(index);
+  }
+  candidates.sort((a, b) => covers[b]! - covers[a]! || a - b);
+  for (let rank = 0; rank < Math.min(LARGE_LIST, candidates.length); rank++) {
+    large.add(candidates[rank]!);
+  }
+  return large;
 }

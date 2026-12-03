@@ -38,12 +38,15 @@ import type {
   MovementApi,
   RoundApi,
 } from '../src/systems/api';
+import { PORTSOLANO_SERVER } from '../src/content/portsolano.server';
 import type { ExtractionSystem } from '../src/systems/extraction';
+import type { VehiclesSystem } from '../src/systems/vehicles';
 import type { LifecycleSystem } from '../src/systems/lifecycle';
 import type { CarriedItem, LootSystem } from '../src/systems/loot';
 import { OpenPvs } from '../src/visibility/types';
 import { recordObjectIds } from '../src/visibility/pvs';
 import type { Player } from '../src/world/player';
+import type { Vehicle } from '../src/world/vehicle';
 import { createHarness, type FakeConnection, type Harness, type HarnessOptions } from './helpers';
 
 type Fields = Partial<Omit<InputMessage, 'type' | 'tick'>>;
@@ -511,5 +514,88 @@ describe('Lauf und Buchung (docs/design/M4.md 4.8)', () => {
     expect(view(mate).activityTicks).toBe(590);
     expect(view(stranger).activity).toBe(Activity.None);
     expect(view(cop).activity).toBe(Activity.None);
+  });
+});
+
+describe('Seit M5: Extract im Fahrzeug (docs/design/M5.md 4.10)', () => {
+  /** Ein Fahrzeug mitten in der Zone, die Figur auf seat (die Zone prüft die Figur). */
+  function ride(actor: Actor, id: number, seat: number): Vehicle {
+    const p = point(id);
+    const vehicles = h.system<VehiclesSystem>('vehicles');
+    const vehicle = vehicles.spawn(
+      1,
+      { x: p.center[0], y: p.center[1], z: p.center[2] },
+      0,
+      'owned',
+    );
+    expect(vehicle).toBeDefined();
+    expect(vehicles.board(actor.player, vehicle!, seat)).toBe(true);
+    return vehicle!;
+  }
+
+  it('geht als Mitfahrer: Buchung extract mit der getragenen Beute, nach dem Commit ausgestiegen', async () => {
+    await setup();
+    activate(1, 2, 3, 4);
+    const robber = join('robber');
+    run(2);
+    const ids = giveLoot(robber, 2);
+    placeAt(robber, 1, 8);
+    const vehicle = ride(robber, 1, 1);
+    run(2);
+    expect(robber.player.mount).toMatchObject({ vehicle: vehicle.id, seat: 1 });
+    vi.spyOn(h.world.ledger, 'submit');
+    expect(extract(robber, 1)).toBe(ACTION_OK);
+    // Das Fahrzeug ist kein Diebesgut: Es bleibt, nur die Figur geht.
+    expect(robber.player.comp.extract.vehicle ?? 0).toBe(0);
+    run(600);
+    expect(submitted('extract')).toMatchObject([{ kind: 'extract', itemIds: ids }]);
+    run(2);
+    expect(robber.player.mount).toBeNull();
+    expect(robber.player.comp.life.status).toBe(PlayerStatus.Extracted);
+    expect(h.world.vehicles.get(vehicle.id)).toBe(vehicle);
+    expect(vehicle.seats.every((id) => id === 0)).toBe(true);
+  });
+
+  it('Punkt 6 (footOnly) lehnt Insassen ab, zu Fuß an derselben Stelle angenommen', async () => {
+    await setup();
+    activate(1, 2, 3, 6);
+    expect(point(6).footOnly).toBe(true);
+    const robber = join('robber');
+    run(2);
+    giveLoot(robber, 2, 20, 20);
+    placeAt(robber, 6, 8);
+    ride(robber, 6, 0);
+    run(2);
+    expect(extract(robber, 6)).toBe(ActionError.Denied);
+    h.system<VehiclesSystem>('vehicles').eject(robber.player, 'leave');
+    run(2);
+    placeAt(robber, 6);
+    expect(extract(robber, 6)).toBe(ACTION_OK);
+  });
+
+  it('wer während des Laufs an Punkt 6 einsteigt, bricht ab', async () => {
+    await setup();
+    activate(1, 2, 3, 6);
+    const robber = join('robber');
+    run(2);
+    giveLoot(robber, 2, 20, 20);
+    placeAt(robber, 6);
+    vi.spyOn(h.world.ledger, 'submit');
+    expect(extract(robber, 6)).toBe(ACTION_OK);
+    run(30);
+    expect(robber.player.comp.extract.phase).toBe(ExtractPhase.Running);
+    ride(robber, 6, 0);
+    run(2);
+    expect(robber.player.comp.extract.phase).toBe(ExtractPhase.None);
+    run(700);
+    expect(submitted('extract')).toEqual([]);
+  });
+
+  it('die echten 6 Punkte aus Kapitel 5: Punkt 6 nur zu Fuß und nur kleine Beute', () => {
+    const points = PORTSOLANO_SERVER.extractionPoints;
+    expect(points.map((p) => p.id)).toEqual([1, 2, 3, 4, 5, 6]);
+    for (const p of points.slice(0, 5))
+      expect(p).toMatchObject({ footOnly: false, smallOnly: false });
+    expect(points[5]).toMatchObject({ footOnly: true, smallOnly: true });
   });
 });

@@ -138,6 +138,13 @@ export class InputState {
   /** Eigene Figur sitzt in einem Versteck: Dort heißt "interagieren" verlassen. */
   hidden = false;
 
+  /**
+   * Seit M5: Die eigene Figur sitzt laut Server in einem Fahrzeug (Self.Seat). Dann heißt
+   * "springen" Handbremse und "interagieren" ohne Ziel aussteigen (M5.md 2.2). Der Frame bleibt
+   * derselbe: Der Server deutet jede Taste nach seinem eigenen Zustand, nicht nach diesem.
+   */
+  seated = false;
+
   private readonly held = new Set<Action>();
   private readonly latch = new InteractLatch();
   private selectedSlot = 0;
@@ -162,6 +169,11 @@ export class InputState {
   /** Schleichen (Aktion gehalten): begrenzt die Bewegungsachsen, siehe SNEAK_AXIS_MAX. */
   get sneak(): boolean {
     return this.held.has('sneak');
+  }
+
+  /** Punktetafel und Karte (seit M5 in der Belegung, Standard Tab). Geht nie an den Server. */
+  get scoreboard(): boolean {
+    return this.held.has('scoreboard');
   }
 
   /** Ob "interagieren" gehalten wird, egal ob der Druck schon ein Ziel hat. */
@@ -220,6 +232,7 @@ export class InputState {
     this.yaw = yaw;
     this.pitch = START_PITCH;
     this.hidden = false;
+    this.seated = false;
     this.latch.reset();
     this.releaseAll();
   }
@@ -258,13 +271,17 @@ export class InputState {
     let moveX = quantizeAxis(axis('moveRight', 'moveLeft') + this.pad.moveX + this.touch.moveX);
     let moveZ = quantizeAxis(axis('moveForward', 'moveBack') + this.pad.moveZ + this.touch.moveZ);
     let buttons = this.buttons();
-    if (this.sneak) {
+    if (this.seated) {
+      // Im Fahrzeug bremst die Sprungtaste. Sprung und Sprint hätten dort keine Wirkung.
+      if ((buttons & Button.Jump) !== 0) buttons |= Button.Handbrake;
+      buttons &= ~(Button.Jump | Button.Sprint);
+    } else if (this.sneak) {
       [moveX, moveZ] = limitAxes(moveX, moveZ, SNEAK_AXIS_MAX);
       // Sprinten wäre auch mit kleiner Auslenkung zu hören (7 m/s mal 0,44).
       buttons &= ~Button.Sprint;
     }
     const held = (buttons & Button.Interact) !== 0;
-    if (!this.latch.update(held, validTarget(candidate), this.hidden)) {
+    if (!this.latch.update(held, validTarget(candidate), this.hidden || this.seated)) {
       buttons &= ~Button.Interact;
     }
     return {

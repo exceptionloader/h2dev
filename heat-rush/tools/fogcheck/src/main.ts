@@ -3,8 +3,10 @@
  *
  *   --sample 0.01     Anteil der Einträge für die Referenzprüfung (Standard 1 %)
  *   --no-reference    Prüfung (b) auslassen
- *   --range 250       größte Sichtweite des Laufs in Metern
+ *   --range 250       Sichtweite in Metern für Mitschnitte ohne Wetter und Tageszeit (vor M5)
  *   --seed 1          Startwert der Stichprobe
+ *   --tiles <dir>     Kacheln eines gekachelten Levels (Port Solano) für die Referenz,
+ *                     Standard: Umgebungsvariable TILES_DIR wie beim Server
  *
  * Ende mit Code 0, wenn der Mitschnitt besteht, sonst 1.
  */
@@ -24,12 +26,14 @@ async function main(): Promise<void> {
   let reference = true;
   let viewRange = 250;
   let seed = 1;
+  let tilesDir = process.env.TILES_DIR;
   for (let index = 0; index < argv.length; index++) {
     const arg = argv[index]!;
     if (arg === '--sample') sampleRate = Number(argv[++index]);
     else if (arg === '--no-reference') reference = false;
     else if (arg === '--range') viewRange = Number(argv[++index]);
     else if (arg === '--seed') seed = Number(argv[++index]);
+    else if (arg === '--tiles') tilesDir = argv[++index];
     else if (arg.startsWith('--')) fail(`Unbekannte Option ${arg}`);
     else file = arg;
   }
@@ -47,6 +51,7 @@ async function main(): Promise<void> {
     reference,
     viewRange,
     seed,
+    ...(tilesDir ? { tilesDir } : {}),
     onTick: (tick) => {
       if (tick % 1800 === 0) console.log(`  Tick ${tick} geprüft`);
     },

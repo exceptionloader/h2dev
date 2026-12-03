@@ -15,6 +15,7 @@ import {
   PROTOCOL_VERSION,
   PlayerStatus,
   ROUND_MESSAGE_BYTES,
+  ENV_MESSAGE_BYTES,
   SELF_FIELD_MASK,
   SelfField,
   applyEntityRecord,
@@ -50,6 +51,12 @@ import {
   type Player,
 } from '../src/index';
 import { createHarness, type FakeConnection, type Harness, type HarnessOptions } from './helpers';
+
+/**
+ * Seit M5: ganzer eigener Zustand einer Figur zu Fuß (fullSelfMask). Drive bekommt nur der
+ * Fahrer, ein leerer Sitz und leere Polizei-Werkzeuge stehen nicht im ersten Snapshot.
+ */
+const FOOT_SELF_MASK = SELF_FIELD_MASK & ~SelfField.Drive & ~SelfField.Seat & ~SelfField.Police;
 
 let h: Harness;
 
@@ -153,6 +160,7 @@ function encodeOne(record: EntityRecord): number {
     self: emptySelfState(),
     removed: [],
     entities: [],
+    vehicles: [],
     objects: [],
     team: [],
   };
@@ -289,7 +297,7 @@ describe('Der Client hält nach jedem Tick den Stand des Servers', () => {
     const player = h.player('me');
     h.ticks(30, everyone([conn]));
     const settled = mirror.sync();
-    expect(settled[0]!.selfMask).toBe(SELF_FIELD_MASK);
+    expect(settled[0]!.selfMask).toBe(FOOT_SELF_MASK);
     // Sie steht: Der eigene Zustand ändert sich nicht, es kommt kein Feld.
     expect(settled.slice(-5).map((snapshot) => snapshot.selfMask)).toEqual([0, 0, 0, 0, 0]);
 
@@ -508,7 +516,7 @@ describe('Der Stand hängt nur am Gesendeten', () => {
       h.input(mover, { moveZ: 127, buttons: Button.Sprint });
     });
     const [resumed] = mirror.sync();
-    expect(resumed!.selfMask).not.toBe(SELF_FIELD_MASK);
+    expect(resumed!.selfMask).not.toBe(FOOT_SELF_MASK);
     expect(resumed!.entities).toHaveLength(1);
     expect(resumed!.entities[0]!.mask & EntityField.Full).toBe(0);
     expect(resumed!.entities[0]!.mask & EntityField.Pos16).not.toBe(0);
@@ -594,7 +602,7 @@ describe('Der Stand hängt nur am Gesendeten', () => {
     h.ticks(12, everyone([again, mate, stranger]));
     const snapshots = mirror.sync();
     // Der neue Client hält nichts: Jedes Delta gegen den alten Stand wäre ein Protokollfehler.
-    expect(snapshots[0]!.selfMask).toBe(SELF_FIELD_MASK);
+    expect(snapshots[0]!.selfMask).toBe(FOOT_SELF_MASK);
     expect(snapshots[0]!.removed).toEqual([]);
     expect(snapshots[0]!.entities.map((record) => record.mask)).toEqual([
       EntityField.Full,
@@ -797,7 +805,9 @@ describe('Mitschnitt (net/capture.ts)', () => {
         (record) => record.kind === CaptureKind.Sent && record.viewer === player.id,
       );
       // Welcome und seit M4 Round stehen nicht im Mitschnitt (vor dem ersten Interest-Protokoll).
-      const welcomeBytes = 42 + ROUND_MESSAGE_BYTES;
+      // Seit M5: Welcome hat 45 Byte (levelHash statt env), danach kommt Env (auch nicht im
+      // Mitschnitt, erst die alle 900 Ticks).
+      const welcomeBytes = 45 + ROUND_MESSAGE_BYTES + ENV_MESSAGE_BYTES;
       const sentBytes = sent.reduce(
         (sum, record) => sum + (record.kind === CaptureKind.Sent ? record.bytes.byteLength : 0),
         0,

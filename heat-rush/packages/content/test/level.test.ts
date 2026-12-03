@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { GRAYBOX_LEVEL, SIDES, getLevel, isSide } from '../src/index';
+import { GRAYBOX_LEVEL, SIDES, getLevel, isSide, levelHashOf, type LevelDef } from '../src/index';
 
 describe('Seiten', () => {
   it('kennt genau Crew und Polizei', () => {
@@ -102,5 +102,27 @@ describe('Graybox-Testgelände', () => {
     for (const box of level.boxes) {
       for (const half of box.halfExtents) expect(half).toBeGreaterThan(0);
     }
+  });
+});
+
+describe('levelHashOf (seit M5)', () => {
+  const tiled = (manifestHash: string): LevelDef => ({
+    ...GRAYBOX_LEVEL,
+    boxes: [],
+    tiled: { tilesX: 16, tilesZ: 16, originX: -1024, originZ: -1024, manifestHash, tiles: [] },
+  });
+
+  it('ist 0 für Levels ohne Kacheln', () => {
+    expect(levelHashOf(GRAYBOX_LEVEL)).toBe(0);
+  });
+
+  it('nimmt die ersten 4 Byte des Manifest-Hashs als u32', () => {
+    expect(levelHashOf(tiled('deadbeef' + '0'.repeat(56)))).toBe(0xdeadbeef);
+    expect(levelHashOf(tiled('00000001' + 'f'.repeat(56)))).toBe(1);
+  });
+
+  it('lehnt einen Hash ab, der nicht mit 8 Hex-Zeichen beginnt', () => {
+    expect(() => levelHashOf(tiled('XYZ'))).toThrow();
+    expect(() => levelHashOf(tiled(''))).toThrow();
   });
 });

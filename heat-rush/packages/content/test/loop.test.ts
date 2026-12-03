@@ -9,6 +9,7 @@ import {
   LOOP_LEVEL,
   LOOP_MARKS,
   SHOP_SKUS,
+  VEHICLE_SKUS,
   getLevel,
   isTextKey,
   type BoxDef,
@@ -157,12 +158,20 @@ describe('Katalog für M4', () => {
     for (const key of Object.values(EXTRACTION_NAMES)) expect(isTextKey(key), key).toBe(true);
   });
 
-  it('kennt genau die Delikte 1 bis 5, die Ziel-Arten 1 bis 3 und 6 Extraction-Punkte', () => {
-    expect(Object.keys(CRIME_KINDS).map(Number)).toEqual([1, 2, 3, 4, 5]);
+  it('kennt genau die Delikte 1 bis 5, 7 und 8, die Ziel-Arten 1 bis 3 und 6 Extraction-Punkte', () => {
+    // Art 6 (Behälter) gibt es nur im Ledger. 7 und 8 seit M5 (Taschen- und Autodiebstahl).
+    expect(Object.keys(CRIME_KINDS).map(Number)).toEqual([1, 2, 3, 4, 5, 7, 8]);
     expect(Object.keys(CRIME_TARGET_TYPES).map(Number)).toEqual([1, 2, 3]);
     expect(Object.keys(EXTRACTION_NAMES).map(Number)).toEqual([1, 2, 3, 4, 5, 6]);
     expect(Object.keys(ITEMS).map(Number)).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]);
-    expect(Object.keys(SHOP_SKUS).sort()).toEqual(['tool.prybar', 'tool.prybar.charge']);
+    expect(Object.keys(SHOP_SKUS).sort()).toEqual([
+      'tool.prybar',
+      'tool.prybar.charge',
+      'vehicle.compact',
+      'vehicle.sedan',
+    ]);
+    // Jedes käufliche Fahrzeug steht im Laden, sonst zeigt der Client das Angebot nicht.
+    for (const sku of Object.values(VEHICLE_SKUS)) expect(Object.keys(SHOP_SKUS)).toContain(sku);
   });
 
   it('verrät im öffentlichen Paket keine Werte, Preise oder Lagen', () => {

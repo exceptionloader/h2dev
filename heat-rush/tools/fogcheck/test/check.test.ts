@@ -121,6 +121,7 @@ describe('Feldgrenzen des Mitschnitts mit Protokoll 4', () => {
       self,
       removed: [],
       entities: [figure],
+      vehicles: [],
       objects: [crimeTarget, bag, camera, helicopter],
       team: [],
     };
@@ -160,6 +161,7 @@ describe('Feldgrenzen des Mitschnitts mit Protokoll 4', () => {
       self,
       removed: [],
       entities: [],
+      vehicles: [],
       objects: [bag],
       team: [],
     };
@@ -186,6 +188,9 @@ describe('Feldgrenzen des Mitschnitts mit Protokoll 4', () => {
           seenX: 250,
           seenZ: -90,
           seenAge: 12,
+          // Seit Protokoll 5: Modell und Lack der letzten Sichtung (0 = zu Fuß).
+          seenModel: 0,
+          seenPaint: 0,
           extract: 0,
           exX: 0,
           exZ: 0,

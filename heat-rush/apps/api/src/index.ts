@@ -5,4 +5,5 @@ export * from './economy';
 export * from './jobs';
 export * from './limits';
 export * from './names';
+export * from './perf';
 export * from './rounds';

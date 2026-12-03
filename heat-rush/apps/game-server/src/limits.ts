@@ -2,7 +2,12 @@
  * Serverseitige Grenzwerte für Anti-Cheat und Missbrauchsschutz.
  * Diese Datei liegt bewusst nur im Server. Sie darf nie in ein Paket wandern, das der Client lädt.
  */
-import { OTHER_ACTIONS_PER_SECOND, TAKE_ACTIONS_PER_SECOND } from '@heatrush/protocol';
+import {
+  OTHER_ACTIONS_PER_SECOND,
+  TAKE_ACTIONS_PER_SECOND,
+  VEHICLE_ACTIONS_PER_SECOND,
+} from '@heatrush/protocol';
+import { STREET_ACT, VEHICLE_ACT } from '@heatrush/sim';
 
 /**
  * Grenzwerte des Fog-of-War (docs/design/M3.md 4.2 bis 4.5, Startwerte aus 10.3). Sie werden in
@@ -227,6 +232,14 @@ export interface Limits {
   extract: ExtractLimits;
   bounty: BountyLimits;
   actionRates: ActionRateLimits;
+  // Seit M5 (docs/design/M5.md 4, Startwerte aus 10.3)
+  vehicle: VehicleLimits;
+  collision: CollisionLimits;
+  traffic: TrafficLimits;
+  ped: PedLimits;
+  street: StreetLimits;
+  ptools: PtoolsLimits;
+  env: EnvLimits;
 }
 
 /** Gruppen der Grenzwerte, die einzeln und teilweise überschrieben werden. */
@@ -243,7 +256,14 @@ type LimitGroup =
   | 'loot'
   | 'extract'
   | 'bounty'
-  | 'actionRates';
+  | 'actionRates'
+  | 'vehicle'
+  | 'collision'
+  | 'traffic'
+  | 'ped'
+  | 'street'
+  | 'ptools'
+  | 'env';
 
 /** Runde und Beitritt (docs/design/M4.md 4.1 und 4.2). Den Ablauf in Ticks nennt ROUND in packages/sim. */
 export interface RoundLimits {
@@ -299,6 +319,13 @@ export interface HeatLimits {
   outfitCooldownTicks: number;
   /** Nach so vielen Ticks ohne Verbindung gilt ein Gesuchter als verhaftet (Kapitel 9). */
   disconnectArrestTicks: number;
+  /**
+   * Fahrzeugwechsel (docs/design/M5.md 4.10): So lange muss der Spieler bei einer Prüfung schon
+   * unbeobachtet im neuen Fahrzeug sitzen. Kürzer hieße: einsteigen, kurz warten, Stufe weg.
+   */
+  vehicleSwapUnseenTicks: number;
+  /** Abklingzeit des Fahrzeugwechsels: höchstens einmal in so vielen Ticks eine Stufe weniger. */
+  vehicleSwapCooldownTicks: number;
 }
 
 /** Einsatzzuteilung und Hubschrauber (docs/design/M4.md 4.5). */
@@ -404,6 +431,156 @@ export interface BountyLimits {
 export interface ActionRateLimits {
   takePerSecond: number;
   otherPerSecond: number;
+  /** Seit M5: CallVehicle, Siren, Roadblock und SpikeStrip, jede mit eigenem Budget. */
+  vehiclePerSecond: number;
+}
+
+/** Fahrzeuge (docs/design/M5.md 4.2). Zeiten in Ticks, Strecken in Metern, Tempi in m/s. */
+export interface VehicleLimits {
+  /** Höchstens so viele Spielerfahrzeuge (mit Sperren) und voll simulierte NPC-Fahrzeuge. */
+  maxPlayerVehicles: number;
+  maxSimulatedNpc: number;
+  enterTicks: number;
+  doorRange: number;
+  enterMaxSpeed: number;
+  exitMaxSpeed: number;
+  garageTicks: number;
+  garageRange: number;
+  garageCooldownTicks: number;
+  /** Schlafen: so lange unter sleepSpeed ohne Fahrer. */
+  sleepTicks: number;
+  sleepSpeed: number;
+  /** Schaden eines Schusses auf die Karosserie: Waffenschaden mal shotFactor. */
+  shotFactor: number;
+  /** Schadensstufen: ab damagedBelow beschädigt, ab heavyBelow schwer (Gesundheit 0..100). */
+  damagedBelow: number;
+  heavyBelow: number;
+  /** Abräumen: Wrack, leeres Spielerfahrzeug ohne Team in emptyTeamRange, in Sperrflächen. */
+  wreckClearTicks: number;
+  emptyClearTicks: number;
+  emptyTeamRange: number;
+  blockedClearTicks: number;
+  /** Sperrfläche um die Mitte eines Extraction-Punkts. */
+  extractionBlockRange: number;
+}
+
+/** Kollisionen (4.3). */
+export interface CollisionLimits {
+  maxPairsPerTick: number;
+  /** Anteil an der Annäherung, ab dem jemand Rammer ist. */
+  ramShare: number;
+  /** Fahrzeug gegen Figur: ab diesem Tempo-Unterschied Betäubung, ihre Dauer, die Sperrfrist. */
+  stunSpeed: number;
+  stunTicks: number;
+  ramImmuneTicks: number;
+  /** So lange bleibt der Rammer für das Opfer sichtbar (interest.force). */
+  forceTicks: number;
+}
+
+/** NPC-Verkehr (4.4). */
+export interface TrafficLimits {
+  planVehicles: number;
+  parkingSpots: number;
+  maxDriving: number;
+  maxParked: number;
+  activationRange: number;
+  maxSimulated: number;
+  maxShadows: number;
+  /** Nach so vielen Ticks Ruhe geht ein gestörtes NPC-Fahrzeug zurück auf den Plan. */
+  calmTicks: number;
+  /** Wer den Plan so lange nicht erreicht, wird entfernt. */
+  returnTimeoutTicks: number;
+  /** Tempo beim Aufholen in Prozent des Plans. */
+  returnSpeedPct: number;
+  /** NPC-Übertragung endet hier, auch wenn die Sichtweite größer ist. */
+  transmitRange: number;
+  /** Ein Drittel der Instanzen pro Tick (10 Hz). */
+  updateEveryTicks: number;
+}
+
+/** Passanten und Zeugen (4.5). */
+export interface PedLimits {
+  planPedestrians: number;
+  maxInstances: number;
+  witnessRange: number;
+  witnessCheckTicks: number;
+  witnessRaysPerSecond: number;
+  fleeTicks: number;
+  reportTicks: number;
+  /** Durch Zeugen steigt Heat höchstens bis hierher, pro Täter einmal in witnessCooldownTicks. */
+  witnessMaxHeat: number;
+  witnessCooldownTicks: number;
+  transmitRange: number;
+  /** Bis hierher Stufe 2, darüber Stufe 3. */
+  tier2Range: number;
+}
+
+/** Autodiebstahl und Taschendiebstahl (4.6). Wahrscheinlichkeiten in Prozent. */
+export interface StreetLimits {
+  hotwireTicks: number;
+  alarmPct: number;
+  alarmSoundTicks: number;
+  maxLootVehicles: number;
+  expireTicks: number;
+  seizeTicks: number;
+  /** Verhaftung: Diebesgut, das der Verhaftete so kurz vorher in dieser Nähe verließ. */
+  arrestRecentTicks: number;
+  arrestRange: number;
+  /** Extraction mit dem Fahrzeug nur bis zu diesem Tempo. */
+  extractMaxSpeed: number;
+  pickTicks: number;
+  pickRange: number;
+  /** Blickfeld des Passanten (halber Winkel in Grad): Darin bemerkt er jeden Versuch. */
+  pickFovDeg: number;
+  pickNoticePct: number;
+  pickCashMin: number;
+  pickCashMax: number;
+  /** Gewicht eines Stücks in 0,1 kg. */
+  pickWeight: number;
+}
+
+/** Sirene, Straßensperre, Nagelgurt (4.7). */
+export interface PtoolsLimits {
+  /** Mindestrang für Sperre und Nagelgurt (0 bis M6, Frage 10.2.10). */
+  minRank: number;
+  siteRange: number;
+  siteRefreshTicks: number;
+  siteMinHeat: number;
+  /** Abstand einer gültigen Stelle zu Spawns, Wachen und Extraction-Punkten. */
+  siteClearance: number;
+  maxBlocksPerShard: number;
+  blockCooldownTicks: number;
+  blockDelayTicks: number;
+  blockWaitTicks: number;
+  blockTicks: number;
+  blockAfterIncidentTicks: number;
+  maxStripsPerCop: number;
+  maxStripsPerShard: number;
+  stripLayTicks: number;
+  stripArmTicks: number;
+  stripCooldownTicks: number;
+  stripTicks: number;
+  stripAfterHitTicks: number;
+  stripLength: number;
+  stripWidth: number;
+  stripAhead: number;
+  stripLaneRange: number;
+  /** Platz um den Gurt, in dem keine Figur und kein Fahrzeug stehen darf. */
+  stripClearance: number;
+}
+
+/** Tageszeit und Wetter (4.8). */
+export interface EnvLimits {
+  /** Länge eines Wetter-Abschnitts. */
+  sectionMinTicks: number;
+  sectionMaxTicks: number;
+  clearPct: number;
+  rainPct: number;
+  fogPct: number;
+  /** Env geht zusätzlich in diesem Abstand an alle. */
+  broadcastTicks: number;
+  /** Mündungsfeuer und Licht: Wer in den letzten so vielen Ticks geschossen hat, hat Licht. */
+  lightTicks: number;
 }
 
 /** Überschreibungen der Grenzwerte: Jede Gruppe darf einzeln und teilweise angegeben werden. */
@@ -429,6 +606,13 @@ export function resolveLimits(overrides: LimitOverrides = {}): Limits {
     extract: { ...DEFAULT_LIMITS.extract, ...overrides.extract },
     bounty: { ...DEFAULT_LIMITS.bounty, ...overrides.bounty },
     actionRates: { ...DEFAULT_LIMITS.actionRates, ...overrides.actionRates },
+    vehicle: { ...DEFAULT_LIMITS.vehicle, ...overrides.vehicle },
+    collision: { ...DEFAULT_LIMITS.collision, ...overrides.collision },
+    traffic: { ...DEFAULT_LIMITS.traffic, ...overrides.traffic },
+    ped: { ...DEFAULT_LIMITS.ped, ...overrides.ped },
+    street: { ...DEFAULT_LIMITS.street, ...overrides.street },
+    ptools: { ...DEFAULT_LIMITS.ptools, ...overrides.ptools },
+    env: { ...DEFAULT_LIMITS.env, ...overrides.env },
   };
 }
 
@@ -542,6 +726,8 @@ export const DEFAULT_LIMITS: Limits = {
     outfitTicks: 120,
     outfitCooldownTicks: 3600,
     disconnectArrestTicks: 1800,
+    vehicleSwapUnseenTicks: 150,
+    vehicleSwapCooldownTicks: 3600,
   },
   dispatch: {
     maxIncidents: 32,
@@ -601,5 +787,114 @@ export const DEFAULT_LIMITS: Limits = {
   actionRates: {
     takePerSecond: TAKE_ACTIONS_PER_SECOND,
     otherPerSecond: OTHER_ACTIONS_PER_SECOND,
+    vehiclePerSecond: VEHICLE_ACTIONS_PER_SECOND,
+  },
+  vehicle: {
+    maxPlayerVehicles: 120,
+    maxSimulatedNpc: 20,
+    enterTicks: VEHICLE_ACT.enterTicks,
+    doorRange: VEHICLE_ACT.doorRange,
+    enterMaxSpeed: VEHICLE_ACT.enterMaxSpeed,
+    exitMaxSpeed: VEHICLE_ACT.exitMaxSpeed,
+    garageTicks: STREET_ACT.garageTicks,
+    garageRange: STREET_ACT.garageRange,
+    garageCooldownTicks: 1800,
+    sleepTicks: 60,
+    sleepSpeed: 0.05,
+    shotFactor: 0.5,
+    damagedBelow: 60,
+    heavyBelow: 30,
+    wreckClearTicks: 1800,
+    emptyClearTicks: 9000,
+    emptyTeamRange: 150,
+    blockedClearTicks: 600,
+    extractionBlockRange: 15,
+  },
+  collision: {
+    maxPairsPerTick: 256,
+    ramShare: 0.6,
+    stunSpeed: 6,
+    stunTicks: 60,
+    ramImmuneTicks: 240,
+    forceTicks: 90,
+  },
+  traffic: {
+    planVehicles: 480,
+    parkingSpots: 300,
+    maxDriving: 120,
+    maxParked: 80,
+    activationRange: 200,
+    maxSimulated: 20,
+    maxShadows: 48,
+    calmTicks: 300,
+    returnTimeoutTicks: 1800,
+    returnSpeedPct: 130,
+    transmitRange: 200,
+    updateEveryTicks: 3,
+  },
+  ped: {
+    planPedestrians: 900,
+    maxInstances: 200,
+    witnessRange: 20,
+    witnessCheckTicks: 15,
+    witnessRaysPerSecond: 100,
+    fleeTicks: 300,
+    reportTicks: 150,
+    witnessMaxHeat: 2,
+    witnessCooldownTicks: 900,
+    transmitRange: 200,
+    tier2Range: 80,
+  },
+  street: {
+    hotwireTicks: VEHICLE_ACT.hotwireTicks,
+    alarmPct: 40,
+    alarmSoundTicks: 600,
+    maxLootVehicles: 24,
+    expireTicks: 5400,
+    seizeTicks: STREET_ACT.seizeVehicleTicks,
+    arrestRecentTicks: 300,
+    arrestRange: 15,
+    extractMaxSpeed: 1,
+    pickTicks: STREET_ACT.pickpocketTicks,
+    pickRange: STREET_ACT.pickpocketRange,
+    pickFovDeg: 60,
+    pickNoticePct: 30,
+    pickCashMin: 40,
+    pickCashMax: 120,
+    pickWeight: 1,
+  },
+  ptools: {
+    minRank: 0,
+    siteRange: 400,
+    siteRefreshTicks: 30,
+    siteMinHeat: 3,
+    siteClearance: 50,
+    maxBlocksPerShard: 6,
+    blockCooldownTicks: 2700,
+    blockDelayTicks: 150,
+    blockWaitTicks: 150,
+    blockTicks: 3600,
+    blockAfterIncidentTicks: 300,
+    maxStripsPerCop: 2,
+    maxStripsPerShard: 64,
+    stripLayTicks: STREET_ACT.spikeLayTicks,
+    stripArmTicks: STREET_ACT.spikeArmTicks,
+    stripCooldownTicks: 2700,
+    stripTicks: 3600,
+    stripAfterHitTicks: 150,
+    stripLength: 6,
+    stripWidth: 0.4,
+    stripAhead: 1.5,
+    stripLaneRange: 4,
+    stripClearance: 1,
+  },
+  env: {
+    sectionMinTicks: 3600,
+    sectionMaxTicks: 10800,
+    clearPct: 60,
+    rainPct: 25,
+    fogPct: 15,
+    broadcastTicks: 900,
+    lightTicks: 30,
   },
 };

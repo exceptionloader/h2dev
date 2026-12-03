@@ -7,9 +7,9 @@ import {
   emptySelfState,
   encodeServerMessage,
   fullEntityRecord,
+  fullSelfMask,
   packLook,
   quantizePos,
-  SELF_FIELD_MASK,
 } from '@heatrush/protocol';
 import { describe, expect, it } from 'vitest';
 import {
@@ -28,12 +28,17 @@ import {
 const SPOT = { x: -20.03, y: 0.05, z: -46.5 };
 
 function snapshotWith(x: number, y: number, z: number): Uint8Array {
+  const self = {
+    ...emptySelfState(),
+    state: { x: 1, y: 2, z: 3, vx: 0, vy: 0, vz: 0, flags: 1 },
+  };
   return encodeServerMessage({
     type: 'snapshot',
     tick: 7,
     lead: 1,
-    selfMask: SELF_FIELD_MASK,
-    self: { ...emptySelfState(), state: { x: 1, y: 2, z: 3, vx: 0, vy: 0, vz: 0, flags: 1 } },
+    // Seit Protokoll 5: ganzer eigener Zustand zu Fuß (ohne Drive).
+    selfMask: fullSelfMask(self),
+    self,
     removed: [],
     entities: [
       fullEntityRecord(300, {
@@ -49,6 +54,7 @@ function snapshotWith(x: number, y: number, z: number): Uint8Array {
         left: 0,
       }),
     ],
+    vehicles: [],
     objects: [],
     team: [],
   });

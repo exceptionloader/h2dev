@@ -64,6 +64,20 @@ export const STAT_NAMES = [
   'world_target_overflow_total',
   /** Treffer unter Polizisten (ohne Schaden, docs/design/M4.md 4.9). */
   'friendly_fire',
+  /** Seit M5 (docs/design/M5.md 4.2 bis 4.9). Ungültiger Fahrzeugzustand nach dem Schritt. Soll 0 sein. */
+  'vehicle_state_invalid',
+  /** Kollisionspaare über dem Budget von 256 pro Tick (Rest im nächsten Tick). */
+  'collision_overflow_total',
+  /** Ein Polizist rammt ein Fahrzeug, dessen Insassen alle Heat 0 haben (ohne Schaden). */
+  'police_ram_innocent',
+  /** Störung eines NPCs ohne freien Schatten-Platz: Sie beginnt nicht (Schattenregel 4.4). */
+  'npc_shadow_full',
+  /** NPC-Fahrzeug ohne freien Platz für volle Simulation: unbewegliches Hindernis. */
+  'npc_sim_full',
+  /** Zeugen-Strahlen über dem Budget von 100 pro Sekunde (der Rest im nächsten Durchgang). */
+  'witness_ray_overflow_total',
+  /** Gestörte NPCs, die den Plan nicht rechtzeitig erreichten und entfernt wurden. */
+  'npc_return_timeout',
 ] as const;
 export type StatName = (typeof STAT_NAMES)[number];
 
@@ -121,6 +135,48 @@ export interface VisStatsRow {
   workerRestarts: number;
 }
 
+/** Schattenregel (4.4) einer NPC-Art seit dem letzten Abholen (4.11, npc_shadow). */
+export interface NpcShadowKindRow {
+  /** Begonnene Störungen (Schatten-Platz vergeben). */
+  count: number;
+  /** Beim Abholen gestört. */
+  active: number;
+  /** Beendete Störungen und ihre Dauer in Ticks (Summe und längste). */
+  ended: number;
+  ticksSum: number;
+  ticksMax: number;
+  /** Abgelehnte Störungen: kein Schatten-Platz frei (wie der Zähler npc_shadow_full). */
+  rejected: number;
+}
+
+export interface NpcShadowRow {
+  vehicle: NpcShadowKindRow;
+  pedestrian: NpcShadowKindRow;
+}
+
+/** Leere Zeile npc_shadow, z. B. ohne Verkehr (Testlevel ohne Port Solano). */
+export function emptyNpcShadow(): NpcShadowRow {
+  const row = (): NpcShadowKindRow => ({
+    count: 0,
+    active: 0,
+    ended: 0,
+    ticksSum: 0,
+    ticksMax: 0,
+    rejected: 0,
+  });
+  return { vehicle: row(), pedestrian: row() };
+}
+
+/**
+ * Zeitanteile am Tick (4.11, tick_share) seit dem letzten Abholen: je System die Summe und der
+ * längste einzelne Tick in ms, gemessen im Shard um system.tick. net: Sichtbarkeits-Frame,
+ * interest, Snapshots und Ereignisse. Systeme ohne messbare Zeit fehlen.
+ */
+export interface TickShareRow {
+  ticks: number;
+  systems: Record<string, { sumMs: number; maxMs: number }>;
+}
+
 export type TelemetryEvent =
   /** resumed: Die Verbindung hat eine Figur übernommen, die schon in der Welt stand. */
   | { type: 'join'; tick: number; uid: string; playerId: number; resumed: boolean }
@@ -173,6 +229,8 @@ export type TelemetryEvent =
       players: number;
       counters: Partial<Record<StatName, number>>;
       vis: VisStatsRow;
+      npcShadow: NpcShadowRow;
+      tickShare: TickShareRow;
     }
   | { type: 'tick_slow'; tick: number; durationMs: number }
   | { type: 'tick_skip'; tick: number; behindMs: number }
@@ -223,7 +281,7 @@ export type TelemetryEvent =
       uid: string;
       from: number;
       to: number;
-      cause: HeatCause | 'decay' | 'clear' | 'outfit' | 'floor';
+      cause: HeatCause | 'decay' | 'clear' | 'outfit' | 'floor' | 'vehicleSwap';
     }
   /** Eine Tasche entsteht: von wem, mit wie viel, warum. */
   | {
@@ -268,7 +326,49 @@ export type TelemetryEvent =
       error: string;
     }
   /** Derselbe Schlüssel mit anderem Inhalt (key_reuse) oder ein unerwarteter Zustand. Alarm. */
-  | { type: 'ledger_conflict'; tick: number; opSeq: number; op: ShardOpKind; detail: string };
+  | { type: 'ledger_conflict'; tick: number; opSeq: number; op: ShardOpKind; detail: string }
+  /** Seit M5: Einsteigen, abgelehnter Ausstieg (kein freier Punkt), Fahrzeug aus der Garage. */
+  | { type: 'vehicle_enter'; tick: number; uid: string; vehicle: number; seat: number }
+  | { type: 'vehicle_exit_denied'; tick: number; uid: string; vehicle: number }
+  | { type: 'garage_call'; tick: number; uid: string; garage: number; model: number }
+  /**
+   * Abgeschlossenes Straßendelikt (4.6, 4.11): Art, Bezirk 1..7, Alarm (Autoalarm, beim
+   * Taschendiebstahl: bemerkt). Bewusst ohne Spieler und Ort: Gezählt wird, wo es sich lohnt.
+   */
+  | {
+      type: 'street';
+      tick: number;
+      kind: 'carTheft' | 'pickpocket';
+      district: number;
+      alarm: boolean;
+    }
+  /** Rammen für 8.10a und M7: Rammer, Gerammter (Fahrzeug oder Figur), Impuls, Anspruch. */
+  | {
+      type: 'ram';
+      tick: number;
+      uid: string;
+      victim: string | null;
+      vehicle: number;
+      impulse: number;
+      claim: 'full' | 'nonlethal' | 'none';
+    }
+  /** Straßensperre (angefordert, gestellt, abgesagt, beendet) und Nagelgurt (gelegt, Treffer). */
+  | {
+      type: 'roadblock';
+      tick: number;
+      uid: string;
+      site: number;
+      state: 'requested' | 'placed' | 'cancelled' | 'ended';
+    }
+  | {
+      type: 'spike';
+      tick: number;
+      uid: string;
+      strip: number;
+      x: number;
+      z: number;
+      hit: string | null;
+    };
 
 export interface TelemetrySink {
   emit(event: TelemetryEvent): void;

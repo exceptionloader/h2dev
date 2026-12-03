@@ -7,6 +7,7 @@ import {
   type InputMessage,
 } from '@heatrush/protocol';
 import type { SimInput } from '@heatrush/sim';
+import type { PlayerMount } from './vehicle';
 
 /**
  * Komponenten der Systeme. Jedes System erweitert diese Schnittstelle in seiner eigenen Datei
@@ -76,6 +77,11 @@ export interface PlayerView {
    * Treffer, keine Übertragung an Fremde.
    */
   readonly detached: boolean;
+  /**
+   * Seit M5: Die Figur sitzt in einem Fahrzeug. Dann wird sie nicht als Figur simuliert, ihre
+   * Lage ist der Sitz (docs/design/M5.md 4.1).
+   */
+  readonly mount: PlayerMount | null;
   /** Letzter Tick, in dem eine echte Eingabe des Clients simuliert wurde. */
   readonly lastAppliedTick: number;
   readonly rttMs: number;
@@ -148,6 +154,11 @@ export class Player implements PlayerView {
    * wird Fremden nicht übertragen.
    */
   detached = false;
+  /**
+   * Kernfeld seit M5: Fahrzeug und Sitz, null zu Fuß. Nur movement setzt es (mount, unmount).
+   * Insassen werden nicht als Figur simuliert, state folgt dem Sitz.
+   */
+  mount: PlayerMount | null = null;
   input: TickInput;
   /**
    * Komponenten der Systeme. Sie existieren ab onJoin des jeweiligen Systems. Fremde

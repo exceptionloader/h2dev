@@ -2,7 +2,13 @@ import { GRAYBOX_LEVEL } from '@heatrush/content';
 import { Button, PITCH_LIMIT, type CharacterState } from '@heatrush/protocol';
 import { CAMERA, SimWorld, cameraPosition, type Vec3 } from '@heatrush/sim';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { AIM_BLEND_MS, CameraRig, HIDE_SELF_DISTANCE, cameraPose } from '../src/camera';
+import {
+  AIM_BLEND_MS,
+  CameraRig,
+  HIDE_SELF_DISTANCE,
+  cameraPose,
+  chaseCameraPose,
+} from '../src/camera';
 
 let world: SimWorld;
 beforeAll(async () => {
@@ -196,5 +202,23 @@ describe('Übergang beim Zielen', () => {
     expect(rig.update(world, OPEN, YAW_NORTH, 0, true, 0)).toEqual(far);
     expect(rig.update(world, OPEN, YAW_NORTH, 0, true, -500)).toEqual(far);
     expect(rig.update(world, OPEN, YAW_NORTH, 0, true, Number.NaN)).toEqual(far);
+  });
+});
+
+describe('Verfolgerkamera', () => {
+  it('steht hinter und über dem Fahrzeug und blickt nach unten', () => {
+    const vehicle: Vec3 = { x: 30, y: 0, z: 30 };
+    const pose = chaseCameraPose(world, vehicle, YAW_NORTH);
+    expect(pose.z).toBeLessThan(vehicle.z - 5);
+    expect(pose.y).toBeGreaterThan(vehicle.y + 2);
+    expect(pose.pitch).toBeLessThan(0);
+    expect(pose.pivotDistance).toBeGreaterThan(5);
+  });
+
+  it('wird von Wänden nach vorn geschoben und sieht nie durch eine Wand', () => {
+    const pose = chaseCameraPose(world, AT_WALL, YAW_NORTH);
+    expect(pose.pivotDistance).toBeLessThan(2);
+    expect(insideGeometry(pose)).toBe(false);
+    expect(pose.pitch).toBeGreaterThanOrEqual(-Math.PI / 3);
   });
 });

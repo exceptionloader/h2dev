@@ -28,6 +28,7 @@ describe('loadConfig', () => {
       ledger: 'memory',
       databaseUrl: null,
       shardId: null,
+      perfReport: false,
     });
     // Leere Einträge aus der .env zählen wie fehlende.
     const empty = loadConfig({ ...DISCORD_ENV, AUTH_MODE: '', API_HOST: '', API_PORT: '' });
@@ -217,5 +218,20 @@ describe('loadConfig, Ledger (seit M4)', () => {
     expect(loadConfig(DEV_ENV).shardId).toBeNull();
     expect(loadConfig({ ...DEV_ENV, SHARD_ID: ' shard-a ' }).shardId).toBe('shard-a');
     expect(() => loadConfig({ ...DEV_ENV, SHARD_ID: 'x'.repeat(65) })).toThrow(/SHARD_ID/);
+  });
+
+  it('PERF_REPORT: Standard aus, nur on oder off, in Produktion nie an (M5 5.1)', () => {
+    expect(loadConfig(DEV_ENV).perfReport).toBe(false);
+    expect(loadConfig({ ...DEV_ENV, PERF_REPORT: 'off' }).perfReport).toBe(false);
+    expect(loadConfig({ ...DEV_ENV, PERF_REPORT: ' ON ' }).perfReport).toBe(true);
+    expect(() => loadConfig({ ...DEV_ENV, PERF_REPORT: 'yes' })).toThrow(/PERF_REPORT/);
+    const production = {
+      ...DISCORD_ENV,
+      NODE_ENV: 'production',
+      DATABASE_URL: DB_URL,
+      ALLOWED_ORIGINS: ORIGIN,
+    };
+    expect(loadConfig(production).perfReport).toBe(false);
+    expect(() => loadConfig({ ...production, PERF_REPORT: 'on' })).toThrow(/PERF_REPORT/);
   });
 });

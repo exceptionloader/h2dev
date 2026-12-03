@@ -1,0 +1,73 @@
+/**
+ * Farben der Platzhalter-Geometrie von Port Solano (Kapitel 14: Quader mit Farben, bis der
+ * Auftraggeber Modelle liefert). Der Index ist die Material-Nummer in den Darstellungs-Kacheln
+ * (render-chunk.ts). Quader gleicher Farbe zeichnet der Client als Thin Instances, ein Draw Call
+ * pro Material und Kachel (docs/design/M5.md 6).
+ */
+export const MAP_MATERIALS: readonly { readonly name: string; readonly color: string }[] =
+  Object.freeze([
+    { name: 'asphalt', color: '#3a3d42' },
+    { name: 'sidewalk', color: '#a3a29b' },
+    { name: 'grass', color: '#4f8a3c' },
+    { name: 'sand', color: '#d8c48e' },
+    { name: 'water', color: '#2b6f9e' },
+    { name: 'concrete', color: '#8c8c88' },
+    { name: 'brick', color: '#9c5a3c' },
+    { name: 'plaster', color: '#d9cbb0' },
+    { name: 'glass', color: '#5b84a8' },
+    { name: 'steel', color: '#6d7680' },
+    { name: 'rust', color: '#8a4b2a' },
+    { name: 'roof', color: '#5a4a42' },
+    { name: 'neonPink', color: '#ff3fa4' },
+    { name: 'neonCyan', color: '#36e0ff' },
+    { name: 'gold', color: '#d4af37' },
+    { name: 'police', color: '#24407a' },
+    { name: 'white', color: '#eeeeea' },
+    { name: 'hedge', color: '#2f6b35' },
+    { name: 'wood', color: '#8a6a44' },
+    { name: 'containerRed', color: '#b0352b' },
+    { name: 'containerBlue', color: '#2c5aa0' },
+    { name: 'containerGreen', color: '#3d7d4a' },
+    { name: 'containerYellow', color: '#d9a51e' },
+    { name: 'rail', color: '#4a4038' },
+    { name: 'marking', color: '#f0f0f0' },
+    { name: 'dark', color: '#22252a' },
+    { name: 'villa', color: '#efe6d2' },
+    { name: 'rock', color: '#7a6f62' },
+    { name: 'neonGreen', color: '#7dff5a' },
+    { name: 'terracotta', color: '#c8643c' },
+  ]);
+
+/** Material-Nummern mit Namen, damit die Module der Bezirke lesbar bleiben. */
+export const Mat = Object.freeze({
+  Asphalt: 0,
+  Sidewalk: 1,
+  Grass: 2,
+  Sand: 3,
+  Water: 4,
+  Concrete: 5,
+  Brick: 6,
+  Plaster: 7,
+  Glass: 8,
+  Steel: 9,
+  Rust: 10,
+  Roof: 11,
+  NeonPink: 12,
+  NeonCyan: 13,
+  Gold: 14,
+  Police: 15,
+  White: 16,
+  Hedge: 17,
+  Wood: 18,
+  ContainerRed: 19,
+  ContainerBlue: 20,
+  ContainerGreen: 21,
+  ContainerYellow: 22,
+  Rail: 23,
+  Marking: 24,
+  Dark: 25,
+  Villa: 26,
+  Rock: 27,
+  NeonGreen: 28,
+  Terracotta: 29,
+});

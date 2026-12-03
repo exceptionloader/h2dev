@@ -78,7 +78,9 @@ describe('Trefferzonen: Werte', () => {
   it.skipIf(!('HitZone' in protocolExports))(
     'stimmt mit den Trefferzonen des Protokolls überein',
     () => {
-      expect(protocolExports.HitZone).toEqual(HitZone);
+      // Seit Protokoll 5 kennt das Protokoll dazu die Zonen eines Fahrzeugs (Karosserie 4,
+      // Reifen 5, vehicle-hit.ts). Die Zonen einer Figur bleiben dieselben Zahlen.
+      expect(protocolExports.HitZone).toEqual({ ...HitZone, Body: 4, Tire: 5 });
     },
   );
 

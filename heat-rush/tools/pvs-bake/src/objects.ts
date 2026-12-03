@@ -17,7 +17,7 @@ export interface BakeObject {
 /** Die Ecken liegen bei diesem Anteil der halben Kantenlänge: sicher innerhalb der Türöffnung. */
 const CORNER_SCALE = 0.85;
 /** Container haben in den Server-Daten keine Größe. Geprüft wird ein Würfel mit dieser halben Kante. */
-// TODO(HR) M5: echte Maße der Container, sobald die Level-Daten der Stadt sie liefern.
+// TODO(HR) M6: echte Maße der Container, sobald der Level-Editor sie liefert.
 const CONTAINER_HALF = 0.25;
 /**
  * Halbe Kante des Würfels um ein Delikt-Ziel. Klein reicht: Die Mitte ist der Zielpunkt selbst

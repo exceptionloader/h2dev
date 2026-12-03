@@ -9,17 +9,34 @@
 import type { LevelDef, ZoneDef } from '@heatrush/content';
 import type { VisStatsRow } from '../telemetry';
 
-/** So viele Figuren kennt die Sichtbarkeitsberechnung höchstens (Player.visSlot 0 bis 127). */
-export const VIS_SLOTS = 128;
 /**
- * Seit M4 (docs/design/M4.md 4.11): Figuren belegen nur die Slots 0 bis PLAYER_VIS_SLOTS - 1, die
- * übrigen sind Welt-Ziele (Taschen, Hubschrauber) mit einem Zielpunkt. Die Matrix bleibt 128 × 128.
+ * Slots des Sichtbarkeits-Frames. Seit M5 (docs/design/M5.md 4.9) 384, in festen Bereichen:
+ *   0..79     Figuren (nur sie sind Betrachter und haben eine Zeile)
+ *   80..127   Welt-Ziele (Taschen, Hubschrauber, seit M5 auch Nagelgurte)
+ *   128..247  Spielerfahrzeuge
+ *   248..343  gestörte NPCs, 48 Paare aus echter Lage und Plan-Lage (Schattenregel)
+ *   344..383  frei für Wachleute (M6)
+ * Die Bereiche liegen fest, damit ein Slot allein sagt, was er ist: Der Worker kennt die Welt nicht.
  */
+export const VIS_SLOTS = 384;
+/** Figuren belegen nur die Slots 0 bis PLAYER_VIS_SLOTS - 1 (seit M4). */
 export const PLAYER_VIS_SLOTS = 80;
 /** Erster Slot eines Welt-Ziels. */
 export const WORLD_TARGET_SLOT_BASE = PLAYER_VIS_SLOTS;
 /** Zahl der Welt-Ziel-Slots. Ohne freien Slot gilt für eine Tasche PVS bis 30 m. */
-export const WORLD_TARGET_SLOTS = VIS_SLOTS - WORLD_TARGET_SLOT_BASE;
+export const WORLD_TARGET_SLOTS = 48;
+/** Spielerfahrzeuge (seit M5): höchstens 120 gleichzeitig (4.2). */
+export const VEHICLE_SLOT_BASE = WORLD_TARGET_SLOT_BASE + WORLD_TARGET_SLOTS;
+export const VEHICLE_SLOTS = 120;
+/**
+ * Gestörte NPCs (seit M5): Slot NPC_SLOT_BASE + 2 × Paar ist die echte Lage, der folgende die
+ * Plan-Lage. Ohne freies Paar beginnt keine Störung (4.4 Schattenregel).
+ */
+export const NPC_SLOT_BASE = VEHICLE_SLOT_BASE + VEHICLE_SLOTS;
+export const NPC_SHADOW_PAIRS = 48;
+/** Reserviert für Wachleute (M6). Bis dahin bleiben die Slots leer. */
+export const GUARD_SLOT_BASE = NPC_SLOT_BASE + 2 * NPC_SHADOW_PAIRS;
+export const GUARD_SLOTS = VIS_SLOTS - GUARD_SLOT_BASE;
 /** Bytes des Verdecker-Bitsets: Platz für 512 Verdecker. */
 export const VIS_OCCLUDER_BYTES = 64;
 
@@ -50,6 +67,16 @@ export const VisFlag = {
   World: 16,
   /** Ziel am Himmel (Hubschrauber): nur Blickpunkte Kopf und Über-Kopf, PVS gilt nicht. */
   Sky: 32,
+  /**
+   * Seit M5 (4.9): Als Ziel ein Fahrzeug, als Betrachter eine Figur im Fahrzeug. Ziel: Dachmitte
+   * und die 8 Ecken des Quaders (vehicle). Betrachter: Blickpunkte am Sitz und um das Fahrzeug.
+   */
+  Vehicle: 64,
+  /**
+   * Seit M5 (4.4, 4.9): Der Slot ist ein gestörter NPC. Ziel ohne Wand-Beweise, NPCs und
+   * Fahrzeuge verdecken nie (8.2 Punkt 6).
+   */
+  Npc: 128,
 } as const;
 
 /**
@@ -62,7 +89,10 @@ export const VisFlag = {
 export interface VisFrame {
   /** Tick, zu dem die Daten gehören. */
   tick: number;
-  /** Wetter und Tageszeit (packEnv). */
+  /**
+   * Wetter und Tageszeit (packEnv: Wetter und Nacht). Die Sichtweite selbst steht pro Slot in
+   * viewRange, mit Übergängen (seit M5 aus viewRangeAt).
+   */
   env: number;
   /** Höchster belegter Slot plus 1. */
   count: number;
@@ -81,6 +111,18 @@ export interface VisFrame {
   viewRange: Float32Array;
   /** Versteck des Betrachters (Objekt-ID), 0 = keins. Nur mit VisFlag.Hidden von Belang. */
   hideSpot: Uint16Array;
+  /**
+   * Seit M5: Lage eines Fahrzeugs als Quaternion (Ziel mit VisFlag.Vehicle) und Modell 1..7.
+   * Für eine Figur im Fahrzeug (Betrachter mit VisFlag.Vehicle) das Fahrzeug, in dem sie sitzt:
+   * sein Slot. Sonst 0. Tempo in m/s längs der Fahrtrichtung (Vorhalt, 4.9).
+   */
+  qx: Float32Array;
+  qy: Float32Array;
+  qz: Float32Array;
+  qw: Float32Array;
+  model: Uint8Array;
+  vehicleSlot: Uint16Array;
+  speed: Float32Array;
   /** Zählt jede Zustandsänderung eines Verdeckers (SimWorld.occluderRevision). */
   occluderRevision: number;
   /** Zustand der Verdecker als Bitset in der Reihenfolge von SimWorld.occluderIds(): 1 = aktiv. */
@@ -101,6 +143,13 @@ export function createVisFrame(): VisFrame {
     reach: new Float32Array(VIS_SLOTS),
     viewRange: new Float32Array(VIS_SLOTS),
     hideSpot: new Uint16Array(VIS_SLOTS),
+    qx: new Float32Array(VIS_SLOTS),
+    qy: new Float32Array(VIS_SLOTS),
+    qz: new Float32Array(VIS_SLOTS),
+    qw: new Float32Array(VIS_SLOTS).fill(1),
+    model: new Uint8Array(VIS_SLOTS),
+    vehicleSlot: new Uint16Array(VIS_SLOTS),
+    speed: new Float32Array(VIS_SLOTS),
     occluderRevision: 0,
     occluders: new Uint8Array(VIS_OCCLUDER_BYTES),
   };
@@ -114,7 +163,17 @@ export interface VisRow {
   state: Uint8Array;
 }
 
-/** Kennzahlen seit dem letzten Aufruf von stats(). */
+/**
+ * Kennzahlen seit dem letzten Aufruf von stats().
+ *
+ * budgetExceeded heißt aus Gründen der Telemetrie so, zählt aber verschobene Paare
+ * (PassCounters.deferredPairs): Paare, die ein Durchlauf wegen Strahlen-Budget oder Abbruchzeit
+ * offen ließ, einmal pro Paar und Durchlauf. Ein Durchlauf im Budget zählt nichts, ein einziger
+ * abgebrochener kann Hunderte zählen. Wie viele Durchläufe das Budget rissen, sagt
+ * passCounters().overBudget der Backends. Davon getrennt zählt interest.ts den Zähler
+ * vis_budget_exceeded_total: jeden Eintritt eines Paars in die Rückfallregel, einmal pro
+ * Eintritt und nicht pro Tick.
+ */
 export type VisStats = VisStatsRow;
 
 export function emptyVisStats(): VisStats {

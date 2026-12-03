@@ -11,7 +11,8 @@ import type { LootTable } from './types';
  *
  * Die Mischung der beiden Tabellen ist für die Container des Blockviertels von Hand gesetzt.
  */
-// TODO(HR) M5: Tabellen der echten Stadt (Level-Editor).
+// TODO(HR) M6: Beute-Tabellen des Auftraggebers je Ort (Level-Editor). Port Solano nutzt bis
+// dahin dieselben beiden Tabellen.
 export const LOOT_TABLES: Readonly<Record<number, LootTable>> = Object.freeze({
   /** Kleinkram: Kasse, Spind */
   1: {

@@ -1,7 +1,8 @@
-# Anti-Cheat: Stand nach M4
+# Anti-Cheat: Stand nach M5
 
-Dieses Dokument beschreibt, was der Code nach Meilenstein M4 tatsächlich leistet und womit es getestet
-ist. Das Gesamtkonzept (Fog-of-War, Treffer, Economy, Verhaltensanalyse) steht in Kapitel 8 von
+Dieses Dokument beschreibt, was der Code nach Meilenstein M5 tatsächlich leistet und womit es getestet
+ist. Seit M5 gibt es Port Solano mit Fahrzeugen, NPC-Verkehr, Passanten, Tageszeit und Wetter
+(Abnahme und Messwerte: [`M5.md`](M5.md), Zeilen unter „Fahrzeuge, NPCs, Wetter und Karte (M5)“). Das Gesamtkonzept (Fog-of-War, Treffer, Economy, Verhaltensanalyse) steht in Kapitel 8 von
 `GAME_DEV_PROMPT.md`. Fog-of-War ist seit M3 gebaut (Abnahme und Messwerte: [`M3.md`](M3.md)).
 Seit M4 gibt es die Economy mit Ledger (Abnahme und Messwerte: [`M4.md`](M4.md)). Die
 Verhaltensanalyse kommt in M5 bis M7.
@@ -204,6 +205,32 @@ Die Red-Team-Clients aus Entwurf 8.2 liegen in `tools/redteam/src/m4-attacks.ts`
 | Unbemerkt extrahieren: jede Sichtung meiden, bis der Einsatz ruht (90 s), dann die Extraction starten (Red-Team M4-RT4) | Der Start einer Extraction mit Heat ≥ 1 ist eine Meldung und weckt einen ruhenden Einsatz, auch am selben Punkt wie vor der Ruhe: Die Ruhezeit beginnt neu, die nächsten freien Polizisten werden zugeteilt und bekommen `New` mit dem Punkt. Schon Zugeteilte bekommen `Changed` nur, wenn sich der Punkt ändert. Jede Meldung eines Punkts beginnt die Ruhezeit neu: `extraction` meldet denselben Punkt höchstens alle 60 s, kürzer als die Ruhezeit von 90 s, also ruht ein Einsatz nie zwischen zwei Starts, von denen der zweite ungemeldet bliebe. Variante mit Verdrängung (Nachprüfung): Ist der ruhende Einsatz für einen neuen verdrängt (alle Plätze belegt), wird der Räuber mit Heat ≥ 1 beim Start wieder Täter: im laufenden Einsatz seines Teams, sonst in einem neuen mit Art und Ort seines letzten Einsatzes oder des letzten seines Teams. Gibt es keinen freien Platz, meldet die nächste Heat-Änderung während der Extraction den Punkt nach. | `dispatch.test.ts`: „Start der Extraction mit Heat ≥ 1 weckt einen ruhenden Einsatz und nennt den Punkt“, „derselbe Punkt wie vor der Ruhe weckt ebenfalls“, „jede Meldung eines Punkts zählt als Nachricht: Der Einsatz ruht frühestens quietTicks danach“, „echte Aktion Extract mit Standard-Ruhezeit: der verdrängte Täter mit Heat ≥ 1 wird wieder Täter, die Nächsten bekommen New mit dem Punkt“, „ohne eigene Erinnerung gilt der letzte Einsatz des Teams, auch wenn der Täter die Welt verlassen hat“, „läuft ein Einsatz gegen sein Team, gehört der Räuber mit Heat ≥ 1 beim Start dazu“, „kein Platz beim Start: Die nächste Heat-Änderung während der Extraction meldet den Punkt nach“ |
 | Gehalt mit einem Kreis-Makro farmen und jede Minute per Rauswurf und Neubeitritt das Zellen-Gedächtnis leeren (Red-Team M4-RT5) | Das Gedächtnis der Streife (besuchte Rasterzellen der letzten 5 Minuten, laufende Minute) gilt pro Konto für die ganze Runde: `bounty` legt es beim Verlassen ab und gibt es beim Neubeitritt zurück. Die Minuten davor hat `leave` bezahlt, die laufende Minute zählt nach dem Neubeitritt nicht noch einmal. Neue aktive Minuten zählen weiter. | `bounty.test.ts`: „Kreis-Makro mit Rauswurf und Neubeitritt jede Minute bekommt nicht mehr aktive Minuten als ohne“ (8 Rauswürfe: 1 Minute wie die Kontrollfigur, vorher 9), „Neubeitritt: die mit leave bezahlte Minute zählt nicht doppelt, neue aktive Minuten zählen weiter“ |
 | Mit Bewegung aus dem Vorlauf eine Aktion mitten im Laufen beginnen (Folge der Korrektur M4-RT6) | Die Startposition von `Take` und `ChangeOutfit` läuft höchstens 5 Ticks nach dem Eintreffen mit (bis zum Tick nach der neuesten Eingabe des Clients). Wer mehr Bewegung vorausschickt, bricht ab. Reichweite und Sicht gelten in jedem Tick. | `heat.test.ts`: „mehr Vorlauf verlängert das Fenster nicht: mit 8 Ticks Vorlauf bricht der Wechsel ab“, „wer nach dem Start weiterläuft, bricht ab, auch mit 4 Ticks Vorlauf“; `m4-invariants`: „LootVacuum: …“ |
+
+### Fahrzeuge, NPCs, Wetter und Karte (M5)
+
+Ein Fahrzeug gehört nie einem Client: Der Server rechnet `stepVehicle` aus den Eingaben des Fahrers,
+prüft jeden Zustand und ersetzt ungültige. Fahrzeuge und NPCs folgen derselben Sichtbarkeit wie
+Figuren (Spielerfahrzeuge mit Raycast, NPCs mit der Schattenregel). Die Red-Team-Clients aus
+Entwurf 8.2 stehen in `tools/redteam/src/m5-bots.ts` und laufen in
+`apps/game-server/test/m5-invariants.test.ts` (Block „Red-Team“), der Fahrzeug-ESP in
+`esp.test.ts`.
+
+| Cheat | Was passiert | Test |
+|---|---|---|
+| Speedhack im Fahrzeug (`VehicleSpeeder`: Vollgas, Turbo-Tasten, erfundene Felder) | Es gibt keine Nachricht mit Fahrzeugzustand. Das Tempo kommt aus der Simulation des Servers und bleibt unter der Höchstgeschwindigkeit des Modells. | `m5-invariants`: „VehicleSpeeder: …“ (Spitze ≤ Höchstgeschwindigkeit + 0,5 m/s) |
+| Lag-Switch am Steuer (`LagDriver`: Eingaben zurückhalten und gesammelt nachschicken) | Wie zu Fuß: drei Ticks Wiederholung, dann neutral, nichts wird nachgeholt. Der Lagger kommt weniger weit als ein ehrlicher Fahrer. | `m5-invariants`: „LagDriver: …“ |
+| Durch Wände oder aus der Ferne einsteigen, Handles raten (`DoorWarper`) | Ziel nur über ein Handle aus dem eigenen Snapshot, Reichweite und Tür prüft der Server. Geratene Handles werden abgelehnt und gezählt. | `m5-invariants`: „DoorWarper: …“ (nie eingestiegen, Ablehnungen > 0) |
+| Dauer-Betäubung durch Rammen, Polizei rammt Unbeteiligte (`RamGriefer`) | Rammen macht nie Schaden an Figuren, betäubt nur nach den Einsatzregeln und höchstens einmal in 240 Ticks pro Opfer. Eine Streife betäubt keinen Unbeteiligten (Zähler `police_ram_innocent`). | `m5-invariants`: „RamGriefer: …“, „Rammer ist beim Opfer im Snapshot, auch ohne Sichtlinie (force)“ |
+| NPCs als Sonar (`NpcSonar`: Rohbytes zweier Läufe mit und ohne verdeckten Spieler vergleichen) | Schattenregel: Was ein NPC sichtbar tut, sieht nur, wer Sichtlinie hat. **Befund offen:** Im Tick nach einer Störung kommt ein neuer Fahrzeug-Datensatz ohne Sichtlinie an ([`OFFEN.md`](OFFEN.md), M5). | `m5-invariants`: „NpcSonar …“ (`it.fails` als Stolperdraht) |
+| Autos farmen (`CarFarmBot`: kurzschließen, abgeben, wiederholen) | Kurzschließen dauert die volle Zeit, ein Dieb hat höchstens ein Diebesgut-Fahrzeug, die Abgabe gilt nur am Extraction-Punkt. | `m5-invariants`: „CarFarmBot: …“ |
+| Taschendiebstahl als Bot (`PickpocketBot`: Menge ablaufen, aus der Ferne, mehrfach) | Interaktion mit Server-Dauer und Reichweite, jeder Passant nur einmal. | `m5-invariants`: „PickpocketBot: …“ |
+| Garage als Fahrzeug-Spender (`GarageSpammer`) | Ein Garagen-Fahrzeug pro Spieler, Abklingzeit, Anfragen über die Rate begrenzt. | `m5-invariants`: „GarageSpammer: …“ (höchstens ein eigenes Fahrzeug) |
+| Sperren spammen, als Räuber oder an nicht angebotenen Stellen (`RoadblockSpammer`) | Rolle aus der Sitzung, Stellen nur aus `Self.Police`. Die Crew bekommt nie `Ok`, die Polizei nur für angebotene Stellen. | `m5-invariants`: „RoadblockSpammer: …“ |
+| Wetter vorhersagen (`WeatherOracle`) | Die Folge kommt aus `world.random` und erst im Tick des Wechsels in `Env`. Zwei Läufe mit anderem Wetter sind bis zum Wechsel byte-gleich. | `m5-invariants`: „WeatherOracle: …“ |
+| Heat-Orakel über Fahrzeugwechsel (`HeatOracle` erweitert) | Ein Wechsel des Sitzes verrät keine Heat-Änderung. | `m5-invariants`: „HeatOracle: …“ |
+| Fahrzeug-ESP (`EspClient` sucht seit M5 auch Fahrzeug-Positionen in den Rohbytes) | Spielerfahrzeuge nur mit Sichtlinie. `Seats` nennt nur Handles, die der Betrachter kennt. Gestohlene und gekaufte Fahrzeuge sind im Datensatz nicht zu unterscheiden. | `esp.test.ts`: „Fahrzeug-ESP (docs/design/M5.md Abschnitt 7)“ (drei Tests) |
+| Invarianten über alle Übergänge (einsteigen, fahren, rammen, aussteigen, K. o. im Fahrzeug, Verhaftung aus dem Fahrzeug, Abgabe) | Nach jedem Tick: jede Figur an genau einem Ort (Welt oder Sitz), jedes Item an genau einem Ort, M3-Invariante. **Befund offen:** Nach einer Verhaftung nur mit Diebesgut-Fahrzeug bleibt die Beute gesperrt ([`OFFEN.md`](OFFEN.md), M5). | `m5-invariants`: Haupttest, „die Prüfung ist nicht leer …“, Befund als `it.fails` |
+| Unsichtbares im Mitschnitt mit Fahrzeugen und NPCs | Kein Byte über eine Figur oder ein Fahrzeug, das der Server dem Betrachter nicht zeigen durfte. | `capture.test.ts`: „Mitschnitt auf Port Solano mit Fahrzeugen und NPCs“ ((a) und (c) ohne Befund) |
 
 ## Fehlalarme vermeiden
 

@@ -47,6 +47,16 @@ const FORBIDDEN = [
   'restockTick',
   'silentAlarmPct',
   'LOOP_SERVER',
+  // M5: Server-Inhalt von Port Solano (src/content/portsolano.server.ts, src/content/plan):
+  // Fahrspuren, geheimer Startwert der Fahrpläne, Stellen für Sperren. Dazu die Grenzwerte der
+  // neuen Systeme (limits.ts), die ein Client nie kennen darf.
+  'portsolano.server',
+  'laneGraph',
+  'planSeed',
+  'roadblockSites',
+  'witnessRaysPerSecond',
+  'pickNoticePct',
+  'ramImmuneTicks',
 ];
 
 /** Dateien, die gar nicht im Bundle liegen dürfen: gebackene Sichtbarkeits-Tabellen, Mitschnitte. */

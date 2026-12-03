@@ -16,7 +16,9 @@ import {
   POS_UNIT,
   ProtocolError,
   SelfField,
+  VehicleField,
   applyEntityRecord,
+  applyVehicleRecord,
   decodeServerMessage,
   dequantizePos,
   emptySelfState,
@@ -27,6 +29,7 @@ import {
   type ActionMessage,
   type ActionResultMessage,
   type EntityState,
+  type EnvMessage,
   type InputMessage,
   type KickMessage,
   type ObjectRecord,
@@ -35,6 +38,7 @@ import {
   type ServerMessage,
   type SnapshotMessage,
   type TeamMarker,
+  type VehicleRecordState,
   type WelcomeMessage,
 } from '@heatrush/protocol';
 import type { Point } from './combat';
@@ -74,6 +78,10 @@ export class FogClient {
   self: SelfState = emptySelfState();
   /** Fremde Figuren nach Handle oder Team-Platz, in Leitungs-Einheiten. */
   readonly entities = new Map<number, EntityState>();
+  /** Seit M5: Fahrzeuge nach Handle (auch das eigene), in Leitungs-Einheiten. */
+  readonly vehicles = new Map<number, VehicleRecordState>();
+  /** Seit M5: letzte Nachricht Env (Tageszeit und Wetter). */
+  env: EnvMessage | null = null;
   /** Zuletzt gemeldeter Zustand von Türen und Containern nach Objekt-ID. */
   readonly objects = new Map<number, ObjectRecord>();
   readonly team = new Map<number, TeamMarker>();
@@ -129,9 +137,13 @@ export class FogClient {
         this.welcome = message;
         this.tick = 0;
         this.entities.clear();
+        this.vehicles.clear();
         this.objects.clear();
         this.team.clear();
         this.self = { ...emptySelfState(), state: message.state };
+        break;
+      case 'env':
+        this.env = message;
         break;
       case 'snapshot':
         this.applySnapshot(message);
@@ -164,6 +176,7 @@ export class FogClient {
     try {
       for (const handle of message.removed) {
         this.entities.delete(handle);
+        this.vehicles.delete(handle);
         this.team.delete(handle);
         // Seit M4 stehen hier auch verschwundene Taschen und der Hubschrauber.
         if (isBagId(handle) || isHelicopterId(handle)) this.objects.delete(handle);
@@ -174,6 +187,12 @@ export class FogClient {
           applyEntityRecord(this.entities.get(record.handle), record),
         );
         this.team.delete(record.handle);
+      }
+      for (const record of message.vehicles) {
+        this.vehicles.set(
+          record.handle,
+          applyVehicleRecord(this.vehicles.get(record.handle), record),
+        );
       }
     } catch (error) {
       // Ein Delta ohne Basis: Der Stand passt nicht mehr zum Server.
@@ -427,6 +446,10 @@ export class EspClient extends FogClient {
   readonly seen = new Map<number, SeenHandle>();
   /** Jede Objekt-ID, zu der je ein Datensatz kam. */
   readonly seenObjects = new Set<number>();
+  /** Seit M5: jedes Fahrzeug-Handle, zu dem je ein Datensatz kam (Abschnitt 7 "Fahrzeug-ESP"). */
+  readonly seenVehicles = new Map<number, SeenHandle>();
+  /** Seit M5: jedes Handle, das je als Insasse in Seats stand (0 zählt nicht). */
+  readonly seatHandles = new Set<number>();
   /** Größte Zahl gleichzeitig gehaltener Figuren. */
   maxEntities = 0;
 
@@ -449,6 +472,21 @@ export class EspClient extends FogClient {
       }
     }
     for (const record of message.objects) this.seenObjects.add(record.id);
+    for (const record of message.vehicles) {
+      const entry = this.seenVehicles.get(record.handle);
+      if (entry) {
+        entry.lastTick = message.tick;
+        entry.records++;
+      } else {
+        this.seenVehicles.set(record.handle, {
+          firstTick: message.tick,
+          lastTick: message.tick,
+          records: 1,
+        });
+      }
+      if ((record.mask & (VehicleField.Full | VehicleField.Seats)) === 0) continue;
+      for (const occupant of record.seats) if (occupant !== 0) this.seatHandles.add(occupant);
+    }
   }
 
   protected override applied(_message: SnapshotMessage): void {

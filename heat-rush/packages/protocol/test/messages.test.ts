@@ -10,12 +10,15 @@ import {
   BAG_ID_BASE,
   BookingCode,
   BookingOp,
+  CALLABLE_MODEL_MAX,
   CAMERA_ID_BASE,
   CONTAINER_ID_BASE,
+  CRASH_FORCE_MAX,
   CRIME_TARGET_ID_BASE,
   ClientOp,
   CrimeKind,
   DOOR_ID_BASE,
+  ENV_MESSAGE_BYTES,
   EVENTS_HEADER_BYTES,
   EXTRACTION_POINTS,
   HELICOPTER_ID,
@@ -23,6 +26,8 @@ import {
   EventType,
   Faction,
   FeedKind,
+  GARAGE_ID_BASE,
+  GARAGE_ID_COUNT,
   HANDLE_MAX,
   HANDLE_MIN,
   HIDE_SPOT_ID_BASE,
@@ -50,8 +55,11 @@ import {
   ROUND_MESSAGE_BYTES,
   RoundPhase,
   SEEN_AGE_NONE,
+  SITE_ID_MAX,
   SNAPSHOT_RATE,
   SOUND_SECTORS,
+  SPIKE_ID_BASE,
+  SPIKE_ID_COUNT,
   ServerOp,
   ShotImpact,
   SoundKind,
@@ -59,7 +67,10 @@ import {
   TICK_MS,
   TICK_RATE,
   TIER_COUNT,
+  VEHICLE_MODEL_MAX,
+  VehicleDamageCause,
   WEAPON_SLOTS,
+  WEATHER_RAMP_TICKS,
   Weather,
   decodeClientMessage,
   decodeServerMessage,
@@ -73,12 +84,14 @@ import {
   isCrimeTargetId,
   isDoorId,
   isEntityId,
+  isGarageId,
   isHandle,
   isHelicopterId,
   isHideSpotId,
   isObjectId,
   isRemovableId,
   isPoliceOutfit,
+  isSpikeId,
   isTargetId,
   isTeamSlot,
   isValidActionParams,
@@ -99,6 +112,7 @@ import {
   type ActionCode,
   type ActionMessage,
   type ClientMessage,
+  type EnvMessage,
   type EventsMessage,
   type HelloMessage,
   type InputMessage,
@@ -289,6 +303,15 @@ describe('Client-Nachrichten', () => {
       [ActionKind.Extract, EXTRACTION_POINTS, 0],
       [ActionKind.ChangeOutfit, 0, 0],
       [ActionKind.ChangeOutfit, 31, 0],
+      // Seit Protokoll 5.
+      [ActionKind.CallVehicle, GARAGE_ID_BASE, 1],
+      [ActionKind.CallVehicle, GARAGE_ID_BASE + GARAGE_ID_COUNT - 1, CALLABLE_MODEL_MAX],
+      [ActionKind.Siren, 0, 0],
+      [ActionKind.Siren, 1, 0],
+      [ActionKind.Roadblock, 1, 0],
+      [ActionKind.Roadblock, SITE_ID_MAX, 0],
+      [ActionKind.SpikeStrip, 0, 0],
+      [ActionKind.SpikeStrip, 1, 0],
     ];
     for (const [kind, a, b] of valid) {
       const message = { ...action, kind, a, b } as ActionMessage;
@@ -321,6 +344,23 @@ describe('Client-Nachrichten', () => {
       [ActionKind.ChangeOutfit, 32, 0],
       [ActionKind.ChangeOutfit, 63, 0],
       [ActionKind.ChangeOutfit, 0, 1],
+      // Seit Protokoll 5: keine Garage, Streifenwagen (6) oder Transporter (7) rufen, fremde
+      // Stellen, Position statt Stelle, Werte in b.
+      [ActionKind.CallVehicle, 0, 1],
+      [ActionKind.CallVehicle, CONTAINER_ID_BASE, 1],
+      [ActionKind.CallVehicle, GARAGE_ID_BASE + GARAGE_ID_COUNT, 1],
+      [ActionKind.CallVehicle, SPIKE_ID_BASE, 1],
+      [ActionKind.CallVehicle, GARAGE_ID_BASE, 0],
+      [ActionKind.CallVehicle, GARAGE_ID_BASE, CALLABLE_MODEL_MAX + 1],
+      [ActionKind.CallVehicle, GARAGE_ID_BASE, VEHICLE_MODEL_MAX],
+      [ActionKind.Siren, 2, 0],
+      [ActionKind.Siren, 1, 1],
+      [ActionKind.Roadblock, 0, 0],
+      [ActionKind.Roadblock, SITE_ID_MAX + 1, 0],
+      [ActionKind.Roadblock, 1, 1],
+      [ActionKind.Roadblock, 0xffffffff, 0],
+      [ActionKind.SpikeStrip, 2, 0],
+      [ActionKind.SpikeStrip, 0, 5],
     ];
     for (const [kind, a, b] of invalid) {
       const bytes = tamperClient(action, (v) => {
@@ -440,6 +480,10 @@ describe('Client-Nachrichten', () => {
         DOOR_ID_BASE,
         CRIME_TARGET_ID_BASE,
         BAG_ID_BASE + 1023,
+        GARAGE_ID_BASE,
+        GARAGE_ID_BASE + GARAGE_ID_COUNT - 1,
+        SPIKE_ID_BASE,
+        SPIKE_ID_BASE + SPIKE_ID_COUNT - 1,
       ]) {
         const message = { ...input, target };
         expect(decodeClientMessage(encodeClientMessage(message))).toEqual(message);
@@ -447,7 +491,16 @@ describe('Client-Nachrichten', () => {
     });
 
     it('Ziel ist eine Kamera, der Hubschrauber oder liegt im reservierten Bereich ab 0xFC01', () => {
-      for (const target of [CAMERA_ID_BASE, CAMERA_ID_BASE + 1023, HELICOPTER_ID, 0xfc01, 0xffff]) {
+      for (const target of [
+        CAMERA_ID_BASE,
+        CAMERA_ID_BASE + 1023,
+        HELICOPTER_ID,
+        0xfc01,
+        0xfc0f,
+        GARAGE_ID_BASE + GARAGE_ID_COUNT,
+        SPIKE_ID_BASE + SPIKE_ID_COUNT,
+        0xffff,
+      ]) {
         rejects((v) => v.setUint16(19, target, true), /Ziel im reservierten Bereich/);
       }
     });
@@ -508,7 +561,7 @@ describe('Client-Nachrichten', () => {
   });
 
   it('lehnt eine Action mit unbekannter Art ab', () => {
-    for (const kind of [0, 6, 7, 127, 255]) {
+    for (const kind of [0, 10, 11, 127, 255]) {
       const bytes = tamperClient(action, (v) => v.setUint8(3, kind));
       expect(() => decodeClientMessage(bytes), String(kind)).toThrow(/Unbekannte Aktion/);
     }
@@ -556,8 +609,17 @@ describe('Server-Nachrichten', () => {
     yaw: 8192,
     faction: Faction.Police,
     resumed: true,
-    env: packEnv({ weather: Weather.Fog, night: true }),
+    levelHash: 0xa1b2c3d4,
     state,
+  };
+
+  const env: EnvMessage = {
+    type: 'env',
+    tick: 0xfffffff0,
+    dayPhase: 40960,
+    weather: Weather.Rain,
+    from: Weather.Fog,
+    rampLeft: WEATHER_RAMP_TICKS,
   };
 
   const allEvents: ServerEvent[] = [
@@ -600,6 +662,8 @@ describe('Server-Nachrichten', () => {
       extract: EXTRACTION_POINTS,
       exX: 300,
       exZ: -300,
+      seenModel: VEHICLE_MODEL_MAX,
+      seenPaint: 15,
     },
     {
       type: EventType.Payout,
@@ -611,6 +675,14 @@ describe('Server-Nachrichten', () => {
     },
     { type: EventType.LootLost, reason: LootLostReason.BagExpired, items: 12, value: 0xffffffff },
     { type: EventType.Booking, op: BookingOp.Enter, code: BookingCode.Pending },
+    // Seit M5: Aufprall eines sichtbaren Fahrzeugs und Schaden am eigenen Fahrzeug.
+    { type: EventType.Crash, vehicle: HANDLE_MAX, force: CRASH_FORCE_MAX },
+    {
+      type: EventType.VehicleDamage,
+      amount: 255,
+      fromYaw: 65535,
+      cause: VehicleDamageCause.Water,
+    },
   ];
   const events: EventsMessage = { type: 'events', tick: 4242, events: allEvents };
   const round: RoundMessage = {
@@ -637,17 +709,29 @@ describe('Server-Nachrichten', () => {
         expect(decodeServerMessage(encodeServerMessage(message))).toEqual(message);
       }
     }
-    // Ein Byte mehr als in Version 2: env steht vor dem Zustand.
-    expect(encodeServerMessage(welcome).byteLength).toBe(42);
+    // Seit Version 5 steht levelHash (4 Byte) statt env (1 Byte) vor dem Zustand.
+    expect(encodeServerMessage(welcome).byteLength).toBe(45);
+    for (const levelHash of [0, 1, 0xffffffff]) {
+      const message: WelcomeMessage = { ...welcome, levelHash };
+      expect(decodeServerMessage(encodeServerMessage(message))).toEqual(message);
+    }
+    expect(() => encodeServerMessage({ ...welcome, levelHash: -1 })).toThrow(/Kennung/);
+    expect(() => encodeServerMessage({ ...welcome, levelHash: 2 ** 32 })).toThrow(/Kennung/);
   });
 
-  it('kodiert und dekodiert Welcome für jedes Wetter, bei Tag und Nacht', () => {
+  it('kodiert und dekodiert Env für jedes Wetter und jeden Übergang in genau 11 Byte', () => {
+    expect(ServerOp.Env).toBe(0x88);
+    expect(ENV_MESSAGE_BYTES).toBe(11);
+    expect(encodeServerMessage(env).byteLength).toBe(ENV_MESSAGE_BYTES);
+    expect(decodeServerMessage(encodeServerMessage(env))).toEqual(env);
     for (const weather of Object.values(Weather)) {
-      for (const night of [false, true]) {
-        const message: WelcomeMessage = { ...welcome, env: packEnv({ weather, night }) };
-        const decoded = decodeServerMessage(encodeServerMessage(message));
-        expect(decoded).toEqual(message);
-        expect(decoded.type === 'welcome' && unpackEnv(decoded.env)).toEqual({ weather, night });
+      for (const from of Object.values(Weather)) {
+        for (const rampLeft of [0, 1, WEATHER_RAMP_TICKS]) {
+          // Ohne laufenden Übergang ist from gleich weather: kein zweiter Kanal.
+          if (rampLeft === 0 && from !== weather) continue;
+          const message: EnvMessage = { ...env, weather, from, rampLeft, dayPhase: 65535 };
+          expect(decodeServerMessage(encodeServerMessage(message))).toEqual(message);
+        }
       }
     }
   });
@@ -711,8 +795,8 @@ describe('Server-Nachrichten', () => {
     }
   });
 
-  it('kodiert und dekodiert jeden der dreizehn Ereignistypen', () => {
-    expect(Object.values(EventType)).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13]);
+  it('kodiert und dekodiert jeden der fünfzehn Ereignistypen', () => {
+    expect(Object.values(EventType)).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]);
     expect(allEvents.map((event) => event.type)).toEqual(Object.values(EventType));
     for (const event of allEvents) {
       const message = single(event);
@@ -793,7 +877,31 @@ describe('Server-Nachrichten', () => {
         extract: 0,
         exX: 0,
         exZ: 0,
+        seenModel: 0,
+        seenPaint: 0,
       },
+      {
+        type: EventType.Incident,
+        state: IncidentState.Changed,
+        crime: CrimeKind.CarTheft,
+        heat: 2,
+        x: 10,
+        z: 10,
+        seenX: 4,
+        seenZ: 4,
+        seenAge: 0,
+        extract: 0,
+        exX: 0,
+        exZ: 0,
+        seenModel: 1,
+        seenPaint: 0,
+      },
+      { type: EventType.Crash, vehicle: HANDLE_MIN, force: 1 },
+      { type: EventType.VehicleDamage, amount: 1, fromYaw: 0, cause: VehicleDamageCause.Shot },
+      { type: EventType.VehicleDamage, amount: 9, fromYaw: 1, cause: VehicleDamageCause.Impact },
+      { type: EventType.VehicleDamage, amount: 9, fromYaw: 1, cause: VehicleDamageCause.Spike },
+      { type: EventType.HitConfirm, zone: HitZone.Body, lethal: false },
+      { type: EventType.HitConfirm, zone: HitZone.Tire, lethal: false },
       { type: EventType.Payout, reason: PayoutReason.Salary, cash: 0, rep: 0, rank: 0, flags: 0 },
       { type: EventType.LootLost, reason: LootLostReason.Knockout, items: 0, value: 0 },
       { type: EventType.Booking, op: BookingOp.Take, code: BookingCode.Booked },
@@ -857,7 +965,7 @@ describe('Server-Nachrichten', () => {
 
   it('kodiert und dekodiert ActionResult für Erfolg und jeden Fehlercode', () => {
     const codes: ActionCode[] = [ACTION_OK, ...Object.values(ActionError)];
-    expect(codes).toEqual([0, 1, 2, 3, 4, 5, 6, 7]);
+    expect(codes).toEqual([0, 1, 2, 3, 4, 5, 6, 7, 8]);
     for (const code of codes) {
       const message = { type: 'actionResult' as const, requestId: 65535, code };
       expect(decodeServerMessage(encodeServerMessage(message))).toEqual(message);
@@ -875,6 +983,7 @@ describe('Server-Nachrichten', () => {
       events,
       { type: 'actionResult', requestId: 9, code: ActionError.Unsupported },
       round,
+      env,
     ];
     for (const message of messages) {
       const bytes = encodeServerMessage(message);
@@ -890,7 +999,7 @@ describe('Server-Nachrichten', () => {
   });
 
   it('lehnt unbekannte Nachrichtentypen ab', () => {
-    expect(() => decodeServerMessage(new Uint8Array([0x88, 0, 0, 0]))).toThrow(
+    expect(() => decodeServerMessage(new Uint8Array([0x89, 0, 0, 0]))).toThrow(
       /Unbekannter Nachrichtentyp/,
     );
     // Client-Opcodes sind vom Server aus ebenfalls ungültig.
@@ -911,17 +1020,25 @@ describe('Server-Nachrichten', () => {
       for (const value of [2, 255]) rejects(welcome, (v) => v.setUint8(15, value), /resumed/);
     });
 
-    it('Welcome: unbekanntes Wetter und reservierte Bits in env', () => {
-      for (const env of [3, 7, 8, 0x10, 0x80, 0xff]) {
-        rejects(welcome, (v) => v.setUint8(16, env), /Umgebung/);
-        expect(() => encodeServerMessage({ ...welcome, env })).toThrow(/Umgebung/);
-      }
+    it('Welcome: unbekannte Zustands-Flags und nicht endliche Zahlen', () => {
+      rejects(welcome, (v) => v.setUint8(44, 4), /Zustands-Flags/);
+      rejects(welcome, (v) => v.setFloat32(20, Number.NaN, true), /Fließkommazahl/);
+      rejects(welcome, (v) => v.setFloat32(40, Number.POSITIVE_INFINITY, true), /Fließkommazahl/);
     });
 
-    it('Welcome: unbekannte Zustands-Flags und nicht endliche Zahlen', () => {
-      rejects(welcome, (v) => v.setUint8(41, 4), /Zustands-Flags/);
-      rejects(welcome, (v) => v.setFloat32(17, Number.NaN, true), /Fließkommazahl/);
-      rejects(welcome, (v) => v.setFloat32(37, Number.POSITIVE_INFINITY, true), /Fließkommazahl/);
+    it('Env: unbekanntes Wetter, Übergang über 900 Ticks, Übergang ohne Ziel', () => {
+      for (const weather of [3, 4, 255]) {
+        rejects(env, (v) => v.setUint8(7, weather), /Wetter/);
+        rejects(env, (v) => v.setUint8(8, weather), /Wetter/);
+      }
+      for (const rampLeft of [WEATHER_RAMP_TICKS + 1, 0xffff]) {
+        rejects(env, (v) => v.setUint16(9, rampLeft, true), /Übergang/);
+        expect(() => encodeServerMessage({ ...env, rampLeft })).toThrow(/Übergang/);
+      }
+      // Fertiger Übergang, aber from weicht ab: Der Client würde zwei Wetter mischen.
+      rejects(env, (v) => v.setUint16(9, 0, true), /Übergang/);
+      expect(() => encodeServerMessage({ ...env, dayPhase: 65536 })).toThrow(ProtocolError);
+      expect(() => encodeServerMessage({ ...env, tick: -1 })).toThrow(ProtocolError);
     });
 
     it('PlayerInfo: kaputtes UTF-8, zu langer Name', () => {
@@ -939,7 +1056,7 @@ describe('Server-Nachrichten', () => {
     });
 
     it('Events: unbekannter Ereignistyp', () => {
-      for (const type of [0, 14, 255]) {
+      for (const type of [0, 16, 255]) {
         rejects(single(allEvents[3]!), (v) => v.setUint8(EVENT_AT, type), /Ereignistyp/);
       }
     });
@@ -957,7 +1074,7 @@ describe('Server-Nachrichten', () => {
     });
 
     it('Shot: unbekannte Einschlag-Art', () => {
-      for (const impact of [3, 255]) {
+      for (const impact of [4, 255]) {
         rejects(single(allEvents[0]!), (v) => v.setUint8(EVENT_AT + 28, impact), /Einschlag/);
       }
     });
@@ -978,8 +1095,19 @@ describe('Server-Nachrichten', () => {
     });
 
     it('HitConfirm: unbekannte Trefferzone', () => {
-      for (const zone of [0, 4, 255]) {
+      for (const zone of [0, 6, 255]) {
         rejects(single(allEvents[1]!), (v) => v.setUint8(EVENT_AT + 1, zone), /Trefferzone/);
+      }
+    });
+
+    it('HitConfirm: ein Treffer an Karosserie oder Reifen ist nie tödlich', () => {
+      // Sonst verriete die Bestätigung, ob ein Insasse fiel, obwohl nur das Blech getroffen wurde.
+      for (const zone of [HitZone.Body, HitZone.Tire]) {
+        const hit = single({ type: EventType.HitConfirm, zone, lethal: false });
+        rejects(hit, (v) => v.setUint8(EVENT_AT + 2, 1), /Tödlicher Treffer/);
+        expect(() =>
+          encodeServerMessage(single({ type: EventType.HitConfirm, zone, lethal: true })),
+        ).toThrow(/Tödlicher Treffer/);
       }
     });
 
@@ -997,7 +1125,7 @@ describe('Server-Nachrichten', () => {
 
     it('Sound: unbekannte Art, Sektor ab 16, Entfernung und Lautstärke außerhalb von 1 bis 3', () => {
       const sound = single(allEvents[6]!);
-      for (const kind of [0, 8, 255]) rejects(sound, (v) => v.setUint8(EVENT_AT + 1, kind), /Art/);
+      for (const kind of [0, 12, 255]) rejects(sound, (v) => v.setUint8(EVENT_AT + 1, kind), /Art/);
       for (const sector of [16, 17, 255]) {
         rejects(sound, (v) => v.setUint8(EVENT_AT + 2, sector), /Sektor/);
       }
@@ -1060,8 +1188,29 @@ describe('Server-Nachrichten', () => {
       rejects(incident, (v) => v.setUint8(EVENT_AT + 13, 0), /ohne Punkt/);
     });
 
-    it('Incident nennt nie Zahl oder Position der Täter: genau 17 Byte nach dem Typ', () => {
-      expect(encodeServerMessage(single(allEvents[9]!)).byteLength).toBe(EVENT_AT + 18);
+    it('Incident: Fahrzeug-Modell über 7, Lack über 15, Fahrzeug ohne Sichtung, Lack ohne Fahrzeug', () => {
+      const incident = single(allEvents[9]!);
+      for (const model of [VEHICLE_MODEL_MAX + 1, 255]) {
+        rejects(incident, (v) => v.setUint8(EVENT_AT + 18, model), /Fahrzeug-Modell/);
+      }
+      for (const paint of [16, 255]) {
+        rejects(incident, (v) => v.setUint8(EVENT_AT + 19, paint), /Lack/);
+      }
+      // Ohne Sichtung gibt es kein Fahrzeug: sonst wüsste die Polizei mehr, als sie sah.
+      rejects(
+        incident,
+        (v) => {
+          v.setUint8(EVENT_AT + 12, SEEN_AGE_NONE);
+          v.setInt16(EVENT_AT + 8, 0, true);
+          v.setInt16(EVENT_AT + 10, 0, true);
+        },
+        /ohne Sichtung/,
+      );
+      rejects(incident, (v) => v.setUint8(EVENT_AT + 18, 0), /Lack ohne Fahrzeug/);
+    });
+
+    it('Incident nennt nie Zahl oder Position der Täter: genau 19 Byte nach dem Typ', () => {
+      expect(encodeServerMessage(single(allEvents[9]!)).byteLength).toBe(EVENT_AT + 20);
       expect(Object.keys(allEvents[9]!).sort()).toEqual([
         'crime',
         'exX',
@@ -1069,6 +1218,8 @@ describe('Server-Nachrichten', () => {
         'extract',
         'heat',
         'seenAge',
+        'seenModel',
+        'seenPaint',
         'seenX',
         'seenZ',
         'state',
@@ -1087,17 +1238,34 @@ describe('Server-Nachrichten', () => {
         rejects(payout, (v) => v.setUint8(EVENT_AT + 10, flags), /Flags einer Zahlung/);
       }
       const lost = single(allEvents[11]!);
-      for (const reason of [0, 6, 255]) {
+      for (const reason of [0, 8, 255]) {
         rejects(lost, (v) => v.setUint8(EVENT_AT + 1, reason), /Grund/);
       }
       for (const items of [13, 255])
         rejects(lost, (v) => v.setUint8(EVENT_AT + 2, items), /Stücke/);
       const booking = single(allEvents[12]!);
-      for (const op of [0, 5, 255])
+      for (const op of [0, 6, 255])
         rejects(booking, (v) => v.setUint8(EVENT_AT + 1, op), /Buchung/);
       for (const code of [3, 255]) {
         rejects(booking, (v) => v.setUint8(EVENT_AT + 2, code), /Stand einer Buchung/);
       }
+    });
+
+    it('Crash und VehicleDamage: Fahrzeug kein Handle, Wucht außerhalb, Betrag 0, unbekannte Ursache', () => {
+      const crash = single(allEvents[13]!);
+      for (const id of [0, 1, 15, 255, HANDLE_MAX + 1, 0xffff]) {
+        rejects(crash, (v) => v.setUint16(EVENT_AT + 1, id, true), /Fahrzeug/);
+      }
+      for (const force of [0, CRASH_FORCE_MAX + 1, 255]) {
+        rejects(crash, (v) => v.setUint8(EVENT_AT + 3, force), /Aufpralls/);
+      }
+      const damage = single(allEvents[14]!);
+      rejects(damage, (v) => v.setUint8(EVENT_AT + 1, 0), /Schaden/);
+      for (const cause of [0, 5, 255]) {
+        rejects(damage, (v) => v.setUint8(EVENT_AT + 4, cause), /Schadensursache/);
+      }
+      expect(eventSize(allEvents[13]!)).toBe(4);
+      expect(eventSize(allEvents[14]!)).toBe(5);
     });
 
     it('Round: unbekannte Phase, joinOpen weder 0 noch 1', () => {
@@ -1149,6 +1317,7 @@ describe('Server-Nachrichten', () => {
       ...allEvents.map((event) => encodeServerMessage(single(event))),
       encodeServerMessage({ type: 'actionResult', requestId: 9, code: ActionError.TooEarly }),
       encodeServerMessage(round),
+      encodeServerMessage(env),
     ];
     // Ohne den Snapshot: Der hat sein eigenes Fuzzing in snapshot.test.ts.
     const opcodes = Object.values(ServerOp).filter((op) => op !== ServerOp.Snapshot);
@@ -1190,16 +1359,30 @@ describe('Hilfsfunktionen', () => {
     expect([0xf000, 0xf400, 0xf800, 0xfc00].every(isObjectId)).toBe(true);
     // Form eines Ziels: nichts, Entitäten und Objekte, mit denen man etwas tun kann. Kameras,
     // der Hubschrauber und alles Reservierte sind ein Fehler.
+    // Seit Protokoll 5: Garagen ab 0xFC10 und Nagelgurte ab 0xFD00.
+    expect(GARAGE_ID_BASE).toBe(0xfc10);
+    expect(SPIKE_ID_BASE).toBe(0xfd00);
+    expect(isGarageId(0xfc10) && isGarageId(0xfc7f) && !isGarageId(0xfc80)).toBe(true);
+    expect(isSpikeId(0xfd00) && isSpikeId(0xfdff) && !isSpikeId(0xfe00)).toBe(true);
+    expect([0xfc10, 0xfd00].every(isObjectId)).toBe(true);
     for (let id = 0; id <= 0xffff; id++) {
-      const expected = (id <= 15 || id >= 256) && id < CAMERA_ID_BASE ? true : isBagId(id);
+      const expected =
+        ((id <= 15 || id >= 256) && id < CAMERA_ID_BASE) ||
+        isBagId(id) ||
+        isGarageId(id) ||
+        isSpikeId(id);
       expect(isTargetId(id), String(id)).toBe(expected);
     }
     expect(isTargetId(-1) || isTargetId(0x10000) || isTargetId(1.5)).toBe(false);
-    // Verschwinden können nur Entitäten, Taschen und der Hubschrauber.
-    expect([1, HANDLE_MIN, BAG_ID_BASE, HELICOPTER_ID].every(isRemovableId)).toBe(true);
-    expect([0, DOOR_ID_BASE, CONTAINER_ID_BASE, 0xf000, 0xf400, 0xfc01].some(isRemovableId)).toBe(
-      false,
+    // Verschwinden können nur Entitäten, Taschen, der Hubschrauber und seit M5 Nagelgurte.
+    expect([1, HANDLE_MIN, BAG_ID_BASE, HELICOPTER_ID, SPIKE_ID_BASE].every(isRemovableId)).toBe(
+      true,
     );
+    expect(
+      [0, DOOR_ID_BASE, CONTAINER_ID_BASE, 0xf000, 0xf400, 0xfc01, GARAGE_ID_BASE].some(
+        isRemovableId,
+      ),
+    ).toBe(false);
   });
 
   it('rechnet Positionen in 1/64 m um und begrenzt sie auf 3 Byte', () => {
@@ -1328,6 +1511,13 @@ describe('Hilfsfunktionen', () => {
       expect(isValidEnv(value), String(value)).toBe([0, 1, 2, 4, 5, 6].includes(value));
     }
     expect(() => packEnv({ weather: 3 as Weather, night: false })).toThrow(RangeError);
+    // Seit Protokoll 5 steht das Byte nicht mehr im Welcome, aber im VisFrame und im Client
+    // (client.env): Hin und zurück bleibt es gleich.
+    for (const weather of [Weather.Clear, Weather.Rain, Weather.Fog]) {
+      for (const night of [false, true]) {
+        expect(unpackEnv(packEnv({ weather, night }))).toEqual({ weather, night });
+      }
+    }
   });
 
   it('rechnet die Restzeit einer Aktivität in Zehntelsekunden um, aufgerundet', () => {

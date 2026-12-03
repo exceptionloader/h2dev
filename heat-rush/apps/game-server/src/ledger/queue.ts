@@ -486,7 +486,7 @@ export class ClientLedgerQueue implements ShardLedgerQueue {
 function fakeResult(op: ShardOp, opSeq: number): ShardResult {
   switch (op.kind) {
     case 'enter':
-      return { kind: 'enter', accountId: opSeq, prybar: false, charges: 0 };
+      return { kind: 'enter', accountId: opSeq, prybar: false, charges: 0, vehicles: [] };
     case 'openCrime':
       return { kind: 'openCrime', crimeEventId: opSeq, factorPct: 100, charges: 0 };
     case 'mintLoot':

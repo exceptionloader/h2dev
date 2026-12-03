@@ -28,6 +28,11 @@ export interface VisibilityOptions {
   sim: SimWorld;
   pvs: Pvs;
   limits: Limits;
+  /**
+   * Seit M5: Verzeichnis der Kacheln (ShardOptions/Config tilesDir). Der Worker lädt sie wie der
+   * Haupt-Thread, sonst stünde in seiner Welt bei einem gekachelten Level keine Wand.
+   */
+  tilesDir?: string | null;
 }
 
 /**
@@ -43,6 +48,7 @@ export function createVisibility(options: VisibilityOptions): VisibilityBackend 
   if (options.mode === 'worker') {
     return new WorkerVisibility({
       level: options.sim.level,
+      tilesDir: options.tilesDir ?? null,
       pvs: options.pvs,
       limits: options.limits,
     });

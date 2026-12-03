@@ -1903,3 +1903,138 @@ body.touch .loop-incident {
 .menu.in-city .menu-shop {
   opacity: 0.75;
 }
+
+/* ---- M5: Stadt, Fahren, Karte -------------------------------------------------------------- */
+
+/* Ausgeblendete Touch-Knöpfe (im Fahrzeug ohne Wirkung, Polizei-Knöpfe nur wenn möglich). */
+.touch-button[hidden] {
+  display: none;
+}
+
+.touch-siren,
+.touch-spike {
+  right: calc(var(--safe-right) + var(--u) * 1.6);
+  bottom: calc(var(--safe-bottom) + var(--u) * 2.55);
+}
+
+.touch-roadblock {
+  right: calc(var(--safe-right) + var(--u) * 0.45);
+  bottom: calc(var(--safe-bottom) + var(--u) * 2.8);
+}
+
+.city-hud {
+  position: fixed;
+  top: calc(var(--safe-top) + 0.6rem);
+  left: calc(var(--safe-left) + 1rem);
+  display: flex;
+  flex-direction: column;
+  gap: 0.4rem;
+  pointer-events: none;
+  color: #fff;
+  font-size: 0.9rem;
+  text-shadow: 0 1px 2px rgb(0 0 0 / 80%);
+}
+
+.city-hud[hidden],
+.city-hud > [hidden] {
+  display: none;
+}
+
+.city-sky,
+.city-notice,
+.city-drive,
+.city-police {
+  display: flex;
+  flex-direction: column;
+  gap: 0.15rem;
+  padding: 0.35rem 0.6rem;
+  border-radius: 4px;
+  background: rgb(10 14 20 / 55%);
+}
+
+.city-sky {
+  flex-direction: row;
+  gap: 0.6rem;
+}
+
+/* Fahranzeige unten links, über dem Stick-Bereich frei. */
+.city-drive {
+  position: fixed;
+  left: calc(var(--safe-left) + 1rem);
+  bottom: calc(var(--safe-bottom) + 1rem);
+  font-size: 1rem;
+}
+
+body.touch .city-drive {
+  bottom: auto;
+  top: calc(var(--safe-top) + 3.4rem);
+}
+
+.city-line {
+  display: flex;
+  align-items: center;
+  gap: 0.35rem;
+  white-space: nowrap;
+}
+
+.city-line .icon {
+  width: 1.1em;
+  height: 1.1em;
+  flex: none;
+}
+
+/* Warnung und Gefahr: Farbe ist nur das zweite Merkmal, das erste ist Symbol und Text. */
+.city-line.warn {
+  color: #ffd166;
+}
+
+.city-line.bad {
+  color: #ff7b6b;
+  font-weight: 700;
+}
+
+.city-line kbd {
+  min-width: 1.4em;
+  padding: 0 0.3em;
+  border: 1px solid rgb(255 255 255 / 60%);
+  border-radius: 3px;
+  font: inherit;
+  font-size: 0.8em;
+  text-align: center;
+}
+
+.city-map {
+  position: fixed;
+  inset: calc(var(--safe-top) + 1rem) calc(var(--safe-right) + 1rem) calc(var(--safe-bottom) + 1rem)
+    calc(var(--safe-left) + 1rem);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 0.5rem;
+  pointer-events: none;
+  background: rgb(5 8 12 / 70%);
+  color: #fff;
+}
+
+.city-map[hidden] {
+  display: none;
+}
+
+.city-map h2 {
+  margin: 0;
+  font-size: 1.2rem;
+}
+
+.city-map canvas {
+  width: min(80vh, 90vw);
+  height: min(80vh, 90vw);
+  border: 1px solid rgb(255 255 255 / 30%);
+  image-rendering: auto;
+}
+
+.settings-perf {
+  margin: 0.3rem 0;
+  font-variant-numeric: tabular-nums;
+  white-space: pre-line;
+}

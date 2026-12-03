@@ -20,6 +20,7 @@ import { afterEach, describe, expect, it } from 'vitest';
 import {
   JAIL_TICKS,
   MAX_HEALTH,
+  serverLevelFor,
   type LifecycleSystem,
   type Player,
   type HeatSystem,
@@ -31,6 +32,7 @@ import {
   CUFF_RANGE,
   CUFFED_TICKS,
   SURRENDER_HOLD_TICKS,
+  type JailCellDef,
 } from '../src/systems/arrest';
 import { createHarness, type FakeConnection, type Harness, type HarnessOptions } from './helpers';
 
@@ -756,6 +758,56 @@ describe('Handschellen (Prompt Kapitel 6 und 8.5)', () => {
 // ---------------------------------------------------------------------------
 
 describe('Zelle', () => {
+  it('setzt Verhaftete der Reihe nach in die Zellen des Levels, nicht an einen Spawn der Polizei (M5 4.10)', async () => {
+    const cells: JailCellDef[] = [
+      { position: [-20, 0.05, 20], yaw: 16384 },
+      { position: [-24, 0.05, 20], yaw: 49152 },
+    ];
+    await setup({
+      content: { ...serverLevelFor(GRAYBOX_LEVEL.id, GRAYBOX_LEVEL.killY), jailCells: cells },
+    });
+    const cop = join('cop', 'police');
+    place(cop, -30, -28.5);
+    const jailed: Actor[] = [];
+    for (const uid of ['r1', 'r2', 'r3']) {
+      // Jeder Räuber kommt erst, wenn der vorige in der Zelle sitzt: Die Zelle ist nicht Teil der
+      // Welt, an der Stelle der Festnahme steht dann niemand mehr.
+      const robber = join(uid, 'crew');
+      place(robber, -30, -30);
+      wanted.setHeat(robber.player, 1);
+      run(5, [robber, IDLE], [cop, IDLE]);
+      expect(life.stun(robber.player, 600)).toBe(true);
+      run(CUFF_HOLD_TICKS, [robber, IDLE], [cop, cuff(cop, robber)]);
+      expect(statusOf(robber)).toBe(PlayerStatus.Cuffed);
+      run(CUFFED_TICKS, [robber, IDLE], [cop, IDLE]);
+      expect(statusOf(robber)).toBe(PlayerStatus.Jailed);
+      jailed.push(robber);
+    }
+    // Zwei Zellen, drei Verhaftete: Der dritte teilt sich erst die erste, als alle belegt sind.
+    jailed.forEach((robber, n) => {
+      const cell = cells[n % cells.length]!;
+      // Der Zustand einer Figur ist float32 (wie auf der Leitung).
+      expect(robber.player.state).toMatchObject({
+        x: Math.fround(cell.position[0]),
+        y: Math.fround(cell.position[1]),
+        z: Math.fround(cell.position[2]),
+        vx: 0,
+        vy: 0,
+        vz: 0,
+      });
+      expect(robber.player.yaw).toBe(cell.yaw);
+      expect(robber.player.detached).toBe(true);
+      expect(isNearSpawnOf(robber, 'police')).toBe(false);
+    });
+    // Die Strafe läuft ab wie an einem Spawn der Polizei: danach Respawn bei der Crew.
+    run(JAIL_TICKS[ArrestKind.Taser], [cop, IDLE], ...jailed.map((r) => [r, IDLE] as const));
+    for (const robber of jailed) {
+      expect(statusOf(robber)).toBe(PlayerStatus.Alive);
+      expect(robber.player.detached).toBe(false);
+      expect(isNearSpawnOf(robber, 'crew')).toBe(true);
+    }
+  });
+
   it('sitzt eine nach Rauswurf wiederhergestellte Zellenstrafe in der Zelle ab', async () => {
     await setup();
     const robber = join('robber', 'crew');

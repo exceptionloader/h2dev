@@ -14,6 +14,7 @@ import {
   Activity,
   BAG_STATE_REACHABLE,
   Button,
+  GarageType,
   HidePhase,
   ObjectKind,
   ObjectState,
@@ -26,16 +27,21 @@ import {
   isCrimeTargetId,
   isDoorId,
   isHideSpotId,
+  isGarageId,
   isPoliceOutfit,
+  isSpikeId,
   unpackLook,
+  unpackVehicleLook,
   type ObjectRecord,
   type SelfState,
 } from '@heatrush/protocol';
-import { INTERACT, type Vec3 } from '@heatrush/sim';
+import { INTERACT, STREET_ACT, VEHICLE_ACT, type Vec3 } from '@heatrush/sim';
 import { msg, type Message } from './i18n';
 import type { IconName } from './icons';
 import { bagHint, crimeTargetHint, recordPoint, type GearKnowledge } from './loop-model';
+import { looksLikePedestrian } from './npc-model';
 import type { ObjectTarget, Target, TargetKind } from './targeting';
+import { vehicleHint } from './vehicle-model';
 
 /*
  * Alles hier ist Anzeige und Zielwahl. Ob eine Interaktion beginnt, läuft und endet, entscheidet
@@ -69,6 +75,8 @@ export function targetKindOf(id: number): TargetKind | null {
   if (isContainerId(id)) return 'container';
   if (isCrimeTargetId(id)) return 'crimeTarget';
   if (isBagId(id)) return 'bag';
+  if (isGarageId(id)) return 'garage';
+  if (isSpikeId(id)) return 'spike';
   return id > 0 ? 'player' : null;
 }
 
@@ -142,6 +150,12 @@ export class LevelObjects {
         return (record.state & BAG_STATE_REACHABLE) !== 0
           ? { id: record.id, kind: 'bag', point: recordPoint(record) }
           : undefined;
+      case ObjectKind.Garage:
+        // Seit M5: Tor einer Garage (Fahrzeug rufen). Welche Seite sie nutzen darf, prüft der Server.
+        return { id: record.id, kind: 'garage', point: garagePoint(record) };
+      case ObjectKind.SpikeStrip:
+        // Nagelgurt: Einsammeln geht nur mit dem eigenen, das weiß allein der Server.
+        return { id: record.id, kind: 'spike', point: recordPoint(record) };
       default:
         // Kameras und der Hubschrauber sind nie ein Ziel.
         return undefined;
@@ -207,6 +221,28 @@ export function cuffableFigures(
   );
 }
 
+/**
+ * Seit M5: Passanten, denen die Crew in die Tasche greifen kann. Nur nach dem, was jeder sieht
+ * (Stufe, Aussehen, Flucht). Ob es klappt und wer es bemerkt, entscheidet der Server.
+ */
+export function pickpocketFigures(
+  side: Side | null,
+  self: Readonly<SelfState> | null,
+  remotes: readonly RemoteEntity[],
+): RemoteEntity[] {
+  if (side !== 'crew' || !self || self.status !== PlayerStatus.Alive) return [];
+  if (self.seat.vehicle !== 0) return [];
+  return remotes.filter(
+    (entity) => looksLikePedestrian(entity) && entity.activity !== Activity.Flee,
+  );
+}
+
+/** Zielpunkt einer Garage: Mitte des Tors auf Hüfthöhe (Garagen stehen fest). */
+function garagePoint(record: { x: number; y: number; z: number }): Vec3 {
+  const point = recordPoint(record);
+  return { x: point.x, y: point.y + 1, z: point.z };
+}
+
 export interface InteractHint {
   /** Was die Taste hier tut. */
   readonly action: Message;
@@ -231,6 +267,8 @@ export interface HintContext {
   /** Seit M4: eigene Seite und Ausrüstung, für Delikt-Ziele und Taschen. */
   readonly side?: Side | null;
   readonly gear?: GearKnowledge;
+  /** Seit M5: Aussehen der Fahrzeuge im Blick nach Handle (VehicleLook). */
+  readonly vehicleLooks?: ReadonlyMap<number, number>;
 }
 
 /** Name eines Fremden: das, was man ihm ansieht (seine Kleidung). */
@@ -287,10 +325,42 @@ export function describeTarget(target: Target, context: HintContext): InteractHi
     case 'player': {
       const entity = context.remotes.find((candidate) => candidate.id === target.id);
       if (!entity) return null;
+      // Seit M5: Die Crew greift Passanten in die Tasche, die Polizei legt Handschellen an.
+      if (context.side === 'crew' && looksLikePedestrian(entity)) {
+        return {
+          action: msg('interact.hintPickpocket'),
+          name: outfitName(entity.look),
+          icon: 'pickpocket',
+        };
+      }
       return {
         action: msg('interact.hintCuff'),
         name: context.nameOf(target.id) ?? outfitName(entity.look),
         icon: 'cuff',
+      };
+    }
+    case 'garage': {
+      const record = context.records.get(target.id);
+      if (record?.kind !== ObjectKind.Garage) return null;
+      return {
+        action: msg('interact.hintGarage'),
+        name: msg(record.garageType === GarageType.Police ? 'garage.police' : 'garage.crew'),
+        icon: 'garage',
+      };
+    }
+    case 'spike': {
+      const record = context.records.get(target.id);
+      if (record?.kind !== ObjectKind.SpikeStrip || context.side !== 'police') return null;
+      return { action: msg('interact.hintSpike'), name: msg('police.spikeCollect'), icon: 'spike' };
+    }
+    case 'vehicle': {
+      const look = context.vehicleLooks?.get(target.id);
+      if (look === undefined) return null;
+      const hint = vehicleHint(look);
+      return {
+        action: msg(hint === 'vehicle.hintEnter' ? 'interact.hintEnter' : 'interact.hintHotwire'),
+        name: msg(unpackVehicleLook(look).mine ? 'vehicle.yours' : 'vehicle.stolen'),
+        icon: 'car',
       };
     }
   }
@@ -305,6 +375,12 @@ export function activityTicks(
   switch (activity) {
     case Activity.Cuff:
       return CUFF_TICKS;
+    case Activity.Hotwire:
+      return VEHICLE_ACT.hotwireTicks;
+    case Activity.Pickpocket:
+      return STREET_ACT.pickpocketTicks;
+    case Activity.SpikeStrip:
+      return STREET_ACT.spikeLayTicks;
     case Activity.LeaveHide:
       return INTERACT.hideLeaveTicks;
     case Activity.Open: {

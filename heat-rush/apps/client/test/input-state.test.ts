@@ -332,3 +332,51 @@ describe('Blickrichtung', () => {
     expect(state.pitch).toBe(START_PITCH);
   });
 });
+
+describe('Im Fahrzeug (M5)', () => {
+  it('macht aus der Sprungtaste die Handbremse und lässt Sprung und Sprint weg', () => {
+    const state = new InputState();
+    state.seated = true;
+    state.setHeld('jump', true);
+    state.setHeld('sprint', true);
+    state.setHeld('moveForward', true);
+    state.setHeld('moveRight', true);
+    const sample = state.sample(0);
+    expect(sample.buttons).toBe(Button.Handbrake);
+    // Gas und Lenkung sind dieselben Achsen wie zu Fuß, nur ohne Schleich-Grenze.
+    expect(sample.moveZ).toBe(MOVE_AXIS_MAX);
+    expect(sample.moveX).toBe(MOVE_AXIS_MAX);
+  });
+
+  it('schleicht im Fahrzeug nicht: Gas bleibt voll', () => {
+    const state = new InputState();
+    state.seated = true;
+    state.setHeld('sneak', true);
+    state.setHeld('moveForward', true);
+    expect(state.sample(0).moveZ).toBe(MOVE_AXIS_MAX);
+  });
+
+  it('schickt "interagieren" ohne Ziel zum Aussteigen, aber nur mit neuem Druck', () => {
+    const state = new InputState();
+    state.seated = true;
+    state.setHeld('interact', true);
+    expect(state.sample(0)).toMatchObject({ buttons: Button.Interact, target: 0 });
+    state.setHeld('interact', false);
+    expect(state.sample(0).buttons).toBe(0);
+  });
+
+  it('zu Fuß bleibt die Handbremse aus und das Bit nie gesetzt', () => {
+    const state = new InputState();
+    state.setHeld('jump', true);
+    expect(state.sample(0).buttons).toBe(Button.Jump);
+    expect(state.sample(0).buttons & Button.Handbrake).toBe(0);
+    expect(Button.Handbrake & BUTTON_MASK).toBe(Button.Handbrake);
+  });
+
+  it('vergisst den Sitz beim Zurücksetzen (neue Verbindung)', () => {
+    const state = new InputState();
+    state.seated = true;
+    state.reset(0);
+    expect(state.seated).toBe(false);
+  });
+});

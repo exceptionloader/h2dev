@@ -182,6 +182,9 @@ export class ObjectsSystem implements ObjectsApi {
         return this.world.sim.isOccluderActive(id) ? ObjectState.Closed : ObjectState.Open;
       case 'container':
         return this.contents.has(id) ? ObjectState.Open : ObjectState.Closed;
+      // Seit M5: Garagen haben keinen Zustand auf der Leitung (ObjectRecord 8, state 0).
+      case 'garage':
+        return ObjectState.Closed;
       default:
         // Verstecke haben keinen Zustand, den jemand abfragen dürfte.
         return undefined;

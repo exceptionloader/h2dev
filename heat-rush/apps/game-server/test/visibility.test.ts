@@ -16,6 +16,7 @@ import {
   OpenPvs,
   VIEWPOINTS,
   VIS_SLOTS,
+  VEHICLE_SLOT_BASE,
   Viewpoint,
   VisBit,
   VisFlag,
@@ -733,6 +734,14 @@ describe('Budget und Rückfallregel (Prompt 8.2 Punkte 4 und 5)', () => {
     const waiting = backend.stats();
     expect(waiting.budgetExceeded).toBe(7 * 2);
     expect(waiting.fallbacks).toBe(0);
+    // budgetExceeded zählt Paare pro Durchlauf: 7 Durchläufe rissen das Budget, mit je 2 Paaren.
+    // Die Durchläufe in Tick 1 und 2 (Betrachter nicht an der Reihe) zählen nicht.
+    expect(backend.passCounters()).toMatchObject({
+      passes: 10,
+      deferredPairs: 14,
+      overBudget: 7,
+      aborted: 0,
+    });
 
     // Tick 10: Rückfallregel. Das Ziel in 34 m gilt als sichtbar, das in 101 m nicht.
     backend.submit(frameOf(tick, figures(tick)));
@@ -751,6 +760,8 @@ describe('Budget und Rückfallregel (Prompt 8.2 Punkte 4 und 5)', () => {
     const recovered = backend.stats();
     expect(recovered.fallbacks).toBe(0);
     expect(recovered.budgetExceeded).toBe(0);
+    // Tick 10 riss das Budget noch, der Durchlauf danach nicht mehr.
+    expect(backend.passCounters()).toMatchObject({ passes: 12, deferredPairs: 16, overBudget: 8 });
   });
 
   it('gibt einem neuen Paar ohne Ergebnis 9 Ticks Frist und nie echten Sichtkontakt aus der Rückfallregel', () => {
@@ -873,6 +884,13 @@ describe('Budget und Rückfallregel (Prompt 8.2 Punkte 4 und 5)', () => {
     // Die nächsten zuerst, der Rest bleibt offen und wird gezählt.
     expect(seen).toEqual([1, 2]);
     expect(backend.stats().budgetExceeded).toBe(6);
+    // Ein Durchlauf, an der Abbruchzeit beendet, mit sechs verschobenen Paaren.
+    expect(backend.passCounters()).toMatchObject({
+      passes: 1,
+      deferredPairs: 6,
+      overBudget: 1,
+      aborted: 1,
+    });
   });
 });
 
@@ -891,7 +909,9 @@ describe('Fehler heißen "sichtbar" (Prompt 8.4 Regel 2)', () => {
     }
   });
 
-  it('übersteht Frames mit beliebigem Inhalt', () => {
+  // Allein braucht der Fall rund 17 s (200 Frames mit 384 Slots), neben anderen Testdateien mehr
+  // als die üblichen 20 s. Die Frist ist kein Budget: Geprüft wird nur, dass nichts abstürzt.
+  it('übersteht Frames mit beliebigem Inhalt', { timeout: 60_000 }, () => {
     const backend = inline();
     let seed = 0x1234567;
     const next = (): number => {
@@ -1000,5 +1020,89 @@ describe('Im Shard (createHarness ohne Drehbuch)', () => {
     expect(anna.lastSnapshot()?.entities.length).toBe(1);
     expect(cop.lastSnapshot()?.entities.length).toBe(0);
     expect(interest.hasLos(h.playerOf(cop), h.playerOf(anna))).toBe(false);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Seit M5: Blickpunkte im Fahrzeug (docs/design/M5.md 4.9)
+// ---------------------------------------------------------------------------
+
+describe('Blickpunkte im Fahrzeug (docs/design/M5.md 4.9)', () => {
+  const CAR_SLOT = VEHICLE_SLOT_BASE;
+
+  /** Setzt ein Fahrzeug in CAR_SLOT und den Betrachter in Slot 0 hinein. */
+  function seated(
+    tick: number,
+    car: { x: number; z: number; heading: number; speed: number },
+    viewer: Partial<Figure> = {},
+    // Ohne Ziel rechnet die Berechnung keine Blickpunkte: ein Ziel im geschlossenen Raum.
+    others: readonly Figure[] = [{ slot: 1, x: INSIDE.x, z: INSIDE.z, flags: VisFlag.Target }],
+  ): VisFrame {
+    const frame = frameOf(tick, [{ slot: 0, x: car.x, z: car.z, y: 0.6, ...viewer }, ...others]);
+    frame.flags[0] = VisFlag.Target | VisFlag.Viewer | VisFlag.Vehicle;
+    frame.vehicleSlot[0] = CAR_SLOT;
+    frame.count = Math.max(frame.count, CAR_SLOT + 1);
+    frame.flags[CAR_SLOT] = VisFlag.Target | VisFlag.Vehicle;
+    frame.x[CAR_SLOT] = car.x;
+    frame.y[CAR_SLOT] = 0;
+    frame.z[CAR_SLOT] = car.z;
+    // Drehung um +Y: Fahrtrichtung (sin h, 0, cos h).
+    frame.qx[CAR_SLOT] = 0;
+    frame.qy[CAR_SLOT] = Math.sin(car.heading / 2);
+    frame.qz[CAR_SLOT] = 0;
+    frame.qw[CAR_SLOT] = Math.cos(car.heading / 2);
+    frame.model[CAR_SLOT] = 1;
+    frame.speed[CAR_SLOT] = car.speed;
+    frame.viewRange[CAR_SLOT] = 250;
+    return frame;
+  }
+
+  const AROUND = 6;
+
+  it('der Vorhalt wächst nie über 16 m, was auch immer Tempo und Umlaufzeit sagen', () => {
+    for (const [speed, reach] of [
+      [90, 2.8],
+      [90, 1000],
+      [Infinity, Infinity],
+      [NaN, NaN],
+      [-90, 1000],
+    ] as const) {
+      const backend = inline({}, EXACT);
+      backend.submit(seated(0, { x: 0, z: 100, heading: 0, speed }, { reach }));
+      for (const index of [Viewpoint.North, Viewpoint.East, Viewpoint.South, Viewpoint.West]) {
+        const point = viewpoint(backend, 0, index);
+        expect(Math.hypot(point.x, point.z - 100)).toBeLessThanOrEqual(16 + AROUND + 1e-6);
+      }
+    }
+  });
+
+  it('der Vorhalt geht nie durch eine Wand: Wer auf den Raum zufährt, sieht nicht hinein', () => {
+    const backend = inline({}, EXACT);
+    // 5 m nördlich der Mitte des geschlossenen Raums, mit 30 m/s nach Süden auf ihn zu.
+    run(backend, 0, 3, []);
+    backend.submit(
+      seated(3, { x: OUTSIDE.x, z: OUTSIDE.z, heading: Math.PI, speed: 30 }, { reach: 2.8 }, [
+        { slot: 1, x: INSIDE.x, z: INSIDE.z, flags: VisFlag.Target },
+      ]),
+    );
+    const northWall = INSIDE.z + 2.2;
+    for (const index of [Viewpoint.North, Viewpoint.East, Viewpoint.South, Viewpoint.West]) {
+      expect(viewpoint(backend, 0, index).z).toBeGreaterThan(northWall);
+    }
+    expect(state(backend, 0, 1) & VisBit.Los).toBe(0);
+  });
+
+  it('der Blick (yaw) verschiebt nur die Kamera b, nicht Kopf, d und die Punkte c', () => {
+    const backend = inline({}, EXACT);
+    const car = { x: 0, z: 100, heading: 0, speed: 10 };
+    backend.submit(seated(0, car, { yaw: 0 }));
+    const before = Array.from({ length: VIEWPOINTS }, (_, i) => viewpoint(backend, 0, i));
+    // Die Punkte werden erst gerechnet, wenn ein Paar sie braucht: einige Durchläufe abwarten.
+    for (let tick = 1; tick <= 12; tick++) backend.submit(seated(tick, car, { yaw: 16384 }));
+    const after = Array.from({ length: VIEWPOINTS }, (_, i) => viewpoint(backend, 0, i));
+    for (let index = 0; index < VIEWPOINTS; index++) {
+      if (index === Viewpoint.Camera) expect(after[index]).not.toEqual(before[index]);
+      else expect(after[index]).toEqual(before[index]);
+    }
   });
 });

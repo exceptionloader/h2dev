@@ -48,6 +48,16 @@ describe('Einstellungen lesen', () => {
     expect(parsed.bindings).toEqual(DEFAULT_BINDINGS);
   });
 
+  it('kennt nur die Grafik-Profile und sonst "auto" (seit M5)', () => {
+    expect(DEFAULT_SETTINGS.quality).toBe('auto');
+    for (const choice of ['auto', 'low', 'medium', 'high'] as const) {
+      expect(sanitizeSettings({ quality: choice }).quality).toBe(choice);
+    }
+    for (const value of ['ultra', 'LOW', 2, null, {}, '__proto__']) {
+      expect(sanitizeSettings({ quality: value }).quality, String(value)).toBe('auto');
+    }
+  });
+
   it('begrenzt die Empfindlichkeit', () => {
     expect(sanitizeSettings({ sensitivity: 99 }).sensitivity).toBeCloseTo(SENSITIVITY_MAX);
     expect(sanitizeSettings({ sensitivity: -5 }).sensitivity).toBeCloseTo(SENSITIVITY_MIN);
@@ -128,5 +138,28 @@ describe('Einstellungen speichern', () => {
     expect(full.get('x')).toBeNull();
     expect(() => full.set('x', 'y')).not.toThrow();
     expect(new SettingsStore(full).current).toEqual(DEFAULT_SETTINGS);
+  });
+});
+
+describe('Lautstärke in den Einstellungen (seit M5)', () => {
+  it('hat getrennte Werte für Musik, Effekte und Stimmen', () => {
+    expect(Object.keys(DEFAULT_SETTINGS.volume).sort()).toEqual(['effects', 'music', 'voices']);
+    const store = new SettingsStore(new MemoryStore());
+    store.update({ volume: { ...store.current.volume, music: 0.2 } });
+    expect(store.current.volume.music).toBe(0.2);
+    expect(store.current.volume.effects).toBe(DEFAULT_SETTINGS.volume.effects);
+  });
+
+  it('ersetzt kaputte gespeicherte Lautstärken einzeln, ohne den Rest zu verwerfen', () => {
+    const parsed = parseSettings(
+      JSON.stringify({ textSize: 2, volume: { music: 0.4, effects: 'laut', voices: 9 } }),
+    );
+    expect(parsed.textSize).toBe(2);
+    expect(parsed.volume).toEqual({
+      music: 0.4,
+      effects: DEFAULT_SETTINGS.volume.effects,
+      voices: 1,
+    });
+    expect(sanitizeSettings({ volume: [1, 2, 3] }).volume).toEqual(DEFAULT_SETTINGS.volume);
   });
 });

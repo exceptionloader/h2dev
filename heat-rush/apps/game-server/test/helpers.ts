@@ -17,6 +17,7 @@ import {
   type ActionResultMessage,
   type Activity,
   type EntityState,
+  type EnvMessage,
   type EventsMessage,
   type InputMessage,
   type KickMessage,
@@ -257,6 +258,16 @@ export class FakeConnection implements Connection {
 
   kick(): KickMessage | undefined {
     return this.sent.find((m): m is KickMessage => m.type === 'kick');
+  }
+
+  /** Seit M5: alle Nachrichten Env in der Reihenfolge des Empfangs (die erste kommt nach Welcome). */
+  envs(): EnvMessage[] {
+    return this.sent.filter((m): m is EnvMessage => m.type === 'env');
+  }
+
+  /** Seit M5: die letzte Nachricht Env. */
+  env(): EnvMessage | undefined {
+    return this.envs().at(-1);
   }
 
   /** Alle Snapshots, jeweils aufgelöst zum Stand des Clients danach. */

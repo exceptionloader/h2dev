@@ -4,7 +4,14 @@ import { randomBytes, randomUUID } from 'node:crypto';
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import { migrate } from '../src/migrate';
 import { createLedgerPool, PgLedger, type LedgerAlarm } from '../src/pg';
-import { ECONOMY, fencePeriod, fencePrice } from '../src/rules';
+import {
+  CRIME_KIND_MAX,
+  ECONOMY,
+  fencePeriod,
+  fencePrice,
+  SHOP_OFFERS,
+  VEHICLE_ITEM_CATEGORY,
+} from '../src/rules';
 import { createTestDatabase, type TestDatabase } from '../src/testing';
 import { FakeClock, RoundDriver, T0 } from './fixture';
 
@@ -805,6 +812,222 @@ describe('Hehler und Laden (5.1, 5.2)', () => {
     expect(b.accountId).toBe(a.accountId);
     expect(b.epoch).toBe(a.epoch + 1);
     expect(await ledger.sessionEpoch(a.accountId)).toBe(b.epoch);
+  });
+});
+
+describe('Port Solano (docs/design/M5.md 5.2)', () => {
+  /** Konto außerhalb der Stadt mit Guthaben für den Laden. */
+  async function shopper(cash: number): Promise<{ u: string; acc: number }> {
+    const u = uid();
+    const r = await round();
+    const acc = await r.enter(u);
+    await r.ok({ kind: 'leave', roundId: r.roundId, accountId: acc, activeMinutes: 0 });
+    await grant(acc, cash);
+    return { u, acc };
+  }
+
+  it('enter liefert die Fahrzeug-SKUs des Kontos, sortiert, ohne Werkzeug', async () => {
+    const { u, acc } = await shopper(9000);
+    const before = await round();
+    expect(
+      await before.ok({ kind: 'enter', roundId: before.roundId, uid: u, side: 'crew' }),
+    ).toMatchObject({ vehicles: [], prybar: false });
+    await before.ok({ kind: 'closeRound', roundId: before.roundId, salaries: [] });
+    expect(await ledger.buy(acc, randomUUID(), 'vehicle.sedan', 1)).toMatchObject({ ok: true });
+    expect(await ledger.buy(acc, randomUUID(), 'vehicle.compact', 1)).toMatchObject({ ok: true });
+    expect(await ledger.buy(acc, randomUUID(), 'tool.prybar.charge', 1)).toMatchObject({
+      ok: true,
+    });
+    const r = await round();
+    const out = await r.ok({ kind: 'enter', roundId: r.roundId, uid: u, side: 'crew' });
+    expect(out.vehicles).toEqual(['vehicle.compact', 'vehicle.sedan']);
+    expect(out).toMatchObject({ prybar: false, charges: 1 });
+  });
+
+  it('liefert bei der Wiederholung eines vor M5 gespeicherten enter eine leere Fahrzeugliste', async () => {
+    const r = await round();
+    const op = { kind: 'enter', roundId: r.roundId, uid: uid(), side: 'crew' } as const;
+    const idem = r.key();
+    expect(await r.exec(op, idem)).toMatchObject({ ok: true, data: { vehicles: [] } });
+    // Ein Ergebnis wie vor M5: ohne das Feld. Der Trigger schützt gespeicherte Ergebnisse, hier
+    // stellt der Test nur den alten Stand nach.
+    await db.pool.query('ALTER TABLE ledger_tx DISABLE TRIGGER ledger_tx_result_once');
+    try {
+      await db.pool.query("UPDATE ledger_tx SET result = result - 'vehicles' WHERE idem_key = $1", [
+        idem,
+      ]);
+    } finally {
+      await db.pool.query('ALTER TABLE ledger_tx ENABLE TRIGGER ledger_tx_result_once');
+    }
+    const again = await r.exec(op, idem);
+    expect(again.ok && again.data.kind === 'enter' ? again.data.vehicles : null).toEqual([]);
+  });
+
+  it('Laden: je Fahrzeug höchstens eines, Preis aus SHOP_OFFERS', async () => {
+    const { acc } = await shopper(5000);
+    const start = await ledger.balance(acc);
+    expect(await ledger.buy(acc, randomUUID(), 'vehicle.compact', 2)).toEqual({
+      ok: false,
+      error: 'limit',
+    });
+    const first = await ledger.buy(acc, randomUUID(), 'vehicle.compact', 1);
+    expect(first).toMatchObject({
+      ok: true,
+      balance: start - SHOP_OFFERS['vehicle.compact'].price,
+      inventory: [{ sku: 'vehicle.compact', qty: 1 }],
+    });
+    expect(await ledger.buy(acc, randomUUID(), 'vehicle.compact', 1)).toEqual({
+      ok: false,
+      error: 'limit',
+    });
+    expect(await ledger.buy(acc, randomUUID(), 'vehicle.truck', 1)).toEqual({
+      ok: false,
+      error: 'invalid',
+    });
+    // Ohne genug Guthaben bucht der Laden nichts.
+    const left = start - SHOP_OFFERS['vehicle.compact'].price;
+    expect(left).toBeLessThan(SHOP_OFFERS['vehicle.sedan'].price);
+    expect(await ledger.buy(acc, randomUUID(), 'vehicle.sedan', 1)).toEqual({
+      ok: false,
+      error: 'insufficient',
+    });
+    expect(await ledger.balance(acc)).toBe(left);
+  });
+
+  it('die Datenbank hält die Obergrenze 1 für vehicle.* und kennt nur die Laden-SKUs', async () => {
+    const { acc } = await shopper(3000);
+    await expect(
+      db.pool.query(
+        "INSERT INTO inventory (account_id, sku, qty) VALUES ($1, 'vehicle.sedan', 2)",
+        [acc],
+      ),
+    ).rejects.toMatchObject({ code: '23514' });
+    await expect(
+      db.pool.query("INSERT INTO inventory (account_id, sku, qty) VALUES ($1, 'vehicle.van', 1)", [
+        acc,
+      ]),
+    ).rejects.toMatchObject({ code: '23514' });
+    // Die Grenzen aus M4 gelten weiter.
+    await expect(
+      db.pool.query("INSERT INTO inventory (account_id, sku, qty) VALUES ($1, 'tool.prybar', 2)", [
+        acc,
+      ]),
+    ).rejects.toMatchObject({ code: '23514' });
+  });
+
+  it('Delikt-Arten 7 und 8 gelten, 0 und 9 sind invalid, auch in der Datenbank', async () => {
+    const r = await round();
+    const acc = await r.enter(uid());
+    for (const crime of [7, 8]) {
+      const out = await r.ok({ ...crimeOp(r, acc), crime, targetKey: `kind:${crime}` });
+      expect(out.factorPct).toBe(100);
+    }
+    expect(CRIME_KIND_MAX).toBe(8);
+    for (const crime of [0, 9]) {
+      expect(await r.exec({ ...crimeOp(r, acc), crime })).toEqual({
+        ok: false,
+        error: 'rejected',
+        reason: 'invalid',
+      });
+    }
+    const crimes = await db.pool.query<{ kind: number }>(
+      'SELECT kind FROM crime_events WHERE account_id = $1 ORDER BY kind',
+      [acc],
+    );
+    expect(crimes.rows.map((c) => c.kind)).toEqual([7, 8]);
+    await expect(
+      db.pool.query(
+        `INSERT INTO crime_events (round_id, account_id, target_key, kind, tick, factor_pct, reported, created_at)
+         VALUES ($1, $2, 'x', 9, 0, 100, false, now())`,
+        [r.roundId, acc],
+      ),
+    ).rejects.toMatchObject({ code: '23514' });
+  });
+
+  it('sechster Diebstahl im Bezirk bringt 20 %, auch über Runden, Bezirke getrennt', async () => {
+    const u = uid();
+    const factors: number[] = [];
+    let acc = 0;
+    // Drei Runden mit je zwei Diebstählen im selben Bezirk: Die Stunde zählt über Runden hinweg.
+    for (let n = 0; n < 3; n++) {
+      const r = await round();
+      acc = await r.enter(u);
+      for (let i = 0; i < 2; i++) {
+        const out = await r.ok({ ...crimeOp(r, acc), crime: 8, targetKey: 'car:3' });
+        factors.push(out.factorPct);
+        clock.advance(60_000);
+      }
+      await r.ok({ kind: 'closeRound', roundId: r.roundId, salaries: [] });
+    }
+    expect(factors).toEqual([100, 84, 68, 52, 36, 20]);
+    const r = await round();
+    await r.enter(u);
+    expect((await r.ok({ ...crimeOp(r, acc), crime: 8, targetKey: 'car:4' })).factorPct).toBe(100);
+    expect((await r.ok({ ...crimeOp(r, acc), crime: 7, targetKey: 'pick:3' })).factorPct).toBe(100);
+    clock.advance(HOUR);
+    expect((await r.ok({ ...crimeOp(r, acc), crime: 8, targetKey: 'car:3' })).factorPct).toBe(100);
+  });
+
+  it('Kategorie vehicle: eigener Hehler-Faktor, Prägen, Extraktion, Verkauf und Sicherstellung', async () => {
+    let rolls = 0;
+    const rolling = new PgLedger(db.pool, {
+      clock: clock.now,
+      random: () => 8000 + 100 * rolls++,
+    });
+    const r = new RoundDriver(rolling, await rolling.openRound(`shard-${++uidSeq}`, 'test'));
+    const acc = await r.enter(uid());
+    const cop = await r.enter(uid(), 'police');
+    const theft = await r.ok({ ...crimeOp(r, acc), crime: 8, targetKey: 'car:1' });
+    const mintCar = async (model: number, baseValue: number): Promise<string> =>
+      (
+        await r.ok({
+          kind: 'mintLoot',
+          roundId: r.roundId,
+          crimeEventId: theft.crimeEventId,
+          itemType: 0x100 + model,
+          category: VEHICLE_ITEM_CATEGORY,
+          baseValue,
+        })
+      ).itemId;
+    const car = await mintCar(2, 3000);
+    const other = await mintCar(1, 1500);
+    const kiosk = await r.mint(await r.crime(acc, 'kiosk:9'), 1000, 1);
+    expect(
+      await r.ok({
+        kind: 'seize',
+        roundId: r.roundId,
+        copId: cop,
+        suspectId: acc,
+        itemIds: [other],
+        bounty: 'arrest',
+        heat: 2,
+        eligible: true,
+        afterPoliceKo: false,
+      }),
+    ).toMatchObject({ items: 1, value: 1500 });
+    await r.ok({ kind: 'extract', roundId: r.roundId, accountId: acc, itemIds: [car, kiosk] });
+    const view = await rolling.locker(acc);
+    const carLine = view.items.find((i) => i.id === car);
+    const kioskLine = view.items.find((i) => i.id === kiosk);
+    expect(carLine).toMatchObject({
+      type: 0x102,
+      category: VEHICLE_ITEM_CATEGORY,
+      baseValue: 3000,
+    });
+    const rows = await db.pool.query<{ category: number; factor_bp: number }>(
+      'SELECT category, factor_bp FROM fence_prices WHERE period = $1 ORDER BY category',
+      [view.period],
+    );
+    const factor = new Map(rows.rows.map((x) => [x.category, x.factor_bp]));
+    expect(factor.has(VEHICLE_ITEM_CATEGORY)).toBe(true);
+    expect(factor.get(VEHICLE_ITEM_CATEGORY)).not.toBe(factor.get(1));
+    expect(carLine?.price).toBe(fencePrice(3000, factor.get(VEHICLE_ITEM_CATEGORY) ?? 0));
+    expect(kioskLine?.price).toBe(fencePrice(1000, factor.get(1) ?? 0));
+    const sold = await rolling.sell(acc, randomUUID(), view.period, [car]);
+    expect(sold).toMatchObject({ ok: true });
+    const before = await rolling.balance(acc);
+    expect(sold.ok && sold.balance).toBe(before);
+    expect((await rolling.verify()).problems).toEqual([]);
   });
 });
 

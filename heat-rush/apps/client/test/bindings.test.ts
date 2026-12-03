@@ -223,3 +223,34 @@ describe('gespeicherte Belegung lesen', () => {
     expect(parseBindings(Object.create({ jump: ['KeyX'] })).jump).toEqual(DEFAULT_BINDINGS.jump);
   });
 });
+
+describe('Punktetafel und Karte (seit M5 in der Belegung)', () => {
+  it('liegt standardmäßig auf Tab und ist eine gehaltene Aktion', () => {
+    expect(DEFAULT_BINDINGS.scoreboard).toEqual(['Tab']);
+    expect(isEdgeAction('scoreboard')).toBe(false);
+    expect(tm(ACTION_LABELS.scoreboard).length).toBeGreaterThan(0);
+  });
+
+  it('stößt mit keiner anderen Standardtaste zusammen', () => {
+    const owners = ACTIONS.filter((action) => DEFAULT_BINDINGS[action].includes('Tab'));
+    expect(owners).toEqual(['scoreboard']);
+    expect(buildLookup(DEFAULT_BINDINGS).get('Tab')).toBe('scoreboard');
+  });
+
+  it('lässt sich umlegen und gibt Tab dabei frei', () => {
+    const moved = rebind(DEFAULT_BINDINGS, 'scoreboard', 0, 'KeyM');
+    expect(moved.scoreboard).toEqual(['KeyM']);
+    expect(buildLookup(moved).has('Tab')).toBe(false);
+    // Wer Tab einer anderen Aktion gibt, nimmt sie der Punktetafel weg (eine Taste, eine Aktion).
+    const taken = rebind(DEFAULT_BINDINGS, 'reload', 1, 'Tab');
+    expect(taken.reload).toEqual(['KeyR', 'Tab']);
+    expect(taken.scoreboard).toEqual([]);
+  });
+
+  it('bekommt Tab aus einer älteren gespeicherten Belegung ohne diesen Eintrag', () => {
+    const { scoreboard: _unused, ...older } = DEFAULT_BINDINGS;
+    expect(parseBindings(older).scoreboard).toEqual(['Tab']);
+    // Hat der Spieler Tab schon anders belegt, bleibt seine Wahl stehen.
+    expect(parseBindings({ ...older, interact: ['Tab'] }).scoreboard).toEqual([]);
+  });
+});

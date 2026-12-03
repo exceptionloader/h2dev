@@ -12,12 +12,34 @@
  *
  * NUR SERVERSEITIG.
  */
-import type { HideSpotDef } from '@heatrush/content';
-import { CAMERA, CHEST_HEIGHT, cosQ16, inSlit, sinQ16, type SimWorld } from '@heatrush/sim';
+import type { BoxDef, HideSpotDef } from '@heatrush/content';
+import { VEHICLE_WIRE } from '@heatrush/protocol';
+import {
+  CAMERA,
+  CHASE,
+  CHEST_HEIGHT,
+  SEATED,
+  VEHICLES,
+  cosQ16,
+  inSlit,
+  sinQ16,
+  type SimWorld,
+  type Vec3,
+  type VehicleModelId,
+} from '@heatrush/sim';
 import type { FogLimits } from '../limits';
 import { BoxOccluders } from './occluders';
 import { VIS_MASK_ROW_BYTES, isCoordinate } from './pvs-mask';
-import { VIS_OCCLUDER_BYTES, VIS_SLOTS, VisBit, VisFlag, type VisFrame } from './types';
+import {
+  PLAYER_VIS_SLOTS,
+  VEHICLE_SLOTS,
+  VEHICLE_SLOT_BASE,
+  VIS_OCCLUDER_BYTES,
+  VIS_SLOTS,
+  VisBit,
+  VisFlag,
+  type VisFrame,
+} from './types';
 import { WorldTargetFlag } from './world-targets';
 
 /** Blickpunkte eines Betrachters (4.2, Tabelle). Die ersten drei gelten auch für ferne Ziele. */
@@ -38,18 +60,75 @@ export const VIEWPOINTS = 7;
 /** Für Ziele jenseits der Nahgrenze zählen nur die Blickpunkte a, b und d. */
 const FAR_VIEWPOINTS = 3;
 
-/** Punkte eines Ziels. Links und rechts sind die Seitenpunkte quer zur Sichtlinie. */
-export const TargetPoint = { Head: 0, Chest: 1, Feet: 2, Left: 3, Right: 4 } as const;
-export const TARGET_POINTS = 5;
+/**
+ * Punkte eines Ziels. Links und rechts sind die Seitenpunkte quer zur Sichtlinie. Seit M5 (4.9)
+ * hat ein Fahrzeug eigene Punkte auf denselben Plätzen: Kopf = Dachmitte, Brust = Mitte, Füße =
+ * Front in Fahrtrichtung, links und rechts die äußeren Ecken oben, LeftLow und RightLow die
+ * äußeren Ecken unten. Ein Insasse hat Kopf, Brust und beide Schultern.
+ */
+export const TargetPoint = {
+  Head: 0,
+  Chest: 1,
+  Feet: 2,
+  Left: 3,
+  Right: 4,
+  LeftLow: 5,
+  RightLow: 6,
+} as const;
+export const TARGET_POINTS = 7;
 
+// Paar = Betrachter × VIS_SLOTS + Ziel. Seit M5 hat der Frame 384 Slots, keine Zweierpotenz: Paare
+// entstehen durch Multiplikation, ihre Nummern brauchen 32 Bit (über 65.535).
 const PAIRS = VIS_SLOTS * VIS_SLOTS;
-const SLOT_SHIFT = 7;
-const SLOT_MASK = VIS_SLOTS - 1;
 
 /** Höhe des Fußpunkts eines Ziels: knapp über dem Boden, damit kein Strahl am Boden schleift. */
 const FEET_HEIGHT = 0.1;
 /** Punkt d liegt so weit über dem Kopf. */
 const ABOVE_HEIGHT = 1;
+
+// --- Fahrzeuge (seit M5, docs/design/M5.md 4.9) ---
+/** Blickpunkte c im Fahrzeug: so weit vom Drehpunkt, auf Kamerahöhe. */
+const VEHICLE_AROUND = 6;
+/** Vorhalt im Fahrzeug: clamp(Tempo × T + 1, 1, 16) m, in Stufen von 0,5 m aufgerundet. */
+const VEHICLE_LEAD_MIN = 1;
+const VEHICLE_LEAD_MAX = 16;
+const VEHICLE_LEAD_STEP = 0.5;
+/** Unter diesem Tempo (m/s) gilt der Vorhalt vor und zurück, also rundum. */
+const VEHICLE_SLOW = 1;
+/** Fahrtrichtung des Vorhalts in Stufen von etwa 2° (65536 Einheiten = 360°). */
+const HEADING_STEP = 364;
+/** Die Front eines Fahrzeug-Ziels wird um die Strecke für 150 ms verlängert, in 25-cm-Stufen. */
+const VEHICLE_EXTEND_SECONDS = 0.15;
+const EXTEND_STEP = 0.25;
+/** Abstand der Zielpunkte von Dach und Boden, damit kein Strahl an der Außenhaut endet. */
+const SKIN = 0.05;
+/** Schultern eines Insassen: so weit quer zur Sichtlinie und über der Brust. */
+const SHOULDER_ACROSS = 0.25;
+const SHOULDER_UP = 0.15;
+/** Ab etwa 1° Drehung gelten die Punkte eines Fahrzeug-Ziels als bewegt (Kosinus des halben Winkels). */
+const TURN_EPSILON = 0.99996;
+/** Größter Abstand eines Blickpunkts im Fahrzeug vom Sitz: Vorhalt, Punkte c, Sitz zur Mitte. */
+const VEHICLE_REACH = VEHICLE_LEAD_MAX + VEHICLE_AROUND + 3;
+/**
+ * Größte halbe Kanten aller Modelle. Ein Fahrzeug-Ziel mit unbekanntem Modell bekommt diesen
+ * Quader: Fehler heißen "sichtbar", ein zu großes Ziel ist eher sichtbar als ein zu kleines.
+ */
+const MAX_HALF: Vec3 = Object.values(VEHICLES).reduce(
+  (most, def) => ({
+    x: Math.max(most.x, def.half.x),
+    y: Math.max(most.y, def.half.y),
+    z: Math.max(most.z, def.half.z),
+  }),
+  { x: 0, y: 0, z: 0 },
+);
+
+function isVehicleSlot(slot: number): boolean {
+  return slot >= VEHICLE_SLOT_BASE && slot < VEHICLE_SLOT_BASE + VEHICLE_SLOTS;
+}
+
+function halfOf(model: number): Vec3 {
+  return VEHICLES[model as VehicleModelId]?.half ?? MAX_HALF;
+}
 /** Unveränderte Paare (4.2 Punkt 6): Bewegung ab 5 cm, Blick ab 2°, Vorhalt in Stufen von 25 cm. */
 const MOVE_EPSILON = 0.05;
 const LOOK_EPSILON = 364;
@@ -61,7 +140,7 @@ const REACH_STEP = 0.25;
  */
 // Der VisFrame nennt pro Platz keine Generation. Der Shard vergibt einen freien Platz deshalb
 // erst nach einer Sekunde neu (VIS_SLOT_REUSE_TICKS in shard.ts), dann war er in einem Frame
-// leer. Der Sprung bleibt die Rückversicherung, falls fast alle 128 Plätze belegt sind.
+// leer. Der Sprung bleibt die Rückversicherung, falls fast alle Plätze belegt sind.
 const JUMP_PER_TICK = 2;
 /** Ein Blick- oder Seitenpunkt, der näher an seinem Ursprung liegt, bringt keinen neuen Strahl. */
 const DEDUPE = 0.01;
@@ -75,10 +154,15 @@ const MIN_RAY = 1e-4;
  * weg ist, kann am Ergebnis des Paars nichts ändern.
  */
 const PAIR_HULL = 6.5;
+/**
+ * Dasselbe für Paare mit einem Fahrzeug: Blickpunkte im Fahrzeug reichen bis VEHICLE_REACH vom
+ * Sitz, die Ecken eines Fahrzeug-Ziels bis zu 3 m plus 6,75 m Verlängerung von seiner Mitte.
+ */
+const VEHICLE_PAIR_HULL = PAIR_HULL + VEHICLE_REACH + 10;
 const NEVER = -(2 ** 30);
 /** Raster der Kandidatensuche (Prompt Kapitel 10: 32-m-Zellen). */
 const GRID_CELL = 32;
-const GRID_BUCKETS = 256;
+const GRID_BUCKETS = 1024;
 /** Stufen von 1 m für die Reihenfolge "nahe Paare zuerst". */
 const DISTANCE_BUCKETS = 256;
 /** Zwei Klassen von Kandidaten (schon einmal offen geblieben, neu) mit je allen Stufen. */
@@ -90,14 +174,16 @@ const KNOWN_FLAGS =
   VisFlag.Aiming |
   VisFlag.Hidden |
   WorldTargetFlag.World |
-  WorldTargetFlag.Sky;
+  WorldTargetFlag.Sky |
+  VisFlag.Vehicle |
+  VisFlag.Npc;
 
 // Reihenfolge der Strahlen eines Paars. Ein Strahl hat die Nummer Blickpunkt × 5 + Zielpunkt.
 // Zuerst die drei vom Kopf zu unverschobenen Punkten (sie entscheiden über VisBit.Los und
 // brauchen keinen Sphere-Cast), dann der zuletzt freie, dann die übrigen: erst die zu
 // unverschobenen Punkten (brauchen nur die Blickpunkte), dann die zu den Seitenpunkten.
 const LOS_RAYS = 3;
-const REST_RAYS = new Uint8Array(32);
+const REST_RAYS = new Uint8Array(46);
 {
   const others = [
     Viewpoint.Camera,
@@ -114,6 +200,11 @@ const REST_RAYS = new Uint8Array(32);
   for (const viewpoint of [Viewpoint.Head, ...others]) {
     REST_RAYS[index++] = viewpoint * TARGET_POINTS + TargetPoint.Left;
     REST_RAYS[index++] = viewpoint * TARGET_POINTS + TargetPoint.Right;
+  }
+  // Seit M5: die unteren Ecken eines Fahrzeugs. Für alle anderen Ziele fallen sie ohne Kosten weg.
+  for (const viewpoint of [Viewpoint.Head, ...others]) {
+    REST_RAYS[index++] = viewpoint * TARGET_POINTS + TargetPoint.LeftLow;
+    REST_RAYS[index++] = viewpoint * TARGET_POINTS + TargetPoint.RightLow;
   }
 }
 /** Positionen der Folge: 0 bis 2 Kopf-Strahlen, 3 der zuletzt freie, ab 4 der Rest. */
@@ -152,6 +243,13 @@ export interface PassOptions {
    * Nur für Tests: Das Ergebnis muss mit und ohne Beweise dasselbe sein. Standard: true.
    */
   proofs?: boolean;
+  /**
+   * Seit M5: alle Quader der Kacheln, wenn die SimWorld aus Kacheln gebaut ist (loadLevelWorld
+   * in world/tiles.ts). Dort ist level.boxes leer: Ohne diese Quader gibt es keine Beweise, und
+   * jede Strecke geht als Strahl an die SimWorld. Mit leeren Quadern hielte BoxOccluders.free()
+   * jede Strecke für frei, und der Server sähe durch jede Wand der Stadt.
+   */
+  tileBoxes?: readonly BoxDef[];
 }
 
 /** Zähler seit dem Bau des Durchlaufs. Wer sie auswertet, bildet Differenzen. */
@@ -159,9 +257,19 @@ export interface PassCounters {
   passes: number;
   /** Strahlen und Sphere-Casts. */
   rays: number;
-  /** Paare, die ein Durchlauf nicht prüfen konnte (Budget oder Abbruchzeit). */
-  budgetExceeded: number;
-  /** Davon länger als staleTicks ungeprüft: Für sie gilt die Rückfallregel. */
+  /**
+   * Verschobene Paare: Paare, die ein Durchlauf offen ließ, weil das Strahlen-Budget
+   * (raysPerPass) oder die Abbruchzeit (passAbortMs) nicht reichte. Gezählt wird pro Paar und
+   * Durchlauf: Ein Paar, das drei Durchläufe wartet, zählt dreimal, und ein einziger
+   * abgebrochener Durchlauf kann Hunderte zählen. Ein Durchlauf, der im Budget bleibt, zählt
+   * hier nichts. Nach außen heißt der Zähler VisStats.budgetExceeded (siehe types.ts).
+   */
+  deferredPairs: number;
+  /** Durchläufe, die mindestens ein Paar offen ließen: die echten Überschreitungen. */
+  overBudget: number;
+  /** Davon an der Abbruchzeit (passAbortMs) beendet, die übrigen am Strahlen-Budget. */
+  aborted: number;
+  /** Verschobene Paare, die länger als staleTicks ungeprüft sind: Für sie gilt die Rückfallregel. */
   fallbacks: number;
   /** Paare mit ungültigen Werten oder ungültigen Abfragen: Sie gelten als sichtbar. */
   invalidPairs: number;
@@ -175,7 +283,9 @@ export class VisibilityPass {
   readonly counters: PassCounters = {
     passes: 0,
     rays: 0,
-    budgetExceeded: 0,
+    deferredPairs: 0,
+    overBudget: 0,
+    aborted: 0,
     fallbacks: 0,
     invalidPairs: 0,
   };
@@ -255,8 +365,33 @@ export class VisibilityPass {
   private readonly used = new Uint16Array(VIS_SLOTS);
   private readonly remaining = new Uint16Array(VIS_SLOTS);
   private readonly visited = new Uint8Array(VIS_SLOTS);
-  private readonly invalidTargets = new Uint8Array(VIS_SLOTS);
+  private readonly invalidTargets = new Uint16Array(VIS_SLOTS);
   private invalidTargetCount = 0;
+
+  // --- Fahrzeuge (seit M5) ---
+  /** Lage eines Fahrzeug-Ziels als Quaternion, für die seine Punkte gerechnet sind. */
+  private readonly refQx = new Float32Array(VIS_SLOTS);
+  private readonly refQy = new Float32Array(VIS_SLOTS);
+  private readonly refQz = new Float32Array(VIS_SLOTS);
+  private readonly refQw = new Float32Array(VIS_SLOTS).fill(1);
+  /** Modell eines Fahrzeug-Ziels (1..7). */
+  private readonly refModel = new Uint8Array(VIS_SLOTS);
+  /** Gewünschte Verlängerung der Front (m, vorwärts positiv) aus dem Tempo. */
+  private readonly refExtend = new Float32Array(VIS_SLOTS);
+  /** Betrachter im Fahrzeug: Slot des Fahrzeugs, -1 = zu Fuß. */
+  private readonly seatSlot = new Int16Array(VIS_SLOTS).fill(-1);
+  /** Betrachter im Fahrzeug: Bodenpunkt des Fahrzeugs (Drehpunkt der Verfolgerkamera). */
+  private readonly pivotX = new Float32Array(VIS_SLOTS);
+  private readonly pivotY = new Float32Array(VIS_SLOTS);
+  private readonly pivotZ = new Float32Array(VIS_SLOTS);
+  /** Betrachter im Fahrzeug: Vorhalt (m), Fahrtrichtung (Einheiten), 1 = langsam (rundum). */
+  private readonly refLead = new Float32Array(VIS_SLOTS);
+  private readonly refHeading = new Uint16Array(VIS_SLOTS);
+  private readonly refSlow = new Uint8Array(VIS_SLOTS);
+  /** Punkte des Fahrzeug-Ziels für das Paar in Arbeit, nach TargetPoint (je x, y, z). */
+  private readonly vehiclePoints = new Float64Array(TARGET_POINTS * 3);
+  /** Ergebnis von rotate(). */
+  private readonly turned = new Float64Array(3);
 
   // --- pro Paar ---
   private readonly checkedTick = new Int32Array(PAIRS).fill(NEVER);
@@ -281,14 +416,14 @@ export class VisibilityPass {
   private readonly mirrorTick = new Int32Array(PAIRS).fill(NEVER);
 
   // --- Kandidaten eines Durchlaufs ---
-  private readonly candPair = new Uint16Array(PAIRS);
+  private readonly candPair = new Uint32Array(PAIRS);
   private readonly candDistance = new Float32Array(PAIRS);
   private readonly candPosition = new Uint8Array(PAIRS);
   private readonly candMode = new Uint8Array(PAIRS);
   private readonly candDone = new Uint8Array(PAIRS);
-  private readonly order = new Uint16Array(PAIRS);
+  private readonly order = new Uint32Array(PAIRS);
   private readonly candKey = new Uint16Array(PAIRS);
-  private readonly bucketStart = new Uint16Array(ORDER_BUCKETS + 1);
+  private readonly bucketStart = new Uint32Array(ORDER_BUCKETS + 1);
   private candCount = 0;
 
   // --- Raster ---
@@ -314,6 +449,9 @@ export class VisibilityPass {
   private sidesReady = false;
   private leftIndex = -1;
   private rightIndex = -1;
+  /** Quer zur Sichtlinie (Einheitsvektor im Grundriss), für die Schultern eines Insassen. */
+  private acrossX = 1;
+  private acrossZ = 0;
   /** Veränderlicher Punkt für inSlit, damit die Prüfung nichts anlegt. */
   private readonly point = { x: 0, y: 0, z: 0 };
   /** true: Bereich B in BoxOccluders gehört zum Ziel, das gerade geprüft wird. */
@@ -328,16 +466,19 @@ export class VisibilityPass {
 
   constructor(options: PassOptions) {
     this.sim = options.sim;
-    this.boxes = new BoxOccluders(options.sim.level);
+    const level = options.sim.level;
+    // Die Beweise müssen jede Wand der SimWorld kennen. Bei Kacheln stehen sie nicht im Level.
+    const tiled = level.tiled !== undefined;
+    const known = !tiled || options.tileBoxes !== undefined;
+    this.boxes = new BoxOccluders(tiled ? { ...level, boxes: options.tileBoxes ?? [] } : level);
     this.fog = options.fog;
     this.ownsWorld = options.ownsWorld;
-    this.proofs = options.proofs ?? true;
+    this.proofs = (options.proofs ?? true) && known;
     this.clock = options.clock ?? null;
     this.phases = Math.max(1, options.fog.viewerPhases | 0);
     this.maxReach = (options.fog.leadSpeed * options.fog.leadMaxMs) / 1000;
     this.widen = options.fog.widenShoulder + (options.fog.leadSpeed * options.fog.widenMs) / 1000;
 
-    const level = options.sim.level;
     for (const spot of level.hideSpots ?? []) {
       this.spotIndex.set(spot.id, this.spots.length);
       this.spots.push(spot);
@@ -375,7 +516,7 @@ export class VisibilityPass {
 
   /** Bits eines Paars (VisBit). */
   state(viewerSlot: number, targetSlot: number): number {
-    return this.rows[(viewerSlot << SLOT_SHIFT) | targetSlot] ?? 0;
+    return this.rows[viewerSlot * VIS_SLOTS + targetSlot] ?? 0;
   }
 
   /**
@@ -445,21 +586,25 @@ export class VisibilityPass {
       const oz = this.occluderZ[index]!;
       const reach = this.occluderRadius[index]! + PAIR_HULL;
       const reach2 = reach * reach;
+      const wide = this.occluderRadius[index]! + VEHICLE_PAIR_HULL;
+      const wide2 = wide * wide;
       for (let slot = 0; slot < VIS_SLOTS; slot++) {
         if (flags[slot] === 0 || valid[slot] === 0) continue;
         const dx = lastX[slot]! - ox;
         const dy = lastY[slot]! - oy;
         const dz = lastZ[slot]! - oz;
-        if (!(dx * dx + dy * dy + dz * dz > reach2)) this.repoint(slot);
+        const limit = this.seatSlot[slot]! >= 0 || isVehicleSlot(slot) ? wide2 : reach2;
+        if (!(dx * dx + dy * dy + dz * dz > limit)) this.repoint(slot);
       }
       for (let viewer = 0; viewer < VIS_SLOTS; viewer++) {
         if ((flags[viewer]! & VisFlag.Viewer) === 0 || valid[viewer] === 0) continue;
         const ax = lastX[viewer]!;
         const ay = lastY[viewer]!;
         const az = lastZ[viewer]!;
-        const base = viewer << SLOT_SHIFT;
+        const base = viewer * VIS_SLOTS;
+        const seated = this.seatSlot[viewer]! >= 0;
         for (let target = 0; target < VIS_SLOTS; target++) {
-          const pair = base | target;
+          const pair = base + target;
           if (this.pairViewRev[pair] === 0) continue;
           // Abstand der Tür von der Strecke zwischen den beiden Fußpunkten.
           const bx = lastX[target]! - ax;
@@ -474,7 +619,8 @@ export class VisibilityPass {
           const dx = ax + bx * along - ox;
           const dy = ay + by * along - oy;
           const dz = az + bz * along - oz;
-          if (!(dx * dx + dy * dy + dz * dz > reach2)) this.pairViewRev[pair] = 0;
+          const limit = seated || isVehicleSlot(target) ? wide2 : reach2;
+          if (!(dx * dx + dy * dy + dz * dz > limit)) this.pairViewRev[pair] = 0;
         }
       }
     }
@@ -532,6 +678,7 @@ export class VisibilityPass {
         this.touch(slot);
       }
       this.valid[slot] = ok ? 1 : 0;
+      if (ok && isVehicleSlot(slot)) this.trackVehicle(frame, slot);
 
       const isTarget = (flags & VisFlag.Target) !== 0;
       const wasTarget = (before & VisFlag.Target) !== 0;
@@ -563,6 +710,7 @@ export class VisibilityPass {
       } else {
         if (wasViewer) this.clearRow(slot);
         this.spot[slot] = 0;
+        this.seatSlot[slot] = -1;
         this.rowTick[slot] = tick;
       }
       this.flags[slot] = flags;
@@ -596,6 +744,120 @@ export class VisibilityPass {
       this.viewRev[slot] = nextRev(this.viewRev[slot]!);
       this.lookRev[slot] = nextRev(this.lookRev[slot]!);
     }
+    this.trackSeat(frame, slot, flags);
+  }
+
+  /**
+   * Seit M5 (4.9): Sitzt der Betrachter in einem Fahrzeug, liegen seine Blickpunkte am Fahrzeug.
+   * Der Vorhalt folgt dem Tempo des Fahrzeugs, nicht der Laufgeschwindigkeit: clamp(Tempo × T +
+   * 1, 1, 16) m entlang der Fahrtrichtung, unter 1 m/s rundum. T ist die Vorhaltezeit aus der
+   * Umlaufzeit (frame.reach durch das Lauftempo), also mit derselben Obergrenze wie zu Fuß.
+   */
+  private trackSeat(frame: VisFrame, slot: number, flags: number): void {
+    let seat = -1;
+    if ((flags & VisFlag.Vehicle) !== 0 && slot < PLAYER_VIS_SLOTS) {
+      const vehicle = frame.vehicleSlot[slot]!;
+      const x = frame.x[vehicle];
+      const y = frame.y[vehicle];
+      const z = frame.z[vehicle];
+      if (
+        isVehicleSlot(vehicle) &&
+        vehicle < frame.count &&
+        (frame.flags[vehicle]! & VisFlag.Vehicle) !== 0 &&
+        isCoordinate(x!) &&
+        isCoordinate(y!) &&
+        isCoordinate(z!)
+      ) {
+        seat = vehicle;
+      }
+    }
+    let changed = seat !== this.seatSlot[slot];
+    this.seatSlot[slot] = seat;
+    if (seat >= 0) {
+      this.pivotX[slot] = frame.x[seat]!;
+      this.pivotY[slot] = frame.y[seat]!;
+      this.pivotZ[slot] = frame.z[seat]!;
+      const raw = frame.speed[seat]!;
+      const speed = Number.isFinite(raw)
+        ? Math.max(-VEHICLE_WIRE.hardSpeed, Math.min(VEHICLE_WIRE.hardSpeed, raw))
+        : VEHICLE_WIRE.hardSpeed;
+      const seconds = this.fog.leadSpeed > 0 ? this.refReach[slot]! / this.fog.leadSpeed : 0;
+      const wanted = Math.abs(speed) * seconds + VEHICLE_LEAD_MIN;
+      const lead = Math.min(
+        VEHICLE_LEAD_MAX,
+        Math.max(VEHICLE_LEAD_MIN, Math.ceil(wanted / VEHICLE_LEAD_STEP) * VEHICLE_LEAD_STEP),
+      );
+      const slow = Math.abs(speed) < VEHICLE_SLOW ? 1 : 0;
+      let heading = 0;
+      if (slow === 0) {
+        heading = headingUnits(frame.qx[seat]!, frame.qy[seat]!, frame.qz[seat]!, frame.qw[seat]!);
+        // Rückwärts liegt der Vorhalt hinter dem Fahrzeug.
+        if (speed < 0) heading = (heading + 32768) & 0xffff;
+        heading = (Math.round(heading / HEADING_STEP) * HEADING_STEP) & 0xffff;
+      }
+      if (
+        lead !== this.refLead[slot] ||
+        slow !== this.refSlow[slot] ||
+        heading !== this.refHeading[slot]
+      ) {
+        this.refLead[slot] = lead;
+        this.refSlow[slot] = slow;
+        this.refHeading[slot] = heading;
+        changed = true;
+      }
+    }
+    if (changed) {
+      this.viewRev[slot] = nextRev(this.viewRev[slot]!);
+      this.lookRev[slot] = nextRev(this.lookRev[slot]!);
+    }
+  }
+
+  /**
+   * Seit M5: Lage, Modell und Tempo eines Fahrzeug-Ziels. Dreht es sich um mehr als etwa 1° oder
+   * ändert sich die Verlängerung der Front, gelten seine Punkte als bewegt.
+   */
+  private trackVehicle(frame: VisFrame, slot: number): void {
+    let qx = frame.qx[slot]!;
+    let qy = frame.qy[slot]!;
+    let qz = frame.qz[slot]!;
+    let qw = frame.qw[slot]!;
+    const length = Math.sqrt(qx * qx + qy * qy + qz * qz + qw * qw);
+    if (length > 0.5 && length < 2) {
+      qx /= length;
+      qy /= length;
+      qz /= length;
+      qw /= length;
+    } else {
+      // Kaputte Lage: unverdreht. Die Punkte bleiben am Fahrzeug, die Ecken stimmen nur ungefähr.
+      qx = 0;
+      qy = 0;
+      qz = 0;
+      qw = 1;
+    }
+    const model = frame.model[slot]!;
+    const raw = frame.speed[slot]!;
+    const speed = Number.isFinite(raw)
+      ? Math.max(-VEHICLE_WIRE.hardSpeed, Math.min(VEHICLE_WIRE.hardSpeed, raw))
+      : VEHICLE_WIRE.hardSpeed;
+    const reach = Math.abs(speed) * VEHICLE_EXTEND_SECONDS;
+    let extend = Math.ceil(reach / EXTEND_STEP) * EXTEND_STEP;
+    if (speed < 0) extend = -extend;
+    const dot = Math.abs(
+      qx * this.refQx[slot]! +
+        qy * this.refQy[slot]! +
+        qz * this.refQz[slot]! +
+        qw * this.refQw[slot]!,
+    );
+    if (model === this.refModel[slot] && extend === this.refExtend[slot] && dot >= TURN_EPSILON) {
+      return;
+    }
+    this.refQx[slot] = qx;
+    this.refQy[slot] = qy;
+    this.refQz[slot] = qz;
+    this.refQw[slot] = qw;
+    this.refModel[slot] = model;
+    this.refExtend[slot] = extend;
+    this.touch(slot);
   }
 
   /**
@@ -672,8 +934,10 @@ export class VisibilityPass {
       this.viewY[base] = origin[1];
       this.viewZ[base] = origin[2];
     } else {
+      // Im Fahrzeug steht die Figur auf dem Sitzpunkt: Der Kopf liegt tiefer als im Stehen.
+      const head = this.seatSlot[slot]! >= 0 ? SEATED.head : CAMERA.pivotHeight;
       this.viewX[base] = this.refX[slot]!;
-      this.viewY[base] = this.refY[slot]! + CAMERA.pivotHeight;
+      this.viewY[base] = this.refY[slot]! + head;
       this.viewZ[base] = this.refZ[slot]!;
     }
   }
@@ -695,7 +959,7 @@ export class VisibilityPass {
   /** Niemand sieht dieses Ziel mehr, bis es neu geprüft ist. Jeder Betrachter prüft es sofort. */
   private resetTarget(target: number, tick: number): void {
     for (let viewer = 0; viewer < VIS_SLOTS; viewer++) {
-      const pair = (viewer << SLOT_SHIFT) | target;
+      const pair = viewer * VIS_SLOTS + target;
       this.rows[pair] = 0;
       this.pairViewRev[pair] = 0;
       this.lastFree[pair] = 0;
@@ -709,7 +973,7 @@ export class VisibilityPass {
 
   private clearColumn(target: number): void {
     for (let viewer = 0; viewer < VIS_SLOTS; viewer++) {
-      const pair = (viewer << SLOT_SHIFT) | target;
+      const pair = viewer * VIS_SLOTS + target;
       this.rows[pair] = 0;
       this.pairViewRev[pair] = 0;
       this.lastFree[pair] = 0;
@@ -718,7 +982,7 @@ export class VisibilityPass {
   }
 
   private resetViewer(viewer: number, tick: number): void {
-    const from = viewer << SLOT_SHIFT;
+    const from = viewer * VIS_SLOTS;
     const to = from + VIS_SLOTS;
     this.rows.fill(0, from, to);
     this.pairViewRev.fill(0, from, to);
@@ -733,7 +997,7 @@ export class VisibilityPass {
   }
 
   private clearRow(viewer: number): void {
-    const from = viewer << SLOT_SHIFT;
+    const from = viewer * VIS_SLOTS;
     const to = from + VIS_SLOTS;
     this.rows.fill(0, from, to);
     this.pairViewRev.fill(0, from, to);
@@ -756,7 +1020,7 @@ export class VisibilityPass {
       const cellZ = Math.floor(this.lastZ[slot]! / GRID_CELL);
       const key = (cellX * 73856093) ^ (cellZ * 19349663);
       let bucket = key & (GRID_BUCKETS - 1);
-      // Offene Adressierung: Es gibt höchstens 128 belegte Zellen bei 256 Plätzen.
+      // Offene Adressierung: Es gibt höchstens VIS_SLOTS (384) belegte Zellen bei 1024 Plätzen.
       while (
         this.gridUsed[bucket] === 1 &&
         (this.gridCellX[bucket] !== cellX || this.gridCellZ[bucket] !== cellZ)
@@ -799,12 +1063,12 @@ export class VisibilityPass {
       this.used[viewer] = 0;
       this.remaining[viewer] = 0;
       this.incomplete[viewer] = 0;
-      const base = viewer << SLOT_SHIFT;
+      const base = viewer * VIS_SLOTS;
 
       if (!regular) {
         // Nachholen: nur die Paare, die beim letzten Mal ungeprüft blieben.
         for (let target = 0; target < VIS_SLOTS; target++) {
-          if (this.pending[base | target] === 1) this.consider(frame, viewer, target, tick);
+          if (this.pending[base + target] === 1) this.consider(frame, viewer, target, tick);
         }
         continue;
       }
@@ -835,26 +1099,26 @@ export class VisibilityPass {
           const target = this.invalidTargets[entry]!;
           if (target === viewer) continue;
           this.visited[target] = 1;
-          this.markInvalid(base | target, tick);
+          this.markInvalid(base + target, tick);
         }
       } else {
         // Der Betrachter selbst hat keine brauchbare Position: Fehler heißen "sichtbar".
         for (let target = 0; target < VIS_SLOTS; target++) {
           if (target === viewer || (this.flags[target]! & VisFlag.Target) === 0) continue;
           this.visited[target] = 1;
-          this.markInvalid(base | target, tick);
+          this.markInvalid(base + target, tick);
         }
       }
       // Alles, was das Raster nicht geliefert hat, ist außer Sichtweite oder kein Ziel.
       for (let target = 0; target < VIS_SLOTS; target++) {
-        if (this.visited[target] === 0) this.cull(base | target, tick);
+        if (this.visited[target] === 0) this.cull(base + target, tick);
       }
     }
   }
 
   /** Entfernung, PVS und Zwischenspeicher: Nur was danach offen ist, wird Kandidat. */
   private consider(frame: VisFrame, viewer: number, target: number, tick: number): void {
-    const pair = (viewer << SLOT_SHIFT) | target;
+    const pair = viewer * VIS_SLOTS + target;
     if (this.valid[viewer] === 0 || this.valid[target] === 0) {
       if ((this.flags[target]! & VisFlag.Target) !== 0) this.markInvalid(pair, tick);
       else this.cull(pair, tick);
@@ -1056,8 +1320,8 @@ export class VisibilityPass {
    */
   private checkPair(index: number): boolean {
     const pair = this.candPair[index]!;
-    const viewer = pair >> SLOT_SHIFT;
-    const target = pair & SLOT_MASK;
+    const viewer = (pair / VIS_SLOTS) | 0;
+    const target = pair - viewer * VIS_SLOTS;
     const tick = this.tick;
     // Inzwischen von der Gegenrichtung erledigt? (Kopf zu Kopf gilt für beide.)
     if (
@@ -1092,7 +1356,12 @@ export class VisibilityPass {
     const targetFlags = this.flags[target]!;
     const world = (targetFlags & WorldTargetFlag.World) !== 0;
     const sky = (targetFlags & WorldTargetFlag.Sky) !== 0;
-    const seals = proofs && !world;
+    // Seit M5: Ein Fahrzeug hat eigene Punkte (Dachmitte, Mitte, Front, äußere Ecken), ein
+    // Insasse nur Kopf, Brust und Schultern. Der Bereich einer stehenden Figur, mit dem die
+    // Beweise für das ganze Ziel rechnen, gilt für ein Fahrzeug nicht.
+    const vehicle = isVehicleSlot(target);
+    const seated = !vehicle && target < PLAYER_VIS_SLOTS && (targetFlags & VisFlag.Vehicle) !== 0;
+    const seals = proofs && !world && !vehicle;
     let hint = proofs ? this.pairBlocker[pair]! - 1 : -1;
     let hint2 = proofs ? this.pairBlocker2[pair]! - 1 : -1;
     // Wo die Suche zuletzt erfolglos war, wird eine Weile nicht gesucht: Die Wände stehen fest,
@@ -1155,6 +1424,9 @@ export class VisibilityPass {
       // Von diesem Blickpunkt aus ist das ganze Ziel schon als verdeckt bewiesen.
       if ((sealed & bit) !== 0) continue;
       const point = ray - viewpoint * TARGET_POINTS;
+      // Die unteren Ecken hat nur ein Fahrzeug, ein Insasse hat keine Füße im Blick.
+      if (point >= TargetPoint.LeftLow && !vehicle) continue;
+      if (seated && point === TargetPoint.Feet) continue;
       if (world) {
         if (point !== TargetPoint.Feet) continue;
         // Den Hubschrauber sieht man vom Kopf und über die Deckung hinweg (a und d), nicht über
@@ -1197,7 +1469,32 @@ export class VisibilityPass {
       let px = tx;
       let py: number;
       let pz = tz;
-      if (point === TargetPoint.Head) {
+      if (vehicle) {
+        if (!this.sidesReady) {
+          if (!this.ensureSides(target, viewer)) {
+            open = true;
+            break;
+          }
+          this.pickCorners(viewer, target);
+        }
+        const at = point * 3;
+        px = this.vehiclePoints[at]!;
+        py = this.vehiclePoints[at + 1]!;
+        pz = this.vehiclePoints[at + 2]!;
+      } else if (seated) {
+        if (point === TargetPoint.Head) {
+          py = ty + SEATED.head;
+        } else if (point === TargetPoint.Chest) {
+          py = ty + SEATED.chest;
+        } else {
+          // Schultern quer zur Sichtlinie: Sie liegen in der Kabine, keine Wand dazwischen.
+          if (!this.sidesReady) this.pickAcross(viewer, target);
+          const sign = point === TargetPoint.Left ? 1 : -1;
+          px += this.acrossX * SHOULDER_ACROSS * sign;
+          pz += this.acrossZ * SHOULDER_ACROSS * sign;
+          py = ty + SEATED.chest + SHOULDER_UP;
+        }
+      } else if (point === TargetPoint.Head) {
         py = ty + CAMERA.pivotHeight;
       } else if (point === TargetPoint.Chest) {
         py = ty + CHEST_HEIGHT;
@@ -1409,6 +1706,11 @@ export class VisibilityPass {
   private pairRegions(viewer: number, target: number): void {
     const boxes = this.boxes;
     const base = viewer * VIEWPOINTS;
+    if (this.seatSlot[viewer]! >= 0) {
+      this.seatRegion(viewer);
+      if (!this.hullReady) this.targetRegion(target);
+      return;
+    }
     const hx = this.viewX[base]!;
     const hy = this.viewY[base]!;
     const hz = this.viewZ[base]!;
@@ -1471,7 +1773,7 @@ export class VisibilityPass {
     if ((this.mask[target * VIS_MASK_ROW_BYTES + (viewer >> 3)]! & (1 << (viewer & 7))) === 0) {
       return;
     }
-    const pair = (target << SLOT_SHIFT) | viewer;
+    const pair = target * VIS_SLOTS + viewer;
     this.rows[pair] = VisBit.Potential | VisBit.Los;
     this.pairViewRev[pair] = this.viewRev[target]!;
     this.pairTargetRev[pair] = this.targetRev[viewer]!;
@@ -1491,7 +1793,8 @@ export class VisibilityPass {
   private ensureViewpoints(viewer: number): boolean {
     const body = this.viewDone[viewer] !== this.viewRev[viewer];
     if (!body && this.cameraDone[viewer] === this.lookRev[viewer]) return true;
-    const most = body ? 6 : 1;
+    // Im Fahrzeug kommen zwei Casts dazu: Vorhalt entlang der Fahrtrichtung und auf Kamerahöhe.
+    const most = body ? (this.seatSlot[viewer]! >= 0 ? 8 : 6) : 1;
     if (!this.take(viewer, most)) return false;
     this.casts = 0;
     this.placeViewpoints(viewer, body);
@@ -1520,6 +1823,10 @@ export class VisibilityPass {
 
   /** Rechnet die Kamera (ein Sphere-Cast) und mit body auch die Punkte c und d (fünf weitere). */
   private placeViewpoints(viewer: number, body: boolean): void {
+    if (this.seatSlot[viewer]! >= 0) {
+      this.placeSeatViewpoints(viewer, body);
+      return;
+    }
     const base = viewer * VIEWPOINTS;
     const px = this.viewX[base]!;
     const py = this.viewY[base]!;
@@ -1582,6 +1889,10 @@ export class VisibilityPass {
   }
 
   private placeSides(target: number): void {
+    if (isVehicleSlot(target)) {
+      this.placeFront(target);
+      return;
+    }
     const x = this.refX[target]!;
     const y = this.refY[target]! + CHEST_HEIGHT;
     const z = this.refZ[target]!;
@@ -1673,6 +1984,299 @@ export class VisibilityPass {
   }
 
   // ---------------------------------------------------------------------------------------------
+  // Fahrzeuge (seit M5, docs/design/M5.md 4.9)
+  // ---------------------------------------------------------------------------------------------
+
+  /**
+   * Blickpunkte eines Betrachters im Fahrzeug: a der Kopf am Sitz (placeHead), b die
+   * Verfolgerkamera wie chaseCameraPosition() mit dem yaw der Eingabe, d 1 m über dem Kopf, c vier
+   * Punkte 6 m in den Himmelsrichtungen auf Kamerahöhe um den vorgehaltenen Drehpunkt. Jeder
+   * Punkt wird als Kugel geschoben und bleibt an der ersten Wand stehen. Nur b hängt am Blick.
+   */
+  private placeSeatViewpoints(viewer: number, body: boolean): void {
+    const base = viewer * VIEWPOINTS;
+    const hx = this.viewX[base]!;
+    const hy = this.viewY[base]!;
+    const hz = this.viewZ[base]!;
+    const px = this.pivotX[viewer]!;
+    const py = this.pivotY[viewer]! + CHASE.pivotUp;
+    const pz = this.pivotZ[viewer]!;
+    let mask = this.viewMask[viewer]! | 1;
+
+    // b: wie chaseCameraPosition() in packages/sim.
+    const yaw = this.refYaw[viewer]!;
+    const offsetX = -sinQ16(yaw) * CHASE.back;
+    const offsetY = CHASE.up - CHASE.pivotUp;
+    const offsetZ = -cosQ16(yaw) * CHASE.back;
+    const length = Math.sqrt(offsetX * offsetX + offsetY * offsetY + offsetZ * offsetZ);
+    let travel = this.push(
+      px,
+      py,
+      pz,
+      offsetX / length,
+      offsetY / length,
+      offsetZ / length,
+      length,
+      'sight',
+    );
+    mask = this.setViewpoint(
+      viewer,
+      Viewpoint.Camera,
+      px + (offsetX / length) * travel,
+      py + (offsetY / length) * travel,
+      pz + (offsetZ / length) * travel,
+      mask,
+    );
+    this.cameraDone[viewer] = this.lookRev[viewer]!;
+
+    if (body) {
+      // d: über dem Kopf.
+      travel = this.push(hx, hy, hz, 0, 1, 0, ABOVE_HEIGHT, 'sight');
+      mask = this.setViewpoint(viewer, Viewpoint.Above, hx, hy + travel, hz, mask);
+      // Vorhalt: Dorthin kann das Fahrzeug in der Vorhaltezeit fahren, nie durch eine Wand.
+      // Langsam (unter 1 m/s) vor und zurück: Dann wachsen die Punkte c rundum um den Vorhalt.
+      const lead = this.refLead[viewer]!;
+      let cx = px;
+      let cz = pz;
+      let around = VEHICLE_AROUND;
+      if (this.refSlow[viewer] === 1) {
+        around += lead;
+      } else {
+        const heading = this.refHeading[viewer]!;
+        const dirX = sinQ16(heading);
+        const dirZ = cosQ16(heading);
+        travel = this.push(px, py, pz, dirX, 0, dirZ, lead, 'solid');
+        cx += dirX * travel;
+        cz += dirZ * travel;
+      }
+      // Auf Kamerahöhe, von unten geschoben: Unter einer Brücke bleibt der Punkt darunter.
+      travel = this.push(cx, py, cz, 0, 1, 0, CHASE.up - CHASE.pivotUp, 'sight');
+      const cy = py + travel;
+      for (let side = 0; side < 4; side++) {
+        const dirX = side === 1 ? 1 : side === 3 ? -1 : 0;
+        const dirZ = side === 0 ? 1 : side === 2 ? -1 : 0;
+        travel = this.push(cx, cy, cz, dirX, 0, dirZ, around, 'sight');
+        mask = this.setViewpoint(
+          viewer,
+          Viewpoint.North + side,
+          cx + dirX * travel,
+          cy,
+          cz + dirZ * travel,
+          mask,
+        );
+      }
+      this.viewDone[viewer] = this.viewRev[viewer]!;
+    }
+    this.viewMask[viewer] = mask;
+  }
+
+  /** Setzt einen Blickpunkt. Liegt er auf dem Kopf, bringt er keinen eigenen Strahl. */
+  private setViewpoint(
+    viewer: number,
+    index: number,
+    x: number,
+    y: number,
+    z: number,
+    mask: number,
+  ): number {
+    const base = viewer * VIEWPOINTS;
+    const at = base + index;
+    this.viewX[at] = x;
+    this.viewY[at] = y;
+    this.viewZ[at] = z;
+    const dx = x - this.viewX[base]!;
+    const dy = y - this.viewY[base]!;
+    const dz = z - this.viewZ[base]!;
+    const bit = 1 << index;
+    return dx * dx + dy * dy + dz * dz > DEDUPE * DEDUPE ? mask | bit : mask & ~bit;
+  }
+
+  /**
+   * Bereich A für BoxOccluders bei einem Betrachter im Fahrzeug: das achsparallele Rechteck um
+   * alle Blickpunkte. Sind sie noch nicht gerechnet, das Rechteck um alles, was sie erreichen
+   * können (Vorhalt, Punkte c, Kamera). Beides enthält jeden echten Blickpunkt.
+   */
+  private seatRegion(viewer: number): void {
+    const boxes = this.boxes;
+    const base = viewer * VIEWPOINTS;
+    let minX: number;
+    let maxX: number;
+    let minY: number;
+    let maxY: number;
+    let minZ: number;
+    let maxZ: number;
+    if (
+      this.viewDone[viewer] === this.viewRev[viewer] &&
+      this.cameraDone[viewer] === this.lookRev[viewer]
+    ) {
+      minX = maxX = this.viewX[base]!;
+      minY = maxY = this.viewY[base]!;
+      minZ = maxZ = this.viewZ[base]!;
+      for (let index = 1; index < VIEWPOINTS; index++) {
+        const x = this.viewX[base + index]!;
+        const y = this.viewY[base + index]!;
+        const z = this.viewZ[base + index]!;
+        if (x < minX) minX = x;
+        if (x > maxX) maxX = x;
+        if (y < minY) minY = y;
+        if (y > maxY) maxY = y;
+        if (z < minZ) minZ = z;
+        if (z > maxZ) maxZ = z;
+      }
+    } else {
+      const reach = VEHICLE_REACH + CHASE.back;
+      const x = this.viewX[base]!;
+      const z = this.viewZ[base]!;
+      minX = x - reach;
+      maxX = x + reach;
+      minZ = z - reach;
+      maxZ = z + reach;
+      const head = this.viewY[base]!;
+      const camera = this.pivotY[viewer]! + CHASE.up;
+      minY = Math.min(head, this.pivotY[viewer]!);
+      maxY = Math.max(head + ABOVE_HEIGHT, camera);
+    }
+    boxes.aCount = 4;
+    boxes.aX[0] = minX;
+    boxes.aZ[0] = minZ;
+    boxes.aX[1] = maxX;
+    boxes.aZ[1] = minZ;
+    boxes.aX[2] = maxX;
+    boxes.aZ[2] = maxZ;
+    boxes.aX[3] = minX;
+    boxes.aZ[3] = maxZ;
+    boxes.aMinY = minY;
+    boxes.aMaxY = maxY;
+  }
+
+  /**
+   * Verlängerung der Front eines Fahrzeug-Ziels (8.2 Punkt 3): um die Strecke für 150 ms in
+   * Fahrtrichtung, begrenzt von der ersten Wand. Ein Cast, Ergebnis in sideTravel[ziel × 4] mit
+   * Vorzeichen (rückwärts negativ).
+   */
+  private placeFront(target: number): void {
+    const base = target * 4;
+    const extend = this.refExtend[target]!;
+    let allowed = 0;
+    if (extend !== 0) {
+      const half = halfOf(this.refModel[target]!);
+      const sign = extend > 0 ? 1 : -1;
+      this.rotate(target, 0, half.y, 0);
+      const cx = this.refX[target]! + this.turned[0]!;
+      const cy = this.refY[target]! + this.turned[1]!;
+      const cz = this.refZ[target]! + this.turned[2]!;
+      this.rotate(target, 0, 0, sign);
+      const reach = half.z + Math.abs(extend);
+      const travel = this.push(
+        cx,
+        cy,
+        cz,
+        this.turned[0]!,
+        this.turned[1]!,
+        this.turned[2]!,
+        reach,
+        'solid',
+      );
+      allowed = sign * Math.max(0, Math.min(Math.abs(extend), travel - half.z));
+    }
+    this.sideTravel[base] = allowed;
+    this.sideTravel[base + 1] = 0;
+    this.sideTravel[base + 2] = 0;
+    this.sideTravel[base + 3] = 0;
+    this.sideDone[target] = this.targetRev[target]!;
+  }
+
+  /**
+   * Punkte eines Fahrzeug-Ziels für dieses Paar: Dachmitte, Mitte, Front (verlängert) und von den
+   * 8 Ecken des Quaders die äußersten quer zur Sichtlinie, oben und unten. Die vorderen Ecken sind
+   * um die erlaubte Verlängerung nach vorn geschoben.
+   */
+  private pickCorners(viewer: number, target: number): void {
+    const half = halfOf(this.refModel[target]!);
+    const extend = this.sideTravel[target * 4]!;
+    const tx = this.refX[target]!;
+    const ty = this.refY[target]!;
+    const tz = this.refZ[target]!;
+    const dx = tx - this.viewX[viewer * VIEWPOINTS]!;
+    const dz = tz - this.viewZ[viewer * VIEWPOINTS]!;
+    const length = Math.sqrt(dx * dx + dz * dz);
+    const sideX = length > MIN_RAY ? dz / length : 1;
+    const sideZ = length > MIN_RAY ? -dx / length : 0;
+    const points = this.vehiclePoints;
+    const front = half.z + (extend > 0 ? extend : 0);
+    const back = half.z + (extend < 0 ? -extend : 0);
+
+    this.rotate(target, 0, 2 * half.y - SKIN, 0);
+    this.storePoint(TargetPoint.Head, tx, ty, tz);
+    this.rotate(target, 0, half.y, 0);
+    this.storePoint(TargetPoint.Chest, tx, ty, tz);
+    this.rotate(target, 0, half.y, extend < 0 ? -back : front);
+    this.storePoint(TargetPoint.Feet, tx, ty, tz);
+
+    for (let level = 0; level < 2; level++) {
+      const y = level === 0 ? 2 * half.y - SKIN : SKIN;
+      let most = -Infinity;
+      let least = Infinity;
+      for (let corner = 0; corner < 4; corner++) {
+        const x = (corner & 1) === 0 ? -half.x : half.x;
+        const z = (corner & 2) === 0 ? -back : front;
+        this.rotate(target, x, y, z);
+        const wx = tx + this.turned[0]!;
+        const wy = ty + this.turned[1]!;
+        const wz = tz + this.turned[2]!;
+        const across = (wx - tx) * sideX + (wz - tz) * sideZ;
+        const left = level === 0 ? TargetPoint.Left : TargetPoint.LeftLow;
+        const right = level === 0 ? TargetPoint.Right : TargetPoint.RightLow;
+        if (across > most) {
+          most = across;
+          points[left * 3] = wx;
+          points[left * 3 + 1] = wy;
+          points[left * 3 + 2] = wz;
+        }
+        if (across < least) {
+          least = across;
+          points[right * 3] = wx;
+          points[right * 3 + 1] = wy;
+          points[right * 3 + 2] = wz;
+        }
+      }
+    }
+    this.sidesReady = true;
+  }
+
+  private storePoint(point: number, tx: number, ty: number, tz: number): void {
+    const at = point * 3;
+    this.vehiclePoints[at] = tx + this.turned[0]!;
+    this.vehiclePoints[at + 1] = ty + this.turned[1]!;
+    this.vehiclePoints[at + 2] = tz + this.turned[2]!;
+  }
+
+  /** Quer zur Sichtlinie für die Schultern eines Insassen. */
+  private pickAcross(viewer: number, target: number): void {
+    const dx = this.refX[target]! - this.viewX[viewer * VIEWPOINTS]!;
+    const dz = this.refZ[target]! - this.viewZ[viewer * VIEWPOINTS]!;
+    const length = Math.sqrt(dx * dx + dz * dz);
+    this.acrossX = length > MIN_RAY ? dz / length : 1;
+    this.acrossZ = length > MIN_RAY ? -dx / length : 0;
+    this.sidesReady = true;
+  }
+
+  /** Dreht (x, y, z) mit der Lage des Fahrzeug-Ziels in turned (v + 2w(q×v) + 2q×(q×v)). */
+  private rotate(slot: number, x: number, y: number, z: number): void {
+    const qx = this.refQx[slot]!;
+    const qy = this.refQy[slot]!;
+    const qz = this.refQz[slot]!;
+    const qw = this.refQw[slot]!;
+    const cx = qy * z - qz * y;
+    const cy = qz * x - qx * z;
+    const cz = qx * y - qy * x;
+    const out = this.turned;
+    out[0] = x + 2 * (qw * cx + qy * cz - qz * cy);
+    out[1] = y + 2 * (qw * cy + qz * cx - qx * cz);
+    out[2] = z + 2 * (qw * cz + qx * cy - qy * cx);
+  }
+
+  // ---------------------------------------------------------------------------------------------
   // Schritt 5: Was offen blieb
   // ---------------------------------------------------------------------------------------------
 
@@ -1683,19 +2287,25 @@ export class VisibilityPass {
    */
   private finish(tick: number): void {
     const fog = this.fog;
+    const counters = this.counters;
+    const before = counters.deferredPairs;
     for (let index = 0; index < this.candCount; index++) {
       if (this.candDone[index] === 1) continue;
       const pair = this.candPair[index]!;
-      this.counters.budgetExceeded++;
+      counters.deferredPairs++;
       this.pending[pair] = 1;
-      this.incomplete[pair >> SLOT_SHIFT] = 1;
+      this.incomplete[(pair / VIS_SLOTS) | 0] = 1;
       if (tick - this.checkedTick[pair]! > fog.staleTicks) {
-        this.counters.fallbacks++;
+        counters.fallbacks++;
         this.rows[pair] =
           this.candDistance[index]! <= fog.nearRange ? VisBit.Potential | VisBit.Fallback : 0;
         this.pairViewRev[pair] = 0;
         this.lastFree[pair] = 0;
       }
+    }
+    if (counters.deferredPairs !== before) {
+      counters.overBudget++;
+      if (this.lastAborted) counters.aborted++;
     }
   }
 }
@@ -1703,6 +2313,14 @@ export class VisibilityPass {
 /** Nächster Zählerstand. 0 ist ausgespart: Es heißt bei einem Paar "kein gültiges Ergebnis". */
 function nextRev(value: number): number {
   return value >= 0xffffffff ? 1 : value + 1;
+}
+
+/** Fahrtrichtung einer Lage in Protokoll-Einheiten (65536 = 360°, 0 = +z, wie yaw). */
+function headingUnits(qx: number, qy: number, qz: number, qw: number): number {
+  const rad = Math.atan2(2 * (qw * qy + qx * qz), 1 - 2 * (qx * qx + qy * qy));
+  if (!Number.isFinite(rad)) return 0;
+  const turns = rad / (2 * Math.PI);
+  return Math.round((turns - Math.floor(turns)) * 65536) & 0xffff;
 }
 
 function distanceBucket(distance: number): number {

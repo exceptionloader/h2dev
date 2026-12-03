@@ -5,6 +5,7 @@
  * packages/client-core (SnapshotState): Geprüft wird, was er nach jedem Paket hält.
  */
 import { SnapshotState } from '@heatrush/client-core';
+import type { LevelDef } from '@heatrush/content';
 import {
   Button,
   EntityField,
@@ -12,6 +13,7 @@ import {
   MAX_SNAPSHOT_BYTES,
   TICK_MS,
   TICK_RATE,
+  VehicleField,
   unpackPose,
   type EntityState,
   type ServerEvent,
@@ -30,7 +32,8 @@ import {
   type InterestSystem,
   type Player,
 } from '../src/index';
-import { createHarness, type FakeConnection, type Harness } from './helpers';
+import type { VehiclesSystem } from '../src/systems/vehicles';
+import { ScriptedVisibility, createHarness, type FakeConnection, type Harness } from './helpers';
 
 let h: Harness;
 
@@ -226,7 +229,10 @@ describe('Budget von 1.000 Byte pro Tick', () => {
     // Dazu ein großes Gefecht: Die Ereignisse beanspruchen ihren Teil des Pakets.
     for (const conn of crowd) {
       const shooter = h.playerOf(conn);
-      h.world.emit({ event: shot(shooter.id), to: { kind: 'witnesses', of: [shooter.id] } });
+      h.world.emit({
+        event: shot(shooter.id),
+        to: { kind: 'witnesses', of: [{ kind: 'player', id: shooter.id }] },
+      });
     }
     const deferredBefore = h.world.stats.get('snapshot_deferred_total');
     const bytesBefore = victimConn.totalBytes;
@@ -285,7 +291,10 @@ describe('Budget von 1.000 Byte pro Tick', () => {
       // bewegte Figuren bleibt zu wenig Platz.
       for (let index = 0; index < 12; index++) {
         const shooter = players[(tick * 12 + index) % players.length]!;
-        h.world.emit({ event: shot(shooter.id), to: { kind: 'witnesses', of: [shooter.id] } });
+        h.world.emit({
+          event: shot(shooter.id),
+          to: { kind: 'witnesses', of: [{ kind: 'player', id: shooter.id }] },
+        });
       }
       const before = conns.map((conn) => conn.totalBytes);
       h.ticks(1, () => restless(conns, tick));
@@ -406,5 +415,72 @@ describe('Rechenzeit', () => {
     // Großzügige Grenze, damit der Test auch auf langsamen CI-Maschinen stabil bleibt. Ohne
     // Testrahmen gemessen sind es auf der Build-Maschine rund 2 ms.
     expect(net).toBeLessThan(TICK_MS / 2);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Seit M5: Fahrzeuge im Budget (docs/design/M5.md 4.9)
+// ---------------------------------------------------------------------------
+
+describe('Fahrzeuge im Budget (docs/design/M5.md 4.9)', () => {
+  /** 400 × 400 m ebener Boden: Platz für 60 Fahrzeuge und 70 Figuren. */
+  const LOT: LevelDef = {
+    id: 79,
+    name: 'Parkplatz',
+    killY: -25,
+    spawns: [
+      { position: [0, 0.05, -60], yaw: 0, side: 'crew' },
+      { position: [4, 0.05, -60], yaw: 0, side: 'police' },
+    ],
+    boxes: [{ id: 'ground', kind: 'ground', center: [0, -0.5, 0], halfExtents: [200, 0.5, 200] }],
+    bounds: { center: [0, 20, 0], halfExtents: [200, 40, 200] },
+  };
+
+  it('Überlast: das eigene Fahrzeug in jedem Paket, Sitze nur mit gehaltenen Handles, niemand verhungert', async () => {
+    // Jeder sieht alles, auch alle Fahrzeuge: weit mehr, als in 1.000 Byte passt.
+    h = await createHarness({ level: LOT, visibility: new ScriptedVisibility() });
+    const driverConn = h.join('d');
+    const driver = h.playerOf(driverConn);
+    const others = Array.from({ length: 70 }, (_, i) => h.join(`o-${i}`));
+    const vehicles = h.system<VehiclesSystem>('vehicles');
+    const interest = h.system<InterestSystem>('interest');
+    const own = vehicles.spawn(1, { x: 0, y: 0, z: -40 }, 0, 'owned')!;
+    expect(vehicles.board(driver, own, 0)).toBe(true);
+    for (let i = 0; i < 60; i++) {
+      vehicles.spawn(1, { x: (i % 10) * 7 - 35, y: 0, z: Math.floor(i / 10) * 9 }, 0, 'owned');
+    }
+    // Ein zweiter Fahrer: Seine Figur kommt mit Fahrzeug (occupant).
+    const otherCar = vehicles.spawn(2, { x: 20, y: 0, z: -40 }, 0, 'owned')!;
+    expect(vehicles.board(h.playerOf(others[0]!), otherCar, 0)).toBe(true);
+    const mirror = new Mirror(driverConn);
+    let ownHandle = 0;
+    for (let tick = 0; tick < 90; tick++) {
+      const before = driverConn.totalBytes;
+      h.ticks(1, () => {
+        h.input(driverConn, { moveZ: 127 });
+        wander(others, tick);
+      });
+      expect(driverConn.totalBytes - before).toBeLessThanOrEqual(MAX_SNAPSHOT_BYTES);
+      for (const snapshot of mirror.sync()) {
+        // Sitze nennen nur Handles, die der Client nach diesem Paket hält.
+        for (const record of snapshot.vehicles) {
+          if ((record.mask & VehicleField.Full) === 0) continue;
+          for (const seat of record.seats) {
+            if (seat === 0) continue;
+            expect(mirror.state.entities.has(seat)).toBe(true);
+          }
+        }
+        if (tick < 3) continue;
+        ownHandle = mirror.state.self?.seat.vehicle ?? 0;
+        expect(ownHandle).not.toBe(0);
+        // Das eigene Fahrzeug fährt: Es steckt in jedem Paket (reservierter Platz).
+        expect(snapshot.vehicles.some((record) => record.handle === ownHandle)).toBe(true);
+      }
+    }
+    // Niemand verhungert: Nach 3 Sekunden hält der Client jedes Fahrzeug, das er bekommen soll.
+    const view = interest.view(driver).vehicles ?? [];
+    expect(view.length).toBeGreaterThan(55);
+    for (const entry of view) expect(mirror.state.vehicles.has(entry.handle)).toBe(true);
+    expect(mirror.state.vehicles.has(ownHandle)).toBe(true);
   });
 });

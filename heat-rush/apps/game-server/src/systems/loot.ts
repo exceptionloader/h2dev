@@ -731,6 +731,33 @@ export class LootSystem implements LootApi, LootBagSeizure {
     });
   }
 
+  /**
+   * Seit M5 (street, Taschendiebstahl): Passen so viele Stücke mit diesem Volumen noch in die
+   * Grenzen aus CARRY (ein ausstehendes Stück zählt mit)? Gesperrte Beute nimmt nichts auf.
+   */
+  fitsMore(player: Player, items: number, volume: number): boolean {
+    const loot = player.comp.loot;
+    return !loot.locked && !loot.taking && fits(loot, items, volume);
+  }
+
+  /**
+   * Seit M5 (street): Ein gebuchtes Stück aus einem Straßendelikt kommt an. Wie nach mintLoot
+   * beim Nehmen: ins Inventar, wenn die Figur lebt, nicht gesperrt ist und es passt, sonst als
+   * Tasche an den Ort der Tat.
+   */
+  receive(player: Player, item: CarriedItem, at: Vec3): void {
+    const loot = player.comp.loot;
+    if (
+      this.statusOf(player) === PlayerStatus.Alive &&
+      !loot.locked &&
+      fits(loot, 1, item.volume)
+    ) {
+      this.add(player, [item]);
+      return;
+    }
+    this.createBag(player, at, [item], 'lateCommit');
+  }
+
   // -------------------------------------------------------------------------
   // Tragen
   // -------------------------------------------------------------------------

@@ -1,10 +1,35 @@
 import RAPIER from '@dimforge/rapier3d-deterministic-compat';
-import { MAX_OCCLUDERS, SIDES, type LevelDef, type Side, type SpawnPoint } from '@heatrush/content';
-import { Button, MOVE_AXIS_MAX, StateFlag, TICK_DT, type CharacterState } from '@heatrush/protocol';
+import {
+  MAX_OCCLUDERS,
+  SIDES,
+  type BoxDef,
+  type BoxKind,
+  type LevelDef,
+  type Side,
+  type SpawnPoint,
+} from '@heatrush/content';
+import {
+  Button,
+  MOVE_AXIS_MAX,
+  StateFlag,
+  TICK_DT,
+  type CharacterState,
+  type VehicleState,
+} from '@heatrush/protocol';
 import { BODY, CONTROLLER, MOVE } from './params';
 import { FULL_SPEED_SCALE } from './round';
+import { StaticBounds } from './static-bounds';
+import { isTileInGrid, tileKey, tileOf } from './tiles';
 import { cosQ16, sinQ16 } from './trig';
 import type { Vec3 } from './vec';
+import { simulateVehicle } from './vehicle';
+import {
+  Surface,
+  type Quat4,
+  type VehicleDef,
+  type VehicleInput,
+  type VehicleMods,
+} from './vehicle-types';
 
 /** Der Teil eines Eingabe-Frames, der die Bewegung beeinflusst. */
 export interface SimInput {
@@ -111,6 +136,14 @@ function queryGroups(layer: RayLayer): number {
   return layer === 'sight' ? QUERY_SIGHT : QUERY_SOLID;
 }
 
+/**
+ * Kein Filter für die rohe Strahl-Abfrage. Rapiers Hülle übergibt immer eine Funktion, die ohne
+ * eigenen Filter nichts zurückgibt, und Rapier zählt das als "behalten": Ohne Funktion behält es
+ * ebenso alles, spart aber den Rückruf nach JavaScript für jeden Kandidaten.
+ */
+type RawRayPredicate = Parameters<RAPIER.BroadPhase['raw']['castRayAndGetNormal']>[11];
+const NO_RAY_PREDICATE = undefined as unknown as RawRayPredicate;
+
 interface Occluder {
   collider: RAPIER.Collider;
   active: boolean;
@@ -147,6 +180,33 @@ export interface RayHit {
   nx: number;
   ny: number;
   nz: number;
+  /**
+   * Seit M5: Untergrund der getroffenen Fläche (Surface): 0 hart, 1 Straße, 2 weich (Wiese,
+   * Sand), 3 Wasser. Türen und ungültige Abfragen sind hart.
+   */
+  surface: number;
+}
+
+/** Treffer eines geschobenen Quaders (seit M5): Distanz bis zur Berührung und Normale. */
+export interface BoxHit {
+  distance: number;
+  nx: number;
+  ny: number;
+  nz: number;
+}
+
+/** Untergrund einer Quader-Art. deco erzeugt keinen Collider und taucht hier nie auf. */
+function surfaceOf(kind: BoxKind): Surface {
+  switch (kind) {
+    case 'road':
+      return Surface.Road;
+    case 'soft':
+      return Surface.Soft;
+    case 'water':
+      return Surface.Water;
+    default:
+      return Surface.Hard;
+  }
 }
 
 /** Treffer einer geschobenen Kugel: so weit kommt ihr Mittelpunkt, bis sie Geometrie berührt. */
@@ -180,12 +240,41 @@ export class SimWorld {
   private readonly inflatedShape: RAPIER.Cuboid;
   private readonly nearby: RAPIER.Collider[] = [];
   private readonly ray = new RAPIER.Ray({ x: 0, y: 0, z: 0 }, { x: 0, y: 0, z: 1 });
+  /**
+   * Seit M5: Arbeitsvektoren und Normalen-Puffer für raycast über die rohe Schnittstelle. Die Hülle
+   * legt pro Strahl zwei Vektoren in WASM an und gibt sie wieder frei; Räder und Sichtprüfung
+   * schießen Tausende Strahlen pro Tick (docs/design/M5.md 4.11).
+   */
+  private readonly rawOrigin = RAPIER.VectorOps.intoRaw({ x: 0, y: 0, z: 0 });
+  private readonly rawDirection = RAPIER.VectorOps.intoRaw({ x: 0, y: 0, z: 1 });
+  private readonly rawNormal = new Float32Array(3);
+  /**
+   * raycast über die rohe Schnittstelle (Standard). Dieselbe Rapier-Funktion mit denselben Werten,
+   * also dasselbe Ergebnis. Nur Tests schalten auf die Hülle zurück, um das zu zeigen
+   * (test/static-bounds.test.ts).
+   */
+  rawRays = true;
   private readonly ball = new RAPIER.Ball(0);
   private readonly spawnsBySide = new Map<Side, SpawnPoint[]>();
   private readonly occluders = new Map<number, Occluder>();
   private readonly occluderIdList: number[] = [];
   private occluderChanges = 0;
   private disposed = false;
+  /** Untergrund je Collider (Handle), nur für Flächen, die nicht hart sind. */
+  private readonly surfaces = new Map<number, number>();
+  /** Seit M5: geladene Kacheln (tileKey) mit ihren Collidern. */
+  private readonly tiles = new Map<number, RAPIER.Collider[]>();
+  /** Seit M5: Quader für castBox. Seine halben Kanten werden pro Abfrage gesetzt. */
+  private readonly box = new RAPIER.Cuboid(0.5, 0.5, 0.5);
+  /** Seit M5: Grobraster aller festen Collider (static-bounds.ts), Vorprüfung für castBox. */
+  private readonly statics = new StaticBounds();
+  /**
+   * Vorprüfung in castBox an (Standard). Nur Tests schalten sie aus, um zu zeigen, dass sie das
+   * Ergebnis nie ändert (test/static-bounds.test.ts).
+   */
+  castPrefilter = true;
+  /** Abfragen, die castBox ohne Rapier beantwortet hat (Vorprüfung frei). Für Tests und Messung. */
+  castSkipped = 0;
 
   // Arbeitsposition (Mittelpunkt des Körpers) während eines step()-Aufrufs
   private px = 0;
@@ -220,23 +309,7 @@ export class SimWorld {
 
     this.world = new RAPIER.World({ x: 0, y: 0, z: 0 });
 
-    for (const box of level.boxes) {
-      const desc = RAPIER.ColliderDesc.cuboid(
-        box.halfExtents[0],
-        box.halfExtents[1],
-        box.halfExtents[2],
-      ).setTranslation(box.center[0], box.center[1], box.center[2]);
-      if (box.rotation) {
-        desc.setRotation({
-          x: box.rotation[0],
-          y: box.rotation[1],
-          z: box.rotation[2],
-          w: box.rotation[3],
-        });
-      }
-      desc.setCollisionGroups(MEMBER_SOLID);
-      this.world.createCollider(desc);
-    }
+    for (const box of level.boxes) this.addBox(box);
 
     // Türen: schaltbare Verdecker mit dem Startzustand aus den Level-Daten.
     const doors = level.doors ?? [];
@@ -259,10 +332,10 @@ export class SimWorld {
         });
       }
       desc.setCollisionGroups(door.closed ? MEMBER_SOLID : MEMBER_NONE);
-      this.occluders.set(door.id, {
-        collider: this.world.createCollider(desc),
-        active: door.closed,
-      });
+      const collider = this.world.createCollider(desc);
+      // Auch offen im Raster: Eine Abfrage zu viel ändert nichts, eine zu wenig schon.
+      this.statics.add(collider.handle, door.center, door.halfExtents, door.rotation);
+      this.occluders.set(door.id, { collider, active: door.closed });
       this.occluderIdList.push(door.id);
     }
 
@@ -284,8 +357,246 @@ export class SimWorld {
   }
 
   static async create(level: LevelDef): Promise<SimWorld> {
+    // Ein Level in Kacheln hätte hier keine Wand: Sichtprüfung und Bewegung sähen eine leere Stadt.
+    // Lieber ein Fehler beim Start als eine Sichtbarkeit, die durch alle Häuser schaut.
+    if (level.tiled) {
+      throw new Error(`Level ${level.id} ist in Kacheln: SimWorld.createTiled benutzen`);
+    }
     await initRapier();
     return new SimWorld(level);
+  }
+
+  /**
+   * Seit M5: Welt für ein Level in Kacheln (level.tiled). Sie beginnt ohne statische Geometrie
+   * außer den Türen; loadTile lädt die Kacheln nach. Abfragen in einer Gegend ohne geladene
+   * Kachel treffen dort nichts: Wer simuliert, prüft vorher tilesReady.
+   */
+  static async createTiled(level: LevelDef): Promise<SimWorld> {
+    if (!level.tiled) throw new Error(`Level ${level.id} hat keine Kacheln`);
+    if (level.boxes.length > 0) throw new Error('Ein Level in Kacheln hat keine eigenen Quader');
+    await initRapier();
+    return new SimWorld(level);
+  }
+
+  /** Legt einen statischen Quader an. deco hat keine Kollision und bekommt keinen Collider. */
+  private addBox(box: BoxDef): RAPIER.Collider | null {
+    if (box.kind === 'deco') return null;
+    const desc = RAPIER.ColliderDesc.cuboid(
+      box.halfExtents[0],
+      box.halfExtents[1],
+      box.halfExtents[2],
+    ).setTranslation(box.center[0], box.center[1], box.center[2]);
+    if (box.rotation) {
+      desc.setRotation({
+        x: box.rotation[0],
+        y: box.rotation[1],
+        z: box.rotation[2],
+        w: box.rotation[3],
+      });
+    }
+    desc.setCollisionGroups(MEMBER_SOLID);
+    const collider = this.world.createCollider(desc);
+    this.statics.add(collider.handle, box.center, box.halfExtents, box.rotation);
+    const surface = surfaceOf(box.kind);
+    if (surface !== Surface.Hard) this.surfaces.set(collider.handle, surface);
+    return collider;
+  }
+
+  /** Ist diese Welt aus Kacheln gebaut (createTiled)? */
+  get isTiled(): boolean {
+    return this.level.tiled !== undefined;
+  }
+
+  /**
+   * Seit M5: lädt eine Kachel. Die Quader kommen aus decodeTile (packages/content). Eine schon
+   * geladene Kachel wird ersetzt. Kacheln außerhalb des Rasters sind ein Fehler im Aufrufer.
+   */
+  loadTile(tx: number, tz: number, boxes: readonly BoxDef[]): void {
+    if (this.disposed) throw new Error('SimWorld wurde bereits freigegeben');
+    if (!this.isTiled) throw new Error('Diese Welt hat keine Kacheln');
+    if (!isTileInGrid(tx, tz)) throw new Error(`Kachel ${tx}/${tz} liegt außerhalb des Rasters`);
+    this.removeTile(tileKey(tx, tz));
+    const colliders: RAPIER.Collider[] = [];
+    for (const box of boxes) {
+      const collider = this.addBox(box);
+      if (collider) colliders.push(collider);
+    }
+    this.tiles.set(tileKey(tx, tz), colliders);
+    // Wie im Konstruktor: Der Schritt bringt die Abfrage-Struktur auf den neuen Stand.
+    this.world.step();
+  }
+
+  /** Seit M5: entfernt eine Kachel. Eine nicht geladene Kachel ist kein Fehler. */
+  unloadTile(tx: number, tz: number): void {
+    if (this.disposed) throw new Error('SimWorld wurde bereits freigegeben');
+    if (!isTileInGrid(tx, tz)) return;
+    if (this.removeTile(tileKey(tx, tz))) this.world.step();
+  }
+
+  private removeTile(key: number): boolean {
+    const colliders = this.tiles.get(key);
+    if (!colliders) return false;
+    for (const collider of colliders) {
+      this.surfaces.delete(collider.handle);
+      this.statics.remove(collider.handle);
+      this.world.removeCollider(collider, false);
+    }
+    this.tiles.delete(key);
+    return true;
+  }
+
+  /** Ist die Kachel geladen? Eine Welt ohne Kacheln hat ihre ganze Geometrie immer. */
+  hasTile(tx: number, tz: number): boolean {
+    if (!this.isTiled) return true;
+    return this.tiles.has(tileKey(tx, tz));
+  }
+
+  /** Zahl der geladenen Kacheln (Telemetrie, Tests). */
+  get loadedTiles(): number {
+    return this.tiles.size;
+  }
+
+  /**
+   * Sind alle Kacheln im Raster geladen, die das Quadrat x ± margin, z ± margin berühren?
+   * Außerhalb des Rasters gibt es nichts zu laden. Ohne Kacheln immer true.
+   */
+  tilesReady(x: number, z: number, margin: number): boolean {
+    if (!this.isTiled) return true;
+    if (!Number.isFinite(x) || !Number.isFinite(z) || !(margin >= 0)) return false;
+    const low = tileOf(x - margin, z - margin);
+    const high = tileOf(x + margin, z + margin);
+    for (let tz = low.tz; tz <= high.tz; tz++) {
+      for (let tx = low.tx; tx <= high.tx; tx++) {
+        if (isTileInGrid(tx, tz) && !this.tiles.has(tileKey(tx, tz))) return false;
+      }
+    }
+    return true;
+  }
+
+  /**
+   * Seit M5: schiebt einen gedrehten Quader durch die statische Geometrie (Karosserie eines
+   * Fahrzeugs, Ausstiegspunkte). Liefert, wie weit seine Mitte in Richtung (dx, dy, dz) kommt,
+   * und die Normale der berührten Fläche.
+   *
+   * Ein Quader, der schon am Start in Geometrie steckt, meldet Distanz 0 mit der Normale gegen
+   * die Richtung (wie raycast). maxDistance <= 0 trifft nichts. Ungültige Werte gelten als sofort
+   * blockiert und werden gezählt (invalidQueries).
+   */
+  castBox(
+    center: Vec3,
+    half: Vec3,
+    rot: Quat4,
+    dx: number,
+    dy: number,
+    dz: number,
+    maxDistance: number,
+  ): BoxHit | null {
+    if (this.disposed) throw new Error('SimWorld wurde bereits freigegeben');
+    if (maxDistance <= 0) return null;
+    const length = Math.sqrt(dx * dx + dy * dy + dz * dz);
+    const validShape =
+      half.x > 0 &&
+      half.y > 0 &&
+      half.z > 0 &&
+      Number.isFinite(half.x + half.y + half.z) &&
+      Number.isFinite(rot.x + rot.y + rot.z + rot.w) &&
+      rot.x * rot.x + rot.y * rot.y + rot.z * rot.z + rot.w * rot.w > 0.5;
+    if (!this.isValidQuery(center.x, center.y, center.z, length, maxDistance, validShape)) {
+      return { distance: 0, nx: 0, ny: 1, nz: 0 };
+    }
+    const ux = dx / length;
+    const uy = dy / length;
+    const uz = dz / length;
+    if (this.castPrefilter && !this.mayTouchStatic(center, half, rot, ux, uy, uz, maxDistance)) {
+      this.castSkipped++;
+      return null;
+    }
+    const shape = this.box;
+    shape.halfExtents.x = half.x;
+    shape.halfExtents.y = half.y;
+    shape.halfExtents.z = half.z;
+    if (this.world.intersectionWithShape(center, rot, shape, undefined, QUERY_SOLID) !== null) {
+      return { distance: 0, nx: -ux, ny: -uy, nz: -uz };
+    }
+    const hit = this.world.castShape(
+      center,
+      rot,
+      { x: ux, y: uy, z: uz },
+      shape,
+      0,
+      maxDistance,
+      false,
+      undefined,
+      QUERY_SOLID,
+    );
+    if (!hit) return null;
+    const normal = hit.normal1;
+    return {
+      distance: Math.max(0, hit.time_of_impact),
+      nx: normal.x,
+      ny: normal.y,
+      nz: normal.z,
+    };
+  }
+
+  /**
+   * Vorprüfung für castBox: Kann der auf dem Weg überstrichene Bereich überhaupt einen festen
+   * Collider berühren? Achsenparalleler Quader um Start- und Endlage. false heißt sicher frei,
+   * dann wären Überschneidung am Start und Treffer auf dem Weg beide null.
+   */
+  private mayTouchStatic(
+    center: Vec3,
+    half: Vec3,
+    rot: Quat4,
+    ux: number,
+    uy: number,
+    uz: number,
+    maxDistance: number,
+  ): boolean {
+    if (!Number.isFinite(maxDistance)) return true;
+    const { x, y, z, w } = rot;
+    const n = x * x + y * y + z * z + w * w;
+    // Rapier dreht ohne Normieren: Eine Drehung mit Norm über 1 vergrößert den Quader um n.
+    const s = 2 / n;
+    const grow = n > 1 ? n : 1;
+    const m00 = Math.abs(1 - s * (y * y + z * z));
+    const m01 = Math.abs(s * (x * y - z * w));
+    const m02 = Math.abs(s * (x * z + y * w));
+    const m10 = Math.abs(s * (x * y + z * w));
+    const m11 = Math.abs(1 - s * (x * x + z * z));
+    const m12 = Math.abs(s * (y * z - x * w));
+    const m20 = Math.abs(s * (x * z - y * w));
+    const m21 = Math.abs(s * (y * z + x * w));
+    const m22 = Math.abs(1 - s * (x * x + y * y));
+    const ex = grow * (m00 * half.x + m01 * half.y + m02 * half.z);
+    const ey = grow * (m10 * half.x + m11 * half.y + m12 * half.z);
+    const ez = grow * (m20 * half.x + m21 * half.y + m22 * half.z);
+    const tx = ux * maxDistance;
+    const ty = uy * maxDistance;
+    const tz = uz * maxDistance;
+    const query = this.statics.query;
+    query[0] = center.x + Math.min(0, tx) - ex;
+    query[1] = center.y + Math.min(0, ty) - ey;
+    query[2] = center.z + Math.min(0, tz) - ez;
+    query[3] = center.x + Math.max(0, tx) + ex;
+    query[4] = center.y + Math.max(0, ty) + ey;
+    query[5] = center.z + Math.max(0, tz) + ez;
+    return this.statics.overlapsQuery();
+  }
+
+  /**
+   * Seit M5: simuliert ein Fahrzeug genau einen Tick gegen die statische Geometrie dieser Welt
+   * (docs/design/M5.md 3.1, Modell in vehicle.ts). Der übergebene Zustand bleibt unverändert.
+   * Andere Fahrzeuge und Figuren kennt die Funktion nicht (vehicle-collide.ts im Server).
+   */
+  stepVehicle(
+    state: VehicleState,
+    input: VehicleInput,
+    def: VehicleDef,
+    mods: VehicleMods,
+  ): VehicleState {
+    if (this.disposed) throw new Error('SimWorld wurde bereits freigegeben');
+    return simulateVehicle(this, state, input, def, mods);
   }
 
   /**
@@ -412,34 +723,79 @@ export class SimWorld {
     if (maxDistance <= 0) return null;
     const length = Math.sqrt(dx * dx + dy * dy + dz * dz);
     if (!this.isValidQuery(ox, oy, oz, length, maxDistance)) {
-      return { distance: 0, nx: 0, ny: 1, nz: 0 };
+      return { distance: 0, nx: 0, ny: 1, nz: 0, surface: Surface.Hard };
     }
     const ux = dx / length;
     const uy = dy / length;
     const uz = dz / length;
 
-    const ray = this.ray;
-    ray.origin.x = ox;
-    ray.origin.y = oy;
-    ray.origin.z = oz;
-    ray.dir.x = ux;
-    ray.dir.y = uy;
-    ray.dir.z = uz;
-    // solid = true: Geometrie ist massiv, nicht hohl (siehe oben, Ursprung in Geometrie).
-    const hit = this.world.castRayAndGetNormal(
-      ray,
-      maxDistance,
-      true,
-      undefined,
-      queryGroups(layer),
-    );
-    if (!hit) return null;
-    const normal = hit.normal;
-    // Liegt der Ursprung in Geometrie, liefert Rapier keine Normale (Nullvektor).
-    if (normal.x * normal.x + normal.y * normal.y + normal.z * normal.z < 0.5) {
-      return { distance: 0, nx: -ux, ny: -uy, nz: -uz };
+    let handle: number;
+    let timeOfImpact: number;
+    let nx: number;
+    let ny: number;
+    let nz: number;
+    if (this.rawRays) {
+      const origin = this.rawOrigin;
+      origin.x = ox;
+      origin.y = oy;
+      origin.z = oz;
+      const direction = this.rawDirection;
+      direction.x = ux;
+      direction.y = uy;
+      direction.z = uz;
+      const world = this.world;
+      // solid = true: Geometrie ist massiv, nicht hohl (siehe oben, Ursprung in Geometrie).
+      const raw = world.broadPhase.raw.castRayAndGetNormal(
+        world.narrowPhase.raw,
+        world.bodies.raw,
+        world.colliders.raw,
+        origin,
+        direction,
+        maxDistance,
+        true,
+        0,
+        queryGroups(layer),
+        undefined,
+        undefined,
+        NO_RAY_PREDICATE,
+      );
+      if (!raw) return null;
+      handle = raw.colliderHandle();
+      timeOfImpact = raw.time_of_impact();
+      const normal = this.rawNormal;
+      raw.normal(normal);
+      raw.free();
+      nx = normal[0]!;
+      ny = normal[1]!;
+      nz = normal[2]!;
+    } else {
+      const ray = this.ray;
+      ray.origin.x = ox;
+      ray.origin.y = oy;
+      ray.origin.z = oz;
+      ray.dir.x = ux;
+      ray.dir.y = uy;
+      ray.dir.z = uz;
+      const hit = this.world.castRayAndGetNormal(
+        ray,
+        maxDistance,
+        true,
+        undefined,
+        queryGroups(layer),
+      );
+      if (!hit) return null;
+      handle = hit.collider.handle;
+      timeOfImpact = hit.timeOfImpact;
+      nx = hit.normal.x;
+      ny = hit.normal.y;
+      nz = hit.normal.z;
     }
-    return { distance: Math.max(0, hit.timeOfImpact), nx: normal.x, ny: normal.y, nz: normal.z };
+    const surface = this.surfaces.get(handle) ?? Surface.Hard;
+    // Liegt der Ursprung in Geometrie, liefert Rapier keine Normale (Nullvektor).
+    if (nx * nx + ny * ny + nz * nz < 0.5) {
+      return { distance: 0, nx: -ux, ny: -uy, nz: -uz, surface };
+    }
+    return { distance: Math.max(0, timeOfImpact), nx, ny, nz, surface };
   }
 
   /**
@@ -918,6 +1274,8 @@ export class SimWorld {
   dispose(): void {
     if (this.disposed) return;
     this.disposed = true;
+    this.rawOrigin.free();
+    this.rawDirection.free();
     this.world.free();
   }
 }

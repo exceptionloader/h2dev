@@ -30,8 +30,38 @@ import {
   ExtractPointFlag,
   HELICOPTER_ID,
   MAX_CARRY_ITEMS,
+  DRIVE_BYTES,
+  GARAGE_ID_BASE,
+  GarageType,
+  MAX_OWN_SPIKES,
+  MAX_POLICE_SITES,
+  NPC_MIN_TIER,
+  SITE_ID_MAX,
+  SPIKE_ID_BASE,
+  SeatFlag,
+  SpikeState,
+  VEHICLE_HEALTH_MAX,
+  VEHICLE_STATE_BYTES,
+  VehicleDamageLevel,
+  VehicleField,
+  VehicleStateFlag,
+  applyVehicleRecord,
+  diffVehicleState,
   emptyCarry,
+  emptyDrive,
   emptyExtract,
+  emptyPolice,
+  fullSelfMask,
+  emptySeat,
+  fullVehicleRecord,
+  packVehicleLook,
+  unpackVehicleLook,
+  vehicleRecordSize,
+  type GarageRecord,
+  type SpikeStripRecord,
+  type VehicleRecord,
+  type VehicleRecordState,
+  type VehicleState,
   packCrimeTargetState,
   unpackCrimeTargetState,
   type BagRecord,
@@ -53,6 +83,7 @@ import {
   decodeSnapshot,
   diffEntityState,
   diffSelf,
+  selfFieldsFor,
   emptySelfState,
   encodeServerMessage,
   encodeSnapshot,
@@ -108,7 +139,49 @@ const self: SelfState = {
     ],
   },
   charges: 255,
+  // Seit M5. Zu Fuß: kein Sitz, kein Fahrzeugzustand (den bekommt nur der Fahrer, siehe driver).
+  seat: emptySeat(),
+  drive: emptyDrive(),
+  police: {
+    strips: MAX_OWN_SPIKES,
+    block: 1,
+    stripCd: 65535,
+    blockCd: 1,
+    sites: [
+      { id: SITE_ID_MAX, x: -32768, z: 32767, yaw: 255 },
+      { id: 1, x: 10, z: -10, yaw: 0 },
+    ],
+  },
 };
+
+/** Fahrzeugzustand des Fahrers. Alle Werte sind in float32 exakt darstellbar. */
+const driveState: SelfState['drive'] = {
+  state: {
+    x: -812.25,
+    y: 1.5,
+    z: 640.75,
+    qx: 0.5,
+    qy: 0.5,
+    qz: 0.5,
+    qw: 0.5,
+    vx: 30,
+    vy: -2,
+    vz: -30,
+    wx: 0.5,
+    wy: -6,
+    wz: 0.25,
+    steer: -1,
+    susp: [0, 0.25, 0.5, 1],
+    flags: VehicleStateFlag.Wheel1 | VehicleStateFlag.Handbrake,
+  },
+  health: VEHICLE_HEALTH_MAX,
+  tires: 0x0f,
+};
+
+/** Alle Self-Felder aus M4 (Bits 0 bis 11). */
+const M4_MASK = 0x0fff;
+/** Alle Self-Felder, die eine Figur zu Fuß bekommen kann: ohne Drive (nur der Fahrer). */
+const FOOT_MASK = SELF_FIELD_MASK & ~SelfField.Drive;
 
 const entityState: EntityState = {
   kind: EntityKind.Character,
@@ -169,11 +242,12 @@ const base: SnapshotMessage = {
   entities: [],
   objects: [],
   team: [],
+  vehicles: [],
 };
 
 const snapshot: SnapshotMessage = {
   ...base,
-  selfMask: SELF_FIELD_MASK,
+  selfMask: FOOT_MASK,
   self,
   removed: [HANDLE_MAX, 3],
   entities: [
@@ -194,6 +268,91 @@ const snapshot: SnapshotMessage = {
   ],
   objects: [door, container],
   team: [marker, { slot: 1, x: 0, y: 0, z: 0, status: PlayerStatus.Alive }],
+};
+
+// --- Fixtures für Protokoll 5 ------------------------------------------------------------------
+
+/** Der Fahrer: Sitz 0, Fahrzeugzustand, kein State (die Lage folgt aus dem Fahrzeug). */
+const driver: SelfState = {
+  ...self,
+  seat: { vehicle: HANDLE_MAX, seat: 0, model: 7, flags: SeatFlag.Mine | SeatFlag.Siren },
+  drive: driveState,
+};
+const DRIVER_MASK = SELF_FIELD_MASK & ~SelfField.State;
+
+const vehicleState: VehicleRecordState = {
+  model: 3,
+  x: quantizePos(-900.5),
+  y: quantizePos(2),
+  z: quantizePos(900.25),
+  yaw: 65535,
+  pitch: -127,
+  roll: 127,
+  speed: -90,
+  steer: 127,
+  look: 0xffff,
+  seats: [HANDLE_MIN, 0, 15, 1],
+};
+const fullVehicle: VehicleRecord = fullVehicleRecord(HANDLE_MIN + 7, vehicleState);
+/** Ein Delta: Felder außerhalb der Maske stehen auf den neutralen Werten des Decoders. */
+const vehicleDelta: VehicleRecord = {
+  handle: HANDLE_MIN + 8,
+  mask: VehicleField.Pos8 | VehicleField.Rot | VehicleField.Drive | VehicleField.Seats,
+  model: 0,
+  x: 0,
+  y: 0,
+  z: 0,
+  dx: -128,
+  dy: 0,
+  dz: 127,
+  yaw: 65535,
+  pitch: -127,
+  roll: 127,
+  speed: -90,
+  steer: 127,
+  look: 0,
+  seats: [0, 0, 0, 0],
+};
+
+const npcState: EntityState = {
+  kind: EntityKind.Npc,
+  x: quantizePos(5),
+  y: 0,
+  z: quantizePos(-5),
+  yaw: 9,
+  pose: packPose(0, EntityFlag.Grounded, NPC_MIN_TIER),
+  status: PlayerStatus.Alive,
+  look: packLook({ weapon: 0, outfit: 17, loot: LootTier.None, hot: false, heat: 0 }),
+  activity: Activity.Flee,
+  left: 0,
+};
+const npcRecord: EntityRecord = fullEntityRecord(HANDLE_MIN + 20, npcState);
+/** Ein Insasse: Aktivität InVehicle, left ist der Sitz. */
+const passenger: EntityRecord = fullEntityRecord(HANDLE_MIN + 21, {
+  ...entityState,
+  status: PlayerStatus.Alive,
+  activity: Activity.InVehicle,
+  left: 3,
+});
+
+const spike: SpikeStripRecord = {
+  id: SPIKE_ID_BASE + 255,
+  kind: ObjectKind.SpikeStrip,
+  state: SpikeState.Armed | SpikeState.Triggered,
+  x: quantizePos(-3),
+  y: quantizePos(0.25),
+  z: quantizePos(7),
+  yaw: 200,
+};
+const garage: GarageRecord = {
+  id: GARAGE_ID_BASE,
+  kind: ObjectKind.Garage,
+  state: 0,
+  garageType: GarageType.Police,
+  x: quantizePos(400),
+  y: quantizePos(1),
+  z: quantizePos(-400),
+  yaw: 64,
 };
 
 /** Im Snapshot ohne Self-Felder steht sections bei Byte 8, der erste Abschnitt beginnt bei 9. */
@@ -220,7 +379,7 @@ describe('Snapshot (Protokoll 3)', () => {
     expect(bytes[0]).toBe(ServerOp.Snapshot);
     const expected =
       SNAPSHOT_HEADER_BYTES +
-      selfFieldsSize(SELF_FIELD_MASK, self) +
+      selfFieldsSize(FOOT_MASK, self) +
       (1 + 2 * 2) +
       (1 + snapshot.entities.reduce((sum, record) => sum + entityRecordSize(record.mask), 0)) +
       (1 + snapshot.objects.reduce((sum, record) => sum + objectRecordSize(record), 0)) +
@@ -240,20 +399,30 @@ describe('Snapshot (Protokoll 3)', () => {
     // M3: 43 Byte. M4: Beute 10, Ausrüstung 1, Extraction 5 plus 7 pro Punkt (höchstens 4).
     expect(selfFieldsSize(SELF_FIELD_MASK & 0x1ff)).toBe(43);
     // Ohne Zustand: kein bekannter Punkt. Mit Zustand: genau so viele, wie self nennt.
-    expect(selfFieldsSize(SELF_FIELD_MASK)).toBe(43 + 10 + 1 + 5);
-    expect(selfFieldsSize(SELF_FIELD_MASK, self)).toBe(43 + 10 + 1 + 5 + 2 * 7);
+    expect(selfFieldsSize(M4_MASK)).toBe(43 + 10 + 1 + 5);
+    expect(selfFieldsSize(M4_MASK, self)).toBe(43 + 10 + 1 + 5 + 2 * 7);
     const full = {
       ...self,
       extract: { ...self.extract, points: [...self.extract.points, ...self.extract.points] },
     };
-    expect(selfFieldsSize(SELF_FIELD_MASK, full)).toBe(43 + 10 + 1 + 5 + 4 * 7);
+    expect(selfFieldsSize(M4_MASK, full)).toBe(43 + 10 + 1 + 5 + 4 * 7);
+    // M5: Sitz 5, Fahrzeugzustand 75, Polizei 7 plus 7 pro Stelle (höchstens 4).
+    expect(selfFieldsSize(SELF_FIELD_MASK)).toBe(43 + 10 + 1 + 5 + 5 + 75 + 7);
+    expect(selfFieldsSize(SELF_FIELD_MASK, self)).toBe(43 + 10 + 1 + 5 + 2 * 7 + 5 + 75 + 7 + 14);
     expect(objectRecordSize(door)).toBe(4);
     expect(objectRecordSize(container)).toBe(14);
     // 79 bewegte Figuren passen mit dem eigenen Zustand in ein Paket.
     const entities = Array.from({ length: 79 }, (_, i) =>
       delta(HANDLE_MIN + i, EntityField.Pos8 | EntityField.Yaw, { dx: 1, yaw: i }),
     );
-    const bytes = encodeSnapshot({ ...snapshot, removed: [], objects: [], team: [], entities });
+    const bytes = encodeSnapshot({
+      ...snapshot,
+      selfMask: M4_MASK,
+      removed: [],
+      objects: [],
+      team: [],
+      entities,
+    });
     expect(bytes.byteLength).toBe(9 + 73 + 1 + 79 * 7);
     expect(bytes.byteLength).toBeLessThanOrEqual(MAX_SNAPSHOT_BYTES);
   });
@@ -356,20 +525,18 @@ describe('Snapshot (Protokoll 3)', () => {
   });
 
   describe('ungültige Werte (docs/design/M3.md 3.3)', () => {
-    const withSelf: SnapshotMessage = { ...base, selfMask: SELF_FIELD_MASK, self };
+    const withSelf: SnapshotMessage = { ...base, selfMask: FOOT_MASK, self };
     const oneFull: SnapshotMessage = { ...base, entities: [full] };
     /** Im Datensatz ab FIRST_AT: handle 0..1, mask 2, dann die Felder. */
     const E = FIRST_AT;
 
-    it('selfMask: jedes der Bits 12 bis 15', () => {
-      for (let bit = 12; bit <= 15; bit++) {
-        rejects(base, (v) => v.setUint16(6, 1 << bit, true), /Unbekannte Self-Felder/);
-        expect(() => encodeSnapshot({ ...base, selfMask: 1 << bit })).toThrow(ProtocolError);
-      }
+    it('selfMask: Bit 15 (Bits 12 bis 14 kamen mit Protokoll 5)', () => {
+      rejects(base, (v) => v.setUint16(6, 1 << 15, true), /Unbekannte Self-Felder/);
+      expect(() => encodeSnapshot({ ...base, selfMask: 1 << 15 })).toThrow(ProtocolError);
     });
 
     it('sections: jedes unbekannte Bit', () => {
-      for (const bit of [0x10, 0x20, 0x40, 0x80]) {
+      for (const bit of [0x20, 0x40, 0x80]) {
         rejects(base, (v) => v.setUint8(SECTIONS_AT, bit), /Unbekannter Abschnitt/);
       }
     });
@@ -441,8 +608,8 @@ describe('Snapshot (Protokoll 3)', () => {
       }
     });
 
-    it('Entität: unbekannte Art (Fahrzeug und NPC kommen erst mit M5)', () => {
-      for (const kind of [0, EntityKind.Vehicle, EntityKind.Npc, 4, 255]) {
+    it('Entität: unbekannte Art (Fahrzeuge stehen seit M5 im eigenen Abschnitt)', () => {
+      for (const kind of [0, EntityKind.Vehicle, 4, 255]) {
         rejects(oneFull, (v) => v.setUint8(E + 3, kind), /Art einer Entität/);
       }
     });
@@ -456,7 +623,7 @@ describe('Snapshot (Protokoll 3)', () => {
     });
 
     it('Entität: unbekannte Aktivität', () => {
-      for (const activity of [10, 11, 255]) {
+      for (const activity of [15, 16, 255]) {
         rejects(oneFull, (v) => v.setUint8(E + 3 + 14, activity), /Aktivität/);
         const message: SnapshotMessage = { ...base, entities: [delta(300, EntityField.Activity)] };
         rejects(message, (v) => v.setUint8(E + 3, activity), /Aktivität/);
@@ -508,7 +675,7 @@ describe('Snapshot (Protokoll 3)', () => {
     it('Objekt: unbekannte Art, unbekannter Zustand, ID aus dem falschen Bereich', () => {
       const withDoor: SnapshotMessage = { ...base, objects: [door] };
       const withContainer: SnapshotMessage = { ...base, objects: [container] };
-      for (const kind of [0, 7, 255]) {
+      for (const kind of [0, 9, 255]) {
         rejects(withDoor, (v) => v.setUint8(E + 2, kind), /Art eines Objekts/);
       }
       for (const value of [2, 255]) {
@@ -573,7 +740,7 @@ describe('Snapshot (Protokoll 3)', () => {
     });
 
     it('eigener Zustand: unbekannte Aktivität und Ziel im reservierten Bereich', () => {
-      for (const activity of [10, 255]) {
+      for (const activity of [15, 255]) {
         rejects(withSelf, (v) => v.setUint8(44, activity), /Aktivität/);
       }
       for (const target of [16, 255, CAMERA_ID_BASE, HELICOPTER_ID, 0xffff]) {
@@ -632,7 +799,10 @@ describe('Snapshot (Protokoll 3)', () => {
     const samples = [
       encodeSnapshot(snapshot),
       encodeSnapshot(base),
-      encodeSnapshot({ ...base, selfMask: SELF_FIELD_MASK, self }),
+      encodeSnapshot({ ...base, selfMask: FOOT_MASK, self }),
+      encodeSnapshot({ ...base, selfMask: DRIVER_MASK, self: driver }),
+      encodeSnapshot({ ...base, vehicles: [fullVehicle, vehicleDelta] }),
+      encodeSnapshot({ ...base, entities: [npcRecord, passenger], objects: [spike, garage] }),
       encodeSnapshot({ ...base, entities: snapshot.entities }),
       encodeSnapshot({ ...base, removed: snapshot.removed, objects: snapshot.objects }),
       encodeSnapshot({ ...base, team: snapshot.team }),
@@ -686,7 +856,7 @@ describe('Snapshot (Protokoll 3)', () => {
   });
 
   describe('Protokoll 4: Beute, Extraction, Ausrüstung und neue Objekte', () => {
-    const withSelf: SnapshotMessage = { ...base, selfMask: SELF_FIELD_MASK, self };
+    const withSelf: SnapshotMessage = { ...base, selfMask: FOOT_MASK, self };
     /** Hinter den Feldern aus M3 (9 + 43 Byte) beginnt Self.Carry. */
     const CARRY_AT = SNAPSHOT_HEADER_BYTES - 1 + 43;
     const EXTRACT_AT = CARRY_AT + 10;
@@ -821,7 +991,7 @@ describe('Snapshot (Protokoll 3)', () => {
     it('kodiert Self.Carry, Self.Extract und Self.Gear mit allen Grenzwerten', () => {
       expect(decodeSnapshot(encodeSnapshot(withSelf))).toEqual(withSelf);
       const noPoints: SelfState = { ...self, extract: emptyExtract(), carry: emptyCarry() };
-      const message: SnapshotMessage = { ...base, selfMask: SELF_FIELD_MASK, self: noPoints };
+      const message: SnapshotMessage = { ...base, selfMask: FOOT_MASK, self: noPoints };
       expect(decodeSnapshot(encodeSnapshot(message))).toEqual(message);
       const four: SelfState = {
         ...self,
@@ -971,7 +1141,44 @@ describe('Delta des eigenen Zustands', () => {
     expect(diffSelf(self, { ...self, flags: 0 })).toBe(SelfField.Flags);
     expect(diffSelf(self, { ...self, activityLeft: 1 })).toBe(SelfField.Activity);
     expect(diffSelf(self, { ...self, hidePhase: HidePhase.Hidden })).toBe(SelfField.Hide);
-    expect(diffSelf(emptySelfState(), self)).toBe(SELF_FIELD_MASK);
+    // Der Sitz ist leer wie im Startzustand, alles andere weicht ab.
+    expect(diffSelf(emptySelfState(), self)).toBe(
+      SELF_FIELD_MASK & ~SelfField.Seat & ~SelfField.Drive,
+    );
+    // Insassen haben kein State (selfFieldsFor): Ihre Lage ist der Sitz.
+    expect(diffSelf(emptySelfState(), driver)).toBe(SELF_FIELD_MASK & ~SelfField.State);
+    expect(selfFieldsFor(driver)).toBe(SELF_FIELD_MASK & ~SelfField.State);
+    expect(selfFieldsFor(self)).toBe(SELF_FIELD_MASK & ~SelfField.Drive);
+    const passenger: SelfState = { ...driver, seat: { ...driver.seat, seat: 2 } };
+    expect(selfFieldsFor(passenger)).toBe(SELF_FIELD_MASK & ~SelfField.State & ~SelfField.Drive);
+    // Der erste Snapshot lässt leere Sitz- und Polizei-Felder weg: Der Client beginnt mit ihnen.
+    const foot: SelfState = { ...self, police: emptyPolice() };
+    expect(fullSelfMask(foot)).toBe(
+      SELF_FIELD_MASK & ~SelfField.Seat & ~SelfField.Drive & ~SelfField.Police,
+    );
+    expect(fullSelfMask(self)).toBe(SELF_FIELD_MASK & ~SelfField.Seat & ~SelfField.Drive);
+    expect(fullSelfMask(driver)).toBe(selfFieldsFor(driver));
+    expect(fullSelfMask({ ...passenger, police: emptyPolice() })).toBe(
+      SELF_FIELD_MASK & ~SelfField.State & ~SelfField.Drive & ~SelfField.Police,
+    );
+    // Ein geänderter Zustand der Figur im Fahrzeug geht nicht hinaus.
+    expect(diffSelf(driver, { ...driver, state: { ...driver.state, x: driver.state.x + 1 } })).toBe(
+      0,
+    );
+    expect(diffSelf(self, { ...self, seat: driver.seat })).toBe(SelfField.Seat);
+    expect(diffSelf(driver, { ...driver, drive: { ...driveState, tires: 0 } })).toBe(
+      SelfField.Drive,
+    );
+    const sagged: SelfState['drive'] = {
+      ...driveState,
+      state: { ...driveState.state, susp: [0, 0, 0, 0] },
+    };
+    expect(diffSelf(driver, { ...driver, drive: sagged })).toBe(SelfField.Drive);
+    const fewer = { ...self.police, sites: self.police.sites.slice(1) };
+    expect(diffSelf(self, { ...self, police: fewer })).toBe(SelfField.Police);
+    expect(
+      diffSelf(self, { ...self, police: { ...self.police, sites: [...self.police.sites] } }),
+    ).toBe(0);
   });
 
   it('sendet die Restzeit des Status nur, wenn sie vom eigenen Herunterzählen abweicht', () => {
@@ -994,5 +1201,368 @@ describe('Delta des eigenen Zustands', () => {
     });
     expect(mergeSelf(emptySelfState(), SELF_FIELD_MASK, self)).toEqual(self);
     expect(mergeSelf(self, 0, emptySelfState())).toEqual(self);
+  });
+});
+
+describe('Protokoll 5: Fahrzeuge, Passanten, Nagelgurte und Garagen', () => {
+  const E = FIRST_AT;
+
+  it('kodiert den Fahrer mit Sitz, Fahrzeugzustand und Polizei-Werkzeug verlustfrei', () => {
+    const message: SnapshotMessage = { ...base, selfMask: DRIVER_MASK, self: driver };
+    const bytes = encodeSnapshot(message);
+    // Ohne State: Die Lage der Figur bleibt auf dem neutralen Wert.
+    const expected = { ...message, self: mergeSelf(emptySelfState(), DRIVER_MASK, driver) };
+    expect(decodeSnapshot(bytes)).toEqual(expected);
+    expect(expected.self.drive).toEqual(driveState);
+    expect(bytes.byteLength).toBe(SNAPSHOT_HEADER_BYTES + selfFieldsSize(DRIVER_MASK, driver));
+    expect(VEHICLE_STATE_BYTES).toBe(73);
+    expect(DRIVE_BYTES).toBe(75);
+    expect(selfFieldsSize(SelfField.Seat)).toBe(5);
+    expect(selfFieldsSize(SelfField.Drive)).toBe(75);
+    expect(selfFieldsSize(SelfField.Police, self)).toBe(7 + 2 * 7);
+    // Ohne Fahrzeug: leerer Sitz, leerer Zustand, kein Werkzeug.
+    const empty = emptySelfState();
+    expect(empty.seat).toEqual(emptySeat());
+    expect(empty.drive).toEqual(emptyDrive());
+    expect(empty.police).toEqual(emptyPolice());
+    const plain: SnapshotMessage = {
+      ...base,
+      selfMask: SelfField.Seat | SelfField.Drive | SelfField.Police,
+      self: { ...empty, seat: { vehicle: 300, seat: 0, model: 1, flags: 0 } },
+    };
+    expect(decodeSnapshot(encodeSnapshot(plain))).toEqual(plain);
+  });
+
+  it('sendet einer Figur im Fahrzeug keinen eigenen State und Drive nur dem Fahrer', () => {
+    // Sonst gäbe es zwei Wahrheiten über die Lage: die der Figur und die des Fahrzeugs.
+    expect(() =>
+      encodeSnapshot({ ...base, selfMask: SelfField.State | SelfField.Seat, self: driver }),
+    ).toThrow(/State für eine Figur im Fahrzeug/);
+    const seatAt = SNAPSHOT_HEADER_BYTES - 1;
+    const onFoot: SnapshotMessage = {
+      ...base,
+      selfMask: SelfField.State | SelfField.Seat,
+      self,
+    };
+    rejects(
+      onFoot,
+      (v) => {
+        v.setUint16(seatAt + 25, 300, true);
+        v.setUint8(seatAt + 28, 1);
+      },
+      /State für eine Figur im Fahrzeug/,
+    );
+    const passengerSelf: SelfState = { ...driver, seat: { ...driver.seat, seat: 2 } };
+    expect(() =>
+      encodeSnapshot({
+        ...base,
+        selfMask: SelfField.Seat | SelfField.Drive,
+        self: passengerSelf,
+      }),
+    ).toThrow(/ohne Fahrersitz/);
+    const both: SnapshotMessage = {
+      ...base,
+      selfMask: SelfField.Seat | SelfField.Drive,
+      self: driver,
+    };
+    rejects(both, (v) => v.setUint8(seatAt + 2, 1), /ohne Fahrersitz/);
+  });
+
+  it('lehnt ungültige Sitze ab: Sitz 4, Modell 0 und 8, unbekannte Flags, Team-Platz als Fahrzeug', () => {
+    const seat: SnapshotMessage = { ...base, selfMask: SelfField.Seat, self: driver };
+    const at = SNAPSHOT_HEADER_BYTES - 1;
+    for (const index of [4, 255]) rejects(seat, (v) => v.setUint8(at + 2, index), /Sitz/);
+    for (const model of [0, 8, 255]) rejects(seat, (v) => v.setUint8(at + 3, model), /Modell/);
+    for (const flags of [8, 0x80]) rejects(seat, (v) => v.setUint8(at + 4, flags), /Sitz-Flags/);
+    // Das eigene Fahrzeug kennt der Client nur als Handle, nie als Shard-ID oder Team-Platz.
+    for (const vehicle of [1, 15, 255, HANDLE_MAX + 1, 0xffff]) {
+      rejects(seat, (v) => v.setUint16(at, vehicle, true), /Handle/);
+    }
+    const none: SnapshotMessage = {
+      ...base,
+      selfMask: SelfField.Seat,
+      self: { ...self, seat: emptySeat() },
+    };
+    rejects(none, (v) => v.setUint8(at + 2, 1), /Sitz ohne Fahrzeug/);
+  });
+
+  it('lehnt einen unmöglichen Fahrzeugzustand ab: NaN, über 45 m/s, schiefe Quaternion, Lenkung, Flags', () => {
+    const drive: SnapshotMessage = { ...base, selfMask: SelfField.Drive, self: driver };
+    const at = SNAPSHOT_HEADER_BYTES - 1;
+    rejects(drive, (v) => v.setFloat32(at, Number.NaN, true), /Fließkommazahl/);
+    rejects(drive, (v) => v.setFloat32(at + 28, 46, true), /Tempo/);
+    rejects(drive, (v) => v.setFloat32(at + 24, 0.9, true), /Quaternion/);
+    rejects(drive, (v) => v.setFloat32(at + 52, 1.5, true), /Lenkung/);
+    rejects(drive, (v) => v.setFloat32(at + 56, -0.1, true), /Einfederung/);
+    rejects(drive, (v) => v.setUint8(at + 72, 0x20), /Fahrzeug-Flags/);
+    rejects(drive, (v) => v.setUint8(at + 73, VEHICLE_HEALTH_MAX + 1), /Zustand des Fahrzeugs/);
+    rejects(drive, (v) => v.setUint8(at + 74, 0x10), /Reifen/);
+    const tooFast: VehicleState = { ...driver.drive.state, vx: 40, vz: 40 };
+    expect(() =>
+      encodeSnapshot({
+        ...drive,
+        self: { ...driver, drive: { ...driver.drive, state: tooFast } },
+      }),
+    ).toThrow(/Tempo/);
+  });
+
+  it('lehnt ungültiges Polizei-Werkzeug ab: zu viele Gurte, Sperre 2, fünf Stellen, Stelle 0, doppelt', () => {
+    const police: SnapshotMessage = { ...base, selfMask: SelfField.Police, self };
+    const at = SNAPSHOT_HEADER_BYTES - 1;
+    rejects(police, (v) => v.setUint8(at, MAX_OWN_SPIKES + 1), /Nagelgurte/);
+    rejects(police, (v) => v.setUint8(at + 1, 2), /Sperre/);
+    rejects(police, (v) => v.setUint8(at + 6, MAX_POLICE_SITES + 1), /Stellen/);
+    rejects(police, (v) => v.setUint16(at + 7, 0, true), /Stelle/);
+    rejects(police, (v) => v.setUint16(at + 7, SITE_ID_MAX + 1, true), /Stelle/);
+    rejects(police, (v) => v.setUint16(at + 14, SITE_ID_MAX, true), /doppelt/);
+  });
+
+  it('kodiert Fahrzeuge im eigenen Abschnitt nach dem Team: voll 28 Byte, jedes Feld einzeln', () => {
+    const message: SnapshotMessage = { ...snapshot, vehicles: [fullVehicle, vehicleDelta] };
+    const bytes = encodeSnapshot(message);
+    expect(decodeSnapshot(bytes)).toEqual(message);
+    expect(vehicleRecordSize(VehicleField.Full)).toBe(28);
+    const fields: [number, number][] = [
+      [VehicleField.Pos8, 3],
+      [VehicleField.Pos16, 6],
+      [VehicleField.Rot, 4],
+      [VehicleField.Drive, 2],
+      [VehicleField.Look, 2],
+      [VehicleField.Seats, 8],
+    ];
+    for (const [mask, extra] of fields) {
+      expect(vehicleRecordSize(mask)).toBe(3 + extra);
+      const one: VehicleRecord = { ...fullVehicle, mask, dx: 1, dy: -1, dz: 0 };
+      const single: SnapshotMessage = { ...base, vehicles: [one] };
+      const encoded = encodeSnapshot(single);
+      expect(encoded.byteLength, String(mask)).toBe(SNAPSHOT_HEADER_BYTES + 1 + 3 + extra);
+      expect(applyVehicleRecord(vehicleState, decodeSnapshot(encoded).vehicles[0]!)).toEqual(
+        applyVehicleRecord(vehicleState, one),
+      );
+    }
+    // Ein Fahrzeug nennt nie Besitzer, Inhalt, Zustand in Prozent, Fahrer-ID oder Shard-ID.
+    expect(Object.keys(fullVehicle).sort()).toEqual(
+      [
+        'handle',
+        'mask',
+        'model',
+        'x',
+        'y',
+        'z',
+        'dx',
+        'dy',
+        'dz',
+        'yaw',
+        'pitch',
+        'roll',
+        'speed',
+        'steer',
+        'look',
+        'seats',
+      ].sort(),
+    );
+    const leaky = { ...fullVehicle, owner: 7, health: 33, loot: [1], vehicleId: 9 };
+    const leakyBytes = encodeSnapshot({ ...base, vehicles: [leaky] });
+    expect(leakyBytes.byteLength).toBe(SNAPSHOT_HEADER_BYTES + 1 + 28);
+    expect(decodeSnapshot(leakyBytes).vehicles[0]).toEqual(fullVehicle);
+  });
+
+  it('ergibt nach jedem Delta eines Fahrzeugs wieder den vollen Stand (1.000 zufällige Änderungen)', () => {
+    let seed = 0x1234567;
+    const next = (): number => {
+      seed ^= seed << 13;
+      seed ^= seed >>> 17;
+      seed ^= seed << 5;
+      return (seed >>> 0) / 0x100000000;
+    };
+    const pick = (lo: number, hi: number): number => lo + Math.floor(next() * (hi - lo + 1));
+    let server: VehicleRecordState = { ...vehicleState, seats: [0, 0, 0, 0] };
+    let client: VehicleRecordState | undefined;
+    for (let i = 0; i < 1000; i++) {
+      const after: VehicleRecordState = {
+        ...server,
+        seats: [...server.seats] as typeof server.seats,
+      };
+      const what = pick(0, 6);
+      if (what === 0) after.x += pick(-127, 127);
+      if (what === 1) after.z += pick(-20000, 20000);
+      if (what === 2) after.yaw = pick(0, 65535);
+      if (what === 3) after.speed = pick(-90, 90);
+      if (what === 4) after.look = pick(0, 0xffff);
+      if (what === 5) after.seats = [pick(0, 1) * 300, 0, 0, pick(0, 1) * 5];
+      if (what === 6) after.x += 9_000_000 > Math.abs(after.x) ? 0 : 0;
+      const record = diffVehicleState(500, client ? server : undefined, after);
+      if (record) {
+        const decoded = decodeSnapshot(encodeSnapshot({ ...base, vehicles: [record] }));
+        client = applyVehicleRecord(client, decoded.vehicles[0]!);
+      }
+      server = after;
+      expect(client).toEqual(server);
+    }
+    expect(diffVehicleState(500, server, { ...server })).toBeNull();
+    expect(diffVehicleState(500, server, { ...server, model: 1 })?.mask).toBe(VehicleField.Full);
+    expect(diffVehicleState(500, server, { ...server, x: server.x + 40000 })?.mask).toBe(
+      VehicleField.Full,
+    );
+    expect(() =>
+      applyVehicleRecord(undefined, { ...fullVehicle, mask: VehicleField.Look }),
+    ).toThrow(/unbekanntes Fahrzeug/);
+  });
+
+  it('Fahrzeug: ungültiges Handle, Maske, Modell, Neigung, Tempo, Insassen und doppelte Handles', () => {
+    const one: SnapshotMessage = { ...base, vehicles: [fullVehicle] };
+    for (const handle of [0, 15, 255, HANDLE_MAX + 1, 0xffff]) {
+      rejects(one, (v) => v.setUint16(E, handle, true), /Handle/);
+    }
+    rejects(one, (v) => v.setUint8(E + 2, 0), /ohne Felder/);
+    rejects(one, (v) => v.setUint8(E + 2, 0x80), /Unbekanntes Feld/);
+    rejects(one, (v) => v.setUint8(E + 2, VehicleField.Full | VehicleField.Look), /Full/);
+    const moving: SnapshotMessage = {
+      ...base,
+      vehicles: [{ ...fullVehicle, mask: VehicleField.Pos8 }],
+    };
+    rejects(moving, (v) => v.setUint8(E + 2, VehicleField.Pos8 | VehicleField.Pos16), /schließen/);
+    for (const model of [0, 8, 255]) rejects(one, (v) => v.setUint8(E + 3, model), /Modell/);
+    rejects(one, (v) => v.setInt8(E + 3 + 1 + 8 + 2, -128), /Neigung/);
+    rejects(one, (v) => v.setInt8(E + 3 + 1 + 8 + 3, -128), /Neigung/);
+    rejects(one, (v) => v.setInt8(E + 3 + 1 + 8 + 4, 91), /Tempo/);
+    rejects(one, (v) => v.setInt8(E + 3 + 1 + 8 + 5, -128), /Lenkung/);
+    const seatsAt = E + 3 + 1 + 8 + 8;
+    for (const occupant of [16, 255, HANDLE_MAX + 1, 0xffff]) {
+      rejects(one, (v) => v.setUint16(seatsAt + 2, occupant, true), /Insasse/);
+    }
+    rejects(one, (v) => v.setUint16(seatsAt + 2, HANDLE_MIN, true), /zwei Sitzen/);
+    // Ein Handle ist entweder eine Entität oder ein Fahrzeug, nie beides.
+    const clash: SnapshotMessage = {
+      ...base,
+      entities: [full],
+      vehicles: [{ ...fullVehicle, handle: full.handle }],
+    };
+    expect(() => encodeSnapshot(clash)).toThrow(/zugleich/);
+    const two: SnapshotMessage = {
+      ...base,
+      entities: [full],
+      vehicles: [{ ...fullVehicle, handle: 400 }],
+    };
+    const at = SNAPSHOT_HEADER_BYTES + 1 + 19 + 1;
+    rejects(two, (v) => v.setUint16(at, full.handle, true), /zugleich/);
+    const pair: SnapshotMessage = {
+      ...base,
+      vehicles: [fullVehicle, { ...fullVehicle, handle: 400 }],
+    };
+    rejects(pair, (v) => v.setUint16(E + 28, fullVehicle.handle, true), /doppelt/);
+    for (const value of [-129, 128]) {
+      expect(() =>
+        encodeSnapshot({
+          ...base,
+          vehicles: [{ ...fullVehicle, mask: VehicleField.Pos8, dx: value }],
+        }),
+      ).toThrow(/Pos8/);
+    }
+  });
+
+  it('packt das Aussehen eines Fahrzeugs in 16 Bit und wieder zurück', () => {
+    const look = {
+      paint: 15,
+      siren: true,
+      light: false,
+      flat: 0b1010,
+      damage: VehicleDamageLevel.Wreck,
+      tier: 2,
+      mine: true,
+      seizable: false,
+    };
+    expect(unpackVehicleLook(packVehicleLook(look))).toEqual(look);
+    for (const value of [0, 1, 0x7fff, 0x8000, 0xffff]) {
+      expect(packVehicleLook(unpackVehicleLook(value))).toBe(value);
+    }
+    expect(() => packVehicleLook({ ...look, paint: 16 })).toThrow(RangeError);
+    expect(() => packVehicleLook({ ...look, flat: 16 })).toThrow(RangeError);
+    expect(() => packVehicleLook({ ...look, tier: 4 })).toThrow(RangeError);
+  });
+
+  it('überträgt Passanten mit Outfit, ohne Status, Waffe, Beute oder Heat und nie in Stufe 0 oder 1', () => {
+    const message: SnapshotMessage = { ...base, entities: [npcRecord, passenger] };
+    expect(decodeSnapshot(encodeSnapshot(message))).toEqual(message);
+    const one: SnapshotMessage = { ...base, entities: [npcRecord] };
+    rejects(one, (v) => v.setUint8(E + 3 + 11, PlayerStatus.Dead), /Passant mit Status/);
+    const withWeapon = packLook({ weapon: 1, outfit: 17, loot: 0, hot: false, heat: 0 });
+    rejects(one, (v) => v.setUint16(E + 3 + 12, withWeapon, true), /Passant/);
+    const hot = packLook({ weapon: 0, outfit: 17, loot: 0, hot: false, heat: 2 });
+    rejects(one, (v) => v.setUint16(E + 3 + 12, hot, true), /Passant/);
+    rejects(one, (v) => v.setUint8(E + 3 + 10, packPose(0, 0, 1)), /Stufe 0 oder 1/);
+    rejects(one, (v) => v.setUint8(E + 3 + 14, Activity.Reload), /Passant mit Aktivität/);
+    // Nur Passanten fliehen; eine Figur mit Flucht wäre ein Etikett für den Gegner.
+    const runner = fullEntityRecord(300, { ...entityState, activity: Activity.Flee, left: 0 });
+    expect(() => encodeSnapshot({ ...base, entities: [runner] })).toThrow(/Nur Passanten/);
+    // Ein Delta prüft die Regeln am Stand danach.
+    expect(() =>
+      applyEntityRecord(npcState, delta(300, EntityField.Status, { status: PlayerStatus.Dead })),
+    ).toThrow(/Passant/);
+  });
+
+  it('kennt Insassen nur als Sitz: kein Pos-Delta im Fahrzeug, Sitz 0 bis 3', () => {
+    const one: SnapshotMessage = { ...base, entities: [passenger] };
+    rejects(one, (v) => v.setUint8(E + 3 + 15, 4), /Sitz/);
+    expect(() =>
+      encodeSnapshot({
+        ...base,
+        entities: [
+          delta(300, EntityField.Pos8 | EntityField.Activity, {
+            dx: 1,
+            activity: Activity.InVehicle,
+            left: 1,
+          }),
+        ],
+      }),
+    ).toThrow(/Pos-Delta/);
+    const seated: EntityState = { ...entityState, activity: Activity.InVehicle, left: 0 };
+    expect(() => applyEntityRecord(seated, delta(300, EntityField.Pos8, { dx: 3 }))).toThrow(
+      /Pos-Delta/,
+    );
+    // Einsteigen mit Ortswechsel geht immer als voller Datensatz hinaus.
+    const moved = { ...seated, x: seated.x + 5 };
+    expect(diffEntityState(300, entityState, moved)?.mask).toBe(EntityField.Full);
+    expect(diffEntityState(300, seated, { ...seated, x: seated.x + 1 })?.mask).toBe(
+      EntityField.Full,
+    );
+    expect(diffEntityState(300, seated, { ...seated, left: 2 })?.mask).toBe(EntityField.Activity);
+  });
+
+  it('kodiert Nagelgurt und Garage; nur Nagelgurte verschwinden über Removed', () => {
+    const message: SnapshotMessage = { ...base, objects: [spike, garage] };
+    const bytes = encodeSnapshot(message);
+    expect(decodeSnapshot(bytes)).toEqual(message);
+    expect([spike, garage].map(objectRecordSize)).toEqual([13, 14]);
+    expect(bytes.byteLength).toBe(SNAPSHOT_HEADER_BYTES + 1 + 13 + 14);
+    for (const state of [0, SpikeState.Armed, SpikeState.Triggered]) {
+      const one: SnapshotMessage = { ...base, objects: [{ ...spike, state }] };
+      expect(decodeSnapshot(encodeSnapshot(one))).toEqual(one);
+    }
+    const gone: SnapshotMessage = { ...base, removed: [spike.id] };
+    expect(decodeSnapshot(encodeSnapshot(gone))).toEqual(gone);
+    expect(() => encodeSnapshot({ ...base, removed: [garage.id] })).toThrow(/Ungültiges Handle/);
+    // Ein Nagelgurt nennt nie, wer ihn gelegt hat.
+    expect(Object.keys(spike).sort()).toEqual(['id', 'kind', 'state', 'x', 'y', 'yaw', 'z']);
+  });
+
+  it('Nagelgurt und Garage: ID aus dem falschen Bereich, unbekannter Zustand und Art', () => {
+    const withSpike: SnapshotMessage = { ...base, objects: [spike] };
+    const withGarage: SnapshotMessage = { ...base, objects: [garage] };
+    for (const id of [GARAGE_ID_BASE, BAG_ID_BASE, SPIKE_ID_BASE + 256, 0xffff]) {
+      rejects(withSpike, (v) => v.setUint16(E, id, true), /Nagelgurt mit ungültiger ID/);
+    }
+    for (const id of [SPIKE_ID_BASE, HELICOPTER_ID, 0xfc01, GARAGE_ID_BASE + 0x70]) {
+      rejects(withGarage, (v) => v.setUint16(E, id, true), /Garage mit ungültiger ID/);
+    }
+    for (const state of [4, 0xff]) {
+      rejects(withSpike, (v) => v.setUint8(E + 3, state), /Nagelgurts/);
+    }
+    for (const state of [1, 0xff]) {
+      rejects(withGarage, (v) => v.setUint8(E + 3, state), /Zustand einer Garage/);
+    }
+    for (const type of [0, 3, 255]) {
+      rejects(withGarage, (v) => v.setUint8(E + 4, type), /Art einer Garage/);
+    }
   });
 });

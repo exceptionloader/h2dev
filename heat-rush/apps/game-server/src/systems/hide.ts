@@ -178,6 +178,9 @@ export class HideSystem implements HideApi {
    */
   private begin(player: Player, target: InteractTarget): InteractStart | InteractDenied {
     if (!isHideSpot(target)) return DENIED_TARGET;
+    // Seit M5: kein Versteck aus dem Fahrzeug heraus (docs/design/M5.md 4.10). interact lässt
+    // das schon nicht zu, das hier gilt auch für jeden späteren Weg dorthin.
+    if (player.mount !== null) return DENIED_STATE;
     return this.mayVanish(player) ? OPEN : DENIED_STATE;
   }
 

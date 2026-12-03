@@ -1,4 +1,4 @@
-import { defaultOutfit, LOOP_LEVEL } from '@heatrush/content';
+import { defaultOutfit, GRAYBOX_LEVEL, LOOP_LEVEL, type LevelDef } from '@heatrush/content';
 import type { ShardOp } from '@heatrush/ledger';
 import {
   ACTION_OK,
@@ -16,13 +16,16 @@ import {
   type PayoutEvent,
 } from '@heatrush/protocol';
 import { afterEach, describe, expect, it, vi, type MockInstance } from 'vitest';
-import { LOOP_SERVER, type LoopServerLevelDef } from '../src/content/loop.server';
+import { LOOP_SERVER, serverContentFor, type LoopServerLevelDef } from '../src/content/loop.server';
+import { DEFAULT_LIMITS } from '../src/limits';
 import type { HeatCause, LootApi, RoundApi } from '../src/systems/api';
 import type { DispatchSystem } from '../src/systems/dispatch';
 import type { ExtractionSystem } from '../src/systems/extraction';
 import type { CarriedItem, LootSystem } from '../src/systems/loot';
+import type { VehiclesSystem } from '../src/systems/vehicles';
 import { recordObjectIds } from '../src/visibility/pvs';
 import { OpenPvs } from '../src/visibility/types';
+import type { Vehicle } from '../src/world/vehicle';
 import { VisBit, type HeatSystem, type LifecycleSystem, type Player } from '../src/index';
 import {
   createHarness,
@@ -127,11 +130,50 @@ describe('Heat: Tabelle der Auslöser (docs/design/M4.md 4.3)', () => {
     r.heat.setHeat(a, 2);
     expect(raise('policeKo')).toBe(4);
     expect(raise('policeKo')).toBe(MAX_HEAT);
-    // M5-Ursachen kennt die Schnittstelle, sie wirken noch nicht.
-    r.heat.setHeat(a, 1);
-    expect(raise('witness')).toBe(1);
-    expect(raise('passenger')).toBe(1);
+    // Seit M5 (docs/design/M5.md 4.10): Polizisten rammen und Mitfahren mindestens 1.
+    r.heat.setHeat(a, 0);
     expect(raise('ram')).toBe(1);
+    expect(raise('ram', 3)).toBe(1);
+    r.heat.setHeat(a, 0);
+    expect(raise('passenger')).toBe(1);
+    r.heat.setHeat(a, 3);
+    expect(raise('ram')).toBe(3);
+    expect(raise('passenger')).toBe(3);
+    // Zeugen: +1, durch Zeugen höchstens 2 (Sperre und Grenze im eigenen Test unten).
+    r.heat.setHeat(a, 1);
+    expect(raise('witness')).toBe(2);
+  });
+
+  it('Zeugen: +1, höchstens bis 2, pro Täter einmal in 900 Ticks', async () => {
+    const r = await rig();
+    const { player: a } = r.join('a');
+    const { player: b } = r.join('b');
+    const ped = r.h.world.limits.ped;
+    expect(ped.witnessMaxHeat).toBe(2);
+    expect(ped.witnessCooldownTicks).toBe(900);
+    r.heat.raise(a, 'witness');
+    expect(r.heat.heatOf(a)).toBe(1);
+    // Gesperrt: ein zweiter Zeuge im selben Fenster hebt nicht, auch nicht nach vielen Meldungen.
+    for (let i = 0; i < 10; i++) r.heat.raise(a, 'witness');
+    expect(r.heat.heatOf(a)).toBe(1);
+    // Die Sperre gilt pro Täter.
+    r.heat.raise(b, 'witness');
+    expect(r.heat.heatOf(b)).toBe(1);
+    r.run(ped.witnessCooldownTicks - 1);
+    r.heat.setHeat(a, 1);
+    r.heat.raise(a, 'witness');
+    expect(r.heat.heatOf(a)).toBe(1);
+    r.run(1);
+    r.heat.raise(a, 'witness');
+    expect(r.heat.heatOf(a)).toBe(2);
+    // Höchstens 2 durch Zeugen, auch nach der Sperre. Höheres bleibt.
+    r.run(ped.witnessCooldownTicks);
+    r.heat.setHeat(a, 2);
+    r.heat.raise(a, 'witness');
+    expect(r.heat.heatOf(a)).toBe(2);
+    r.heat.setHeat(a, 4);
+    r.heat.raise(a, 'witness');
+    expect(r.heat.heatOf(a)).toBe(4);
   });
 
   it('gibt Polizisten nie Heat, über keine Ursache und keine Untergrenze', async () => {
@@ -765,5 +807,253 @@ describe('Heat: provozierter Rauswurf (Kapitel 9, Abschnitt 7 "Heat")', () => {
     expect(r.h.telemetry.events.filter((e) => e.type === 'bag_drop')).toEqual([]);
     expect(submittedOps(submit, 'voidItems')).toEqual([]);
     for (const item of items) expect(r.h.ledger!.itemState(item)?.state).toBe('locker');
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Heat im Fahrzeug (docs/design/M5.md 4.10, Abschnitt 7 „Heat im Fahrzeug“)
+
+/** Ebene Fläche: Fahrzeuge brauchen Platz, hier zählen nur die Regeln von heat. */
+const FLAT: LevelDef = {
+  ...GRAYBOX_LEVEL,
+  boxes: [{ id: 'floor', kind: 'ground', center: [0, -1, 0], halfExtents: [200, 1, 200] }],
+  bounds: { center: [0, 40, 0], halfExtents: [200, 80, 200] },
+  safeZones: [],
+};
+
+async function carRig(): Promise<Rig & { vehicles: VehiclesSystem; car(x: number): Vehicle }> {
+  const r = await rig({
+    level: FLAT,
+    content: serverContentFor(FLAT.id, FLAT.killY),
+    pvs: new OpenPvs(FLAT, recordObjectIds(FLAT, serverContentFor(FLAT.id, FLAT.killY))),
+  });
+  const vehicles = r.h.system<VehiclesSystem>('vehicles');
+  return Object.assign(r, {
+    vehicles,
+    car(x: number): Vehicle {
+      const vehicle = vehicles.spawn(2, { x, y: 0, z: 30 }, 0, 'owned');
+      if (!vehicle) throw new Error('Kein Platz für das Fahrzeug');
+      return vehicle;
+    },
+  });
+}
+
+describe('Heat im Fahrzeug: Mitfahrer-Untergrenze (Kapitel 6)', () => {
+  it('der Fahrer eines Gesuchten hat sofort Heat 1 und behält es, bis er selbst aussteigt', async () => {
+    const r = await carRig();
+    const { conn: driverConn, player: driver } = r.join('d');
+    const { player: wanted } = r.join('w');
+    const car = r.car(0);
+    expect(r.vehicles.board(driver, car, 0)).toBe(true);
+    expect(r.heat.heatOf(driver)).toBe(0);
+    r.heat.setHeat(wanted, 3);
+    expect(r.vehicles.board(wanted, car, 1)).toBe(true);
+    // Sofort, nicht erst bei der Prüfung: Heat 0 ist im Auto eines Gesuchten kein Schutz.
+    expect(r.heat.heatOf(driver)).toBe(1);
+    expect(driver.comp.heat.floors.passenger).toBe(1);
+    r.run(1);
+    expect(driverConn.lastSnapshot()!.self.heat).toBe(1);
+    // Steigt der Gesuchte aus, bleibt die Grenze: Kurz aussteigen wäscht niemanden rein.
+    r.vehicles.eject(wanted, 'leave');
+    expect(wanted.mount).toBeNull();
+    for (let i = 0; i < 3; i++) r.run(toCheck(r, driver));
+    expect(r.heat.heatOf(driver)).toBe(1);
+    // Erst das eigene Aussteigen löscht sie. Die Stufe sinkt danach wie immer bei der Prüfung.
+    r.vehicles.eject(driver, 'leave');
+    expect(driver.comp.heat.floors.passenger).toBe(0);
+    expect(r.heat.heatOf(driver)).toBe(1);
+    r.run(toCheck(r, driver));
+    expect(r.heat.heatOf(driver)).toBe(0);
+  });
+
+  it('steigt die Stufe eines Insassen während der Fahrt über 0, gilt die Grenze sofort für alle', async () => {
+    const r = await carRig();
+    const { player: driver } = r.join('d');
+    const { player: mate } = r.join('m');
+    const { player: other } = r.join('o');
+    const car = r.car(0);
+    const elsewhere = r.car(20);
+    expect(r.vehicles.board(driver, car, 0)).toBe(true);
+    expect(r.vehicles.board(mate, car, 2)).toBe(true);
+    expect(r.vehicles.board(other, elsewhere, 0)).toBe(true);
+    expect([r.heat.heatOf(driver), r.heat.heatOf(mate)]).toEqual([0, 0]);
+    r.heat.raise(mate, 'kiosk');
+    expect(r.heat.heatOf(mate)).toBe(1);
+    expect(r.heat.heatOf(driver)).toBe(1);
+    expect(driver.comp.heat.floors.passenger).toBe(1);
+    // Nur dasselbe Fahrzeug zählt.
+    expect(r.heat.heatOf(other)).toBe(0);
+  });
+
+  it('Polizisten bekommen nie eine Untergrenze, auch nicht neben einem Gesuchten', async () => {
+    const r = await carRig();
+    const { player: cop } = r.join('c', 'police');
+    const { player: wanted } = r.join('w');
+    const car = r.car(0);
+    r.heat.setHeat(wanted, 4);
+    expect(r.vehicles.board(cop, car, 0)).toBe(true);
+    expect(r.vehicles.board(wanted, car, 1)).toBe(true);
+    expect(r.heat.heatOf(cop)).toBe(0);
+    expect(cop.comp.heat.floors.passenger).toBe(0);
+  });
+
+  it('allein im Fahrzeug gibt es keine Untergrenze, Heat sinkt wie zu Fuß', async () => {
+    const r = await carRig();
+    const { player: robber } = r.join('r');
+    const car = r.car(0);
+    r.heat.setHeat(robber, 2);
+    expect(r.vehicles.board(robber, car, 0)).toBe(true);
+    expect(robber.comp.heat.floors.passenger).toBe(0);
+    r.run(toCheck(r, robber));
+    r.run(toCheck(r, robber));
+    r.run(toCheck(r, robber));
+    expect(r.heat.heatOf(robber)).toBe(0);
+  });
+});
+
+describe('Heat im Fahrzeug: Fahrzeugwechsel (4.10: nie sofort, nur unbeobachtet)', () => {
+  // Seit M5 in HeatLimits statt als Konstanten in heat.ts: Die Tests lesen dieselben Werte.
+  const VEHICLE_SWAP_UNSEEN_TICKS = DEFAULT_LIMITS.heat.vehicleSwapUnseenTicks;
+  const VEHICLE_SWAP_COOLDOWN_TICKS = DEFAULT_LIMITS.heat.vehicleSwapCooldownTicks;
+
+  /**
+   * Gesuchter mit Stufe level, zuletzt im Fahrzeug first beobachtet. Die Prüfung danach hält
+   * (beobachtet), ein neues Intervall ohne Beobachtung beginnt.
+   */
+  async function seenIn(level: number): Promise<{
+    r: Awaited<ReturnType<typeof carRig>>;
+    robber: Player;
+    conn: FakeConnection;
+    first: Vehicle;
+    second: Vehicle;
+  }> {
+    const r = await carRig();
+    const { conn, player: robber } = r.join('r');
+    const first = r.car(0);
+    const second = r.car(20);
+    r.heat.setHeat(robber, level);
+    expect(r.vehicles.board(robber, first, 0)).toBe(true);
+    r.heat.markObserved(robber);
+    r.run(toCheck(r, robber));
+    expect(r.heat.heatOf(robber)).toBe(level);
+    return { r, robber, conn, first, second };
+  }
+
+  function swap(r: Awaited<ReturnType<typeof carRig>>, robber: Player, to: Vehicle): void {
+    r.vehicles.eject(robber, 'leave');
+    expect(r.vehicles.board(robber, to, 0)).toBe(true);
+  }
+
+  it('Wechsel ändert die Stufe nie sofort: unbeobachtet erst bei der Prüfung 2 statt 1', async () => {
+    const { r, robber, conn, second } = await seenIn(3);
+    swap(r, robber, second);
+    expect(toCheck(r, robber)).toBeGreaterThanOrEqual(VEHICLE_SWAP_UNSEEN_TICKS);
+    r.run(toCheck(r, robber) - 1);
+    expect(r.heat.heatOf(robber)).toBe(3);
+    expect(conn.lastSnapshot()!.self.heat).toBe(3);
+    r.run(1);
+    expect(r.heat.heatOf(robber)).toBe(1);
+    // Eigene Ursache für die Auswertung (4.11), nicht 'decay'.
+    const causes = r.h.telemetry.events.flatMap((event) =>
+      event.type === 'heat_change' ? [`${event.from}>${event.to}:${event.cause}`] : [],
+    );
+    expect(causes.at(-1)).toBe('3>1:vehicleSwap');
+  });
+
+  it('weniger als 150 Ticks im neuen Fahrzeug: nur 1, bei der nächsten Prüfung dann 2', async () => {
+    const { r, robber, second } = await seenIn(4);
+    r.run(toCheck(r, robber) - (VEHICLE_SWAP_UNSEEN_TICKS - 50));
+    swap(r, robber, second);
+    r.run(toCheck(r, robber));
+    expect(r.heat.heatOf(robber)).toBe(3);
+    r.run(toCheck(r, robber));
+    expect(r.heat.heatOf(robber)).toBe(1);
+  });
+
+  it('beobachtet im neuen Fahrzeug: kein Absinken; zuletzt zu Fuß gesehen: kein Wechsel', async () => {
+    const { r, robber, second } = await seenIn(3);
+    swap(r, robber, second);
+    r.run(200);
+    r.heat.markObserved(robber);
+    r.run(toCheck(r, robber));
+    expect(r.heat.heatOf(robber)).toBe(3);
+    // Zu Fuß gesehen, danach eingestiegen: Es gibt kein Fahrzeug, nach dem jemand sucht.
+    const { r: r2, robber: walker, first } = await seenIn(3);
+    r2.vehicles.eject(walker, 'leave');
+    r2.run(toCheck(r2, walker) - 400);
+    r2.heat.markObserved(walker);
+    r2.run(1);
+    expect(r2.vehicles.board(walker, first, 0)).toBe(true);
+    r2.run(toCheck(r2, walker));
+    expect(r2.heat.heatOf(walker)).toBe(3);
+    r2.run(toCheck(r2, walker));
+    expect(r2.heat.heatOf(walker)).toBe(2);
+  });
+
+  it(`einmal in ${VEHICLE_SWAP_COOLDOWN_TICKS} Ticks, mit dem Kleidungswechsel zusammen höchstens 2`, async () => {
+    const { r, robber, first, second } = await seenIn(5);
+    swap(r, robber, second);
+    r.run(toCheck(r, robber));
+    expect(r.heat.heatOf(robber)).toBe(3);
+    // Im zweiten Fahrzeug gesehen, zurück ins erste: Die Abklingzeit läuft noch.
+    r.heat.markObserved(robber);
+    r.run(toCheck(r, robber));
+    expect(r.heat.heatOf(robber)).toBe(3);
+    swap(r, robber, first);
+    r.run(toCheck(r, robber));
+    expect(r.heat.heatOf(robber)).toBe(2);
+    expect(robber.comp.heat.swapReadyTick).toBeGreaterThan(r.h.world.tick);
+
+    // Kleidungs- und Fahrzeugwechsel in derselben Prüfung: 2, nicht 3.
+    const { r: r2, robber: other, second: car2 } = await seenIn(5);
+    swap(r2, other, car2);
+    r2.run(toCheck(r2, other) - 1);
+    other.comp.heat.disguise = true;
+    r2.run(1);
+    expect(r2.heat.heatOf(other)).toBe(3);
+  });
+
+  it('nie unter die Untergrenze: Mitfahrer eines Gesuchten bleiben bei 1', async () => {
+    const { r, robber, second } = await seenIn(3);
+    const { player: mate } = r.join('m');
+    r.heat.setHeat(mate, 2);
+    swap(r, robber, second);
+    expect(r.vehicles.board(mate, second, 1)).toBe(true);
+    expect(robber.comp.heat.floors.passenger).toBe(1);
+    r.run(toCheck(r, robber));
+    expect(r.heat.heatOf(robber)).toBe(1);
+    r.run(toCheck(r, robber));
+    expect(r.heat.heatOf(robber)).toBe(1);
+  });
+
+  it('Bytes mit und ohne Beobachtung im neuen Fahrzeug sind bis zur Prüfung gleich', async () => {
+    // HeatOracle (Abschnitt 7): Ein Client erfährt am eigenen Datenstrom nicht vor der Prüfung,
+    // ob der Wechsel zählt.
+    const record = async (
+      watched: boolean,
+    ): Promise<{ lines: string[]; check: number; after: number }> => {
+      const { r, robber, conn, second } = await seenIn(3);
+      const lines: string[] = [];
+      const send = conn.send.bind(conn);
+      conn.send = (bytes: Uint8Array): void => {
+        lines.push(`${r.h.world.tick}:${Buffer.from(bytes).toString('hex')}`);
+        send(bytes);
+      };
+      swap(r, robber, second);
+      const check = robber.comp.heat.nextCheckTick;
+      r.run(200);
+      if (watched) r.heat.markObserved(robber);
+      r.run(toCheck(r, robber) + 5);
+      return { lines, check, after: r.heat.heatOf(robber) };
+    };
+    const watched = await record(true);
+    const unseen = await record(false);
+    expect(watched.check).toBe(unseen.check);
+    const before = (lines: string[]): string[] =>
+      lines.filter((line) => Number(line.split(':')[0]) < watched.check);
+    expect(before(watched.lines).length).toBeGreaterThan(100);
+    expect(before(watched.lines)).toEqual(before(unseen.lines));
+    expect(watched.after).toBe(3);
+    expect(unseen.after).toBe(1);
   });
 });

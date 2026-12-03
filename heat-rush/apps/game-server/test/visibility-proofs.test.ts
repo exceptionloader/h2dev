@@ -7,7 +7,13 @@
  * Geprüft wird deshalb gegen die SimWorld als einzige Wahrheit: Was hier als blockiert gilt,
  * blockiert auch ihr Strahl, und die Berechnung liefert mit und ohne Beweise dieselben Zeilen.
  */
-import { FOGTEST_LEVEL, FOGTEST_MARKS, GRAYBOX_LEVEL, type LevelDef } from '@heatrush/content';
+import {
+  FOGTEST_LEVEL,
+  FOGTEST_MARKS,
+  GRAYBOX_LEVEL,
+  type BoxDef,
+  type LevelDef,
+} from '@heatrush/content';
 import { DOOR_ID_BASE } from '@heatrush/protocol';
 import { SimWorld } from '@heatrush/sim';
 import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
@@ -453,5 +459,113 @@ describe('Die Berechnung mit und ohne Beweise', () => {
     expect(stats.rays).toBeLessThanOrEqual(10 * (6 + 4) + 8);
     expect(stats.fallbacks).toBe(0);
     backend.dispose();
+  });
+});
+
+/**
+ * Seit M5: Port Solano liegt in Kacheln, level.boxes ist leer. Die Beweise ohne Strahl kannten
+ * bis zur Integration B nur level.boxes und hielten dort jede Strecke für frei: Der Server sah
+ * auf der ganzen Stadt durch jede Wand (gefunden mit Prüfung (b) von tools/fogcheck auf Port
+ * Solano, rund 40 % der übertragenen Paare). Seitdem bekommen die Beweise die Quader der
+ * Kacheln, ohne sie rechnet die Berechnung nur mit Strahlen.
+ */
+describe('Welt aus Kacheln: Die Beweise kennen die Wände der Kacheln', () => {
+  // Kachel 8/8 reicht von 0 bis 128 in x und z (Raster ab -1024, 128 m pro Kachel).
+  const TILE_BOXES: readonly BoxDef[] = [
+    { id: 'boden', kind: 'ground', center: [64, -0.5, 64], halfExtents: [64, 0.5, 64] },
+    { id: 'wand', kind: 'wall', center: [64, 3, 64], halfExtents: [20, 3, 0.2] },
+    // Ohne Kollision: zählt weder in der SimWorld noch in den Beweisen.
+    { id: 'schild', kind: 'deco', center: [90, 3, 64], halfExtents: [3, 3, 0.2] },
+  ];
+  const TILED_LEVEL: LevelDef = {
+    ...GRAYBOX_LEVEL,
+    boxes: [],
+    doors: [],
+    hideSpots: [],
+    tiled: {
+      tilesX: 16,
+      tilesZ: 16,
+      originX: -1024,
+      originZ: -1024,
+      manifestHash: '0'.repeat(64),
+      tiles: [],
+    },
+  };
+  const VIEWER = { x: 64, z: 50 };
+  const BEHIND = { x: 64, z: 80 };
+  // Die Linie vom Kopf geht an der Wand vorbei mitten durch das Schild (x 90 bei z 64).
+  const BESIDE = { x: 120, z: 80 };
+
+  let tiled: SimWorld;
+  beforeAll(async () => {
+    tiled = await SimWorld.createTiled(TILED_LEVEL);
+    tiled.loadTile(8, 8, TILE_BOXES);
+  });
+  afterAll(() => {
+    tiled.dispose();
+  });
+
+  function frameOf(target: { x: number; z: number }): VisFrame {
+    const frame = createVisFrame();
+    frame.tick = 1;
+    frame.count = 2;
+    for (const [slot, at] of [VIEWER, target].entries()) {
+      frame.flags[slot] = VisFlag.Target | VisFlag.Viewer;
+      frame.x[slot] = at.x;
+      frame.y[slot] = 0.05;
+      frame.z[slot] = at.z;
+      frame.yaw[slot] = slot === 0 ? 0 : 32768;
+      frame.reach[slot] = 2;
+      frame.viewRange[slot] = 250;
+    }
+    return frame;
+  }
+
+  function backend(tileBoxes?: readonly BoxDef[]): InlineVisibility {
+    return new InlineVisibility({
+      sim: tiled,
+      pvs: openPvs(GRAYBOX_LEVEL),
+      limits: resolveLimits({ fog: { raysPerPass: 1e9, raysGuaranteed: 0 } }),
+      ...(tileBoxes ? { tileBoxes } : {}),
+    });
+  }
+
+  it('beweist ohne die Quader der Kacheln nichts: Das leere Verzeichnis hielte alles für frei', () => {
+    const empty = new BoxOccluders(TILED_LEVEL);
+    expect(empty.size).toBe(0);
+    // Genau das war der Fehler: Die Strecke durch die Wand der Kachel gälte als frei.
+    expect(empty.free(VIEWER.x, 1.6, VIEWER.z, BEHIND.x, 1.3, BEHIND.z)).toBe(true);
+    const known = new BoxOccluders({
+      ...TILED_LEVEL,
+      boxes: TILE_BOXES.filter((b) => b.kind !== 'deco'),
+    });
+    expect(known.free(VIEWER.x, 1.6, VIEWER.z, BEHIND.x, 1.3, BEHIND.z)).toBe(false);
+    expect(known.blocks(VIEWER.x, 1.6, VIEWER.z, BEHIND.x, 1.3, BEHIND.z, -1)).toBe(true);
+    expect(blockedInSim(tiled, VIEWER.x, 1.6, VIEWER.z, BEHIND.x, 1.3, BEHIND.z)).toBe(true);
+  });
+
+  it('zeigt keine Figur hinter einer Wand aus einer Kachel, mit und ohne die Quader', () => {
+    const plain = backend();
+    const proven = backend(TILE_BOXES.filter((box) => box.kind !== 'deco'));
+    for (const visibility of [plain, proven]) {
+      visibility.submit(frameOf(BEHIND));
+      expect(visibility.row(0).state[1]! & VisBit.Potential).toBe(0);
+      expect(visibility.row(1).state[0]! & VisBit.Potential).toBe(0);
+    }
+    // Ohne die Quader geht jede Strecke als Strahl an die SimWorld, mit ihnen fast keine.
+    const rays = plain.stats().rays;
+    expect(rays).toBeGreaterThan(10);
+    expect(proven.stats().rays).toBeLessThan(rays);
+    plain.dispose();
+    proven.dispose();
+  });
+
+  it('Gegenprobe: Neben der Wand (hinter dem Schild ohne Kollision) sehen sich beide', () => {
+    for (const visibility of [backend(), backend(TILE_BOXES.filter((b) => b.kind !== 'deco'))]) {
+      visibility.submit(frameOf(BESIDE));
+      expect(visibility.row(0).state[1]).toBe(SEEN);
+      expect(visibility.row(1).state[0]).toBe(SEEN);
+      visibility.dispose();
+    }
   });
 });

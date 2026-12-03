@@ -3,7 +3,6 @@ import type { AddressInfo } from 'node:net';
 import type { ShotSink } from '@heatrush/anticheat';
 import { getLevel } from '@heatrush/content';
 import { MAX_CLIENT_MESSAGE_BYTES, TICK_MS } from '@heatrush/protocol';
-import { SimWorld } from '@heatrush/sim';
 import { WebSocketServer, type RawData, type WebSocket } from 'ws';
 import type { GameServerConfig } from './config';
 import { serverContentFor } from './content/loop.server';
@@ -19,6 +18,7 @@ import { WorkerVisibility, createVisibility } from './visibility/backend';
 import { loadPvs } from './visibility/pvs';
 import type { Pvs, VisibilityBackend } from './visibility/types';
 import type { RandomSource } from './world/random';
+import { createLevelWorld } from './world/tiles';
 
 /** Senke für Schuss-Datensätze. flush() schreibt Gesammeltes, aufgerufen nach jedem Tick. */
 export type ServerShotSink = ShotSink & { flush?(): void };
@@ -237,7 +237,8 @@ function toBytes(data: RawData): Uint8Array {
 export async function startGameServer(options: GameServerOptions): Promise<GameServer> {
   const level = getLevel(options.levelId);
   if (!level) throw new Error(`Unbekanntes Level ${options.levelId}`);
-  const world = await SimWorld.create(level);
+  // Seit M5: Levels mit Kacheln laden alle Kacheln und prüfen den Manifest-Hash (4.1).
+  const world = await createLevelWorld(level, options.tilesDir);
   const telemetry = options.telemetry ?? new ConsoleTelemetry();
   const limits = resolveLimits(options.limits);
   const content = serverContentFor(level.id, level.killY);
@@ -254,6 +255,9 @@ export async function startGameServer(options: GameServerOptions): Promise<GameS
     createVisibility({
       mode: options.visibilityWorker === true ? 'worker' : 'inline',
       sim: world,
+      // Der Worker baut seine eigene Welt: Ohne Verzeichnis sähe er auf einem Level mit Kacheln
+      // keine Wände und startete nicht (fail-closed, docs/design/M5.md 4.9).
+      tilesDir: options.tilesDir ?? null,
       pvs,
       limits,
     });

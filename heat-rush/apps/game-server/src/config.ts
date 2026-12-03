@@ -1,3 +1,5 @@
+import { fileURLToPath } from 'node:url';
+import { getLevel } from '@heatrush/content';
 import { Weather, type Env } from '@heatrush/protocol';
 import { MIN_SECRET_LENGTH } from '@heatrush/session';
 import { PLAYER_VIS_SLOTS } from './visibility/types';
@@ -28,6 +30,13 @@ export interface GameServerConfig {
    * Datei Pflicht, und passt sie nicht zum Level, startet der Server nicht. Ohne Angabe null.
    */
   pvsFile?: string | null;
+  /**
+   * Seit M5: Verzeichnis mit Manifest und Kollisions-Kacheln eines Levels mit Kacheln
+   * (TILES_DIR). Pflicht für solche Levels: Fehlt es oder passt der Manifest-Hash nicht,
+   * startet der Server nicht. Außerhalb von Produktion ohne Angabe das Verzeichnis, in das
+   * `pnpm map:build` schreibt (devTilesDir). Für Levels ohne Kacheln ohne Bedeutung.
+   */
+  tilesDir?: string | null;
   /**
    * Sichtbarkeit in einem eigenen Worker rechnen. In Produktion immer an: Ohne Worker startet
    * der Server dort nicht. Ohne Angabe aus (Berechnung im Haupt-Thread, für Tests).
@@ -134,6 +143,35 @@ function isPostgresUrl(value: string): boolean {
   return (url.protocol === 'postgres:' || url.protocol === 'postgresql:') && url.hostname !== '';
 }
 
+/**
+ * Wohin `pnpm map:build` die Kollisions-Kacheln eines Levels schreibt (tools/mapgen/dist/tiles).
+ * Nur Entwicklung und Tests: Ein Produktionsserver nennt TILES_DIR ausdrücklich, damit er nie
+ * still Kacheln aus einem Arbeitsverzeichnis lädt.
+ */
+export function devTilesDir(levelId: number): string {
+  return fileURLToPath(new URL(`../../../tools/mapgen/dist/tiles/${levelId}`, import.meta.url));
+}
+
+/**
+ * Liest TILES_DIR. Ein Level mit Kacheln braucht das Verzeichnis: In Produktion bricht der Start
+ * mit einer klaren Meldung ab, sonst gilt devTilesDir. Für Levels ohne Kacheln null.
+ */
+function tilesDirFromEnv(
+  env: NodeJS.ProcessEnv,
+  levelId: number,
+  production: boolean,
+): string | null {
+  const raw = (env.TILES_DIR ?? '').trim();
+  if (raw.length > 0) return raw;
+  if (getLevel(levelId)?.tiled === undefined) return null;
+  if (production) {
+    throw new Error(
+      `TILES_DIR fehlt: Level ${levelId} lädt seine Kollision aus Kacheln (Verzeichnis mit manifest.json, gebaut von pnpm map:build)`,
+    );
+  }
+  return devTilesDir(levelId);
+}
+
 /** Liest die Konfiguration aus Umgebungsvariablen und bricht bei unsicheren Werten ab. */
 export function loadConfig(env: NodeJS.ProcessEnv = process.env): GameServerConfig {
   const production = readNodeEnv(env) === 'production';
@@ -180,6 +218,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): GameServerConf
   } else {
     pvsFile = production ? `data/${levelId}.pvs` : null;
   }
+  const tilesDir = tilesDirFromEnv(env, levelId, production);
   const visibilityWorker = switchFromEnv(env, 'VIS_WORKER', production);
   if (production && !visibilityWorker) {
     throw new Error('VIS_WORKER=off ist in Produktion nicht erlaubt');
@@ -206,6 +245,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): GameServerConf
     requireDiscordTickets: production,
     ...(env.SHOT_LOG ? { shotLogFile: env.SHOT_LOG } : {}),
     pvsFile,
+    ...(tilesDir !== null ? { tilesDir } : {}),
     visibilityWorker,
     env: { weather, night: switchFromEnv(env, 'ENV_NIGHT', false) },
     ...ledgerFromEnv(env, production),

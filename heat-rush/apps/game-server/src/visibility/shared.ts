@@ -50,8 +50,8 @@ export const WorkerControl = {
 } as const;
 export type WorkerControl = (typeof WorkerControl)[keyof typeof WorkerControl];
 
-// Der Frame liegt als Felder gleicher Art hintereinander (128 Slots zu 27 Byte Nutzdaten in
-// einem Raster von 32): So lässt er sich mit set() in einem Stück kopieren.
+// Der Frame liegt als Felder gleicher Art hintereinander (seit M5 384 Slots zu 50 Byte
+// Nutzdaten): So lässt er sich mit set() in einem Stück kopieren.
 const FLOAT_BYTES = VIS_SLOTS * 4;
 const SHORT_BYTES = VIS_SLOTS * 2;
 const OFFSET_X = HEADER_BYTES;
@@ -59,13 +59,31 @@ const OFFSET_Y = OFFSET_X + FLOAT_BYTES;
 const OFFSET_Z = OFFSET_Y + FLOAT_BYTES;
 const OFFSET_REACH = OFFSET_Z + FLOAT_BYTES;
 const OFFSET_RANGE = OFFSET_REACH + FLOAT_BYTES;
-const OFFSET_YAW = OFFSET_RANGE + FLOAT_BYTES;
+const OFFSET_QX = OFFSET_RANGE + FLOAT_BYTES;
+const OFFSET_QY = OFFSET_QX + FLOAT_BYTES;
+const OFFSET_QZ = OFFSET_QY + FLOAT_BYTES;
+const OFFSET_QW = OFFSET_QZ + FLOAT_BYTES;
+const OFFSET_SPEED = OFFSET_QW + FLOAT_BYTES;
+const OFFSET_YAW = OFFSET_SPEED + FLOAT_BYTES;
 const OFFSET_PITCH = OFFSET_YAW + SHORT_BYTES;
 const OFFSET_HIDE = OFFSET_PITCH + SHORT_BYTES;
-const OFFSET_FLAGS = OFFSET_HIDE + SHORT_BYTES;
-const OFFSET_OCCLUDERS = OFFSET_FLAGS + VIS_SLOTS;
+const OFFSET_VEHICLE = OFFSET_HIDE + SHORT_BYTES;
+const OFFSET_FLAGS = OFFSET_VEHICLE + SHORT_BYTES;
+const OFFSET_MODEL = OFFSET_FLAGS + VIS_SLOTS;
+const OFFSET_OCCLUDERS = OFFSET_MODEL + VIS_SLOTS;
 const OFFSET_MASK = OFFSET_OCCLUDERS + VIS_OCCLUDER_BYTES;
 export const FRAME_BUFFER_BYTES = OFFSET_MASK + VIS_MASK_BYTES;
+
+/** Felder des Frames seit M5 (Fahrzeuge): Lage, Tempo, Modell, Fahrzeug eines Insassen. */
+function copyVehicleFields(target: VisFrame, source: VisFrame): void {
+  target.qx.set(source.qx);
+  target.qy.set(source.qy);
+  target.qz.set(source.qz);
+  target.qw.set(source.qw);
+  target.speed.set(source.speed);
+  target.vehicleSlot.set(source.vehicleSlot);
+  target.model.set(source.model);
+}
 
 /** So oft versucht der Haupt-Thread eine saubere Kopie, bevor er beim alten Stand bleibt. */
 const READ_ATTEMPTS = 8;
@@ -99,6 +117,13 @@ export class SharedFrame {
       yaw: new Uint16Array(buffer, OFFSET_YAW, VIS_SLOTS),
       pitch: new Int16Array(buffer, OFFSET_PITCH, VIS_SLOTS),
       hideSpot: new Uint16Array(buffer, OFFSET_HIDE, VIS_SLOTS),
+      qx: new Float32Array(buffer, OFFSET_QX, VIS_SLOTS),
+      qy: new Float32Array(buffer, OFFSET_QY, VIS_SLOTS),
+      qz: new Float32Array(buffer, OFFSET_QZ, VIS_SLOTS),
+      qw: new Float32Array(buffer, OFFSET_QW, VIS_SLOTS),
+      speed: new Float32Array(buffer, OFFSET_SPEED, VIS_SLOTS),
+      vehicleSlot: new Uint16Array(buffer, OFFSET_VEHICLE, VIS_SLOTS),
+      model: new Uint8Array(buffer, OFFSET_MODEL, VIS_SLOTS),
       flags: new Uint8Array(buffer, OFFSET_FLAGS, VIS_SLOTS),
       occluders: new Uint8Array(buffer, OFFSET_OCCLUDERS, VIS_OCCLUDER_BYTES),
     };
@@ -128,6 +153,7 @@ export class SharedFrame {
     target.yaw.set(source.yaw);
     target.pitch.set(source.pitch);
     target.hideSpot.set(source.hideSpot);
+    copyVehicleFields(target, source);
     target.flags.set(source.flags);
     target.occluders.set(source.occluders);
     if (mask) this.mask.set(mask);
@@ -192,6 +218,7 @@ export class SharedFrame {
       target.yaw.set(source.yaw);
       target.pitch.set(source.pitch);
       target.hideSpot.set(source.hideSpot);
+      copyVehicleFields(target, source);
       target.flags.set(source.flags);
       target.occluders.set(source.occluders);
       if (hasMask) mask.set(this.mask);
@@ -270,9 +297,11 @@ export class SharedResults {
     this.rowTick.set(rowTick);
     this.counters[0] = counters.passes;
     this.counters[1] = counters.rays;
-    this.counters[2] = counters.budgetExceeded;
+    this.counters[2] = counters.deferredPairs;
     this.counters[3] = counters.fallbacks;
     this.counters[4] = counters.invalidPairs;
+    this.counters[5] = counters.overBudget;
+    this.counters[6] = counters.aborted;
     const written = Atomics.load(header, ResultHeader.Durations);
     this.durations[written % DURATION_WINDOW] = durationMs;
     Atomics.store(header, ResultHeader.Durations, (written + 1) | 0);
@@ -318,13 +347,17 @@ export class SharedResults {
       const b = this.counters[2]!;
       const f = this.counters[3]!;
       const i = this.counters[4]!;
+      const o = this.counters[5]!;
+      const a = this.counters[6]!;
       // Dauern erst nach dem Vergleich übernehmen: Sie dürfen nicht doppelt gezählt werden.
       if (Atomics.load(header, ResultHeader.Sequence) !== before) continue;
       sink.counters.passes = p;
       sink.counters.rays = r;
-      sink.counters.budgetExceeded = b;
+      sink.counters.deferredPairs = b;
       sink.counters.fallbacks = f;
       sink.counters.invalidPairs = i;
+      sink.counters.overBudget = o;
+      sink.counters.aborted = a;
       // Ältere als ein Fenster sind überschrieben. Der Ring kann sich inzwischen weiterdrehen:
       // Dann steht hier eine neuere Dauer an der Stelle einer älteren, für die Verteilung ist
       // das unerheblich.
@@ -347,6 +380,11 @@ export interface VisibilityWorkerData {
   result: SharedArrayBuffer;
   /** Level der SimWorld, die der Worker sich baut. */
   level: LevelDef;
+  /**
+   * Seit M5: Verzeichnis der Kacheln eines gekachelten Levels (level.tiled), wie beim Haupt-Thread
+   * (world/tiles.ts). null: Das Level hat keine Kacheln.
+   */
+  tilesDir: string | null;
   fog: FogLimits;
   /**
    * Die PVS-Tabelle (bei der gebackenen Fassung ein dritter gemeinsamer Puffer, ohne Kopie).

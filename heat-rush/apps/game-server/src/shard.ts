@@ -1,4 +1,4 @@
-import type { Side } from '@heatrush/content';
+import { levelHashOf, type Side } from '@heatrush/content';
 import {
   ACTION_OK,
   ActionError,
@@ -10,7 +10,6 @@ import {
   TICK_RATE,
   decodeClientMessage,
   encodeServerMessage,
-  packEnv,
   peekHelloVersion,
   type ActionCode,
   type ActionMessage,
@@ -18,6 +17,7 @@ import {
   type HelloMessage,
   type InputDevice,
   type InputMessage,
+  type EnvMessage,
   type RoundMessage,
   RoundPhase,
 } from '@heatrush/protocol';
@@ -37,6 +37,7 @@ import type { EnvSystem as EnvApi, InterestSystem as InterestApi } from './syste
 import { ArrestSystem } from './systems/arrest';
 import { BountySystem } from './systems/bounty';
 import { CamerasSystem } from './systems/cameras';
+import { CollisionsSystem } from './systems/collisions';
 import { CombatSystem } from './systems/combat';
 import { CrimeSystem } from './systems/crime';
 import { DispatchSystem } from './systems/dispatch';
@@ -51,13 +52,21 @@ import { LifecycleSystem } from './systems/lifecycle';
 import { LootSystem } from './systems/loot';
 import { MovementSystem } from './systems/movement';
 import { ObjectsSystem } from './systems/objects';
+import { PedestriansSystem } from './systems/pedestrians';
+import { PtoolsSystem } from './systems/policetools';
 import { RoundSystem, type RoundTiming, type ShardEnd } from './systems/round';
 import { SoundSystem } from './systems/sound';
+import { StreetSystem } from './systems/streetcrime';
 import type { LeaveReason, System } from './systems/system';
+import { TrafficSystem } from './systems/traffic';
+import { VehiclesSystem } from './systems/vehicles';
 import {
+  emptyNpcShadow,
   NullTelemetry,
+  type NpcShadowRow,
   type StatName,
   type TelemetrySink,
+  type TickShareRow,
   type ViolationKind,
   type VisStatsRow,
 } from './telemetry';
@@ -155,15 +164,29 @@ class TickBudget {
 class ActionBudget {
   private readonly take: TickBudget;
   private readonly other: TickBudget;
+  /** Seit M5: jede Fahrzeug- und Polizei-Aktion mit eigenem Budget (docs/design/M5.md 2.3). */
+  private readonly callVehicle: TickBudget;
+  private readonly siren: TickBudget;
+  private readonly roadblock: TickBudget;
+  private readonly spikeStrip: TickBudget;
 
   constructor(limits: Limits) {
     this.take = new TickBudget(limits.actionRates.takePerSecond);
     this.other = new TickBudget(limits.actionRates.otherPerSecond);
+    const vehicle = limits.actionRates.vehiclePerSecond;
+    this.callVehicle = new TickBudget(vehicle);
+    this.siren = new TickBudget(vehicle);
+    this.roadblock = new TickBudget(vehicle);
+    this.spikeStrip = new TickBudget(vehicle);
   }
 
   refill(): void {
     this.take.refill();
     this.other.refill();
+    this.callVehicle.refill();
+    this.siren.refill();
+    this.roadblock.refill();
+    this.spikeStrip.refill();
   }
 
   /** Respawn hat kein eigenes Budget (nur das allgemeine der Verbindung). */
@@ -177,6 +200,14 @@ class ActionBudget {
       case ActionKind.Extract:
       case ActionKind.ChangeOutfit:
         return this.other.tryTake();
+      case ActionKind.CallVehicle:
+        return this.callVehicle.tryTake();
+      case ActionKind.Siren:
+        return this.siren.tryTake();
+      case ActionKind.Roadblock:
+        return this.roadblock.tryTake();
+      case ActionKind.SpikeStrip:
+        return this.spikeStrip.tryTake();
     }
   }
 }
@@ -218,13 +249,19 @@ export interface SystemOptions {
 
 /**
  * Feste Reihenfolge der Systeme pro Tick (ARCHITECTURE.md 2.3). Vor allen läuft Schritt 0
- * "Ledger-Ergebnisse" (Shard.tick), dann movement. Neue Spielsysteme werden hier eingetragen.
- * round steht vorn, damit alle anderen im selben Tick die neue Phase sehen. interest steht am
- * Ende und hat keinen eigenen Tick: net ruft interest.update() vor den Snapshots.
+ * "Ledger-Ergebnisse" (Shard.tick), dann der Bewegungsblock movement, vehicles, collisions,
+ * traffic, pedestrians (seit M5, docs/design/M5.md 4.1: Kollisionen nach dem Schritt aller
+ * Beteiligten). Neue Spielsysteme werden hier eingetragen. round steht direkt danach, damit alle
+ * anderen im selben Tick die neue Phase sehen. interest steht am Ende und hat keinen eigenen
+ * Tick: net ruft interest.update() vor den Snapshots.
  */
 export function createSystems(options: SystemOptions = {}): System[] {
   return [
     new MovementSystem(),
+    new VehiclesSystem(),
+    new CollisionsSystem(),
+    new TrafficSystem(),
+    new PedestriansSystem(),
     new RoundSystem({
       ...(options.round === undefined ? {} : { timing: options.round }),
       ...(options.roundId === undefined ? {} : { roundId: options.roundId }),
@@ -244,6 +281,8 @@ export function createSystems(options: SystemOptions = {}): System[] {
     new ExtractionSystem(),
     new DispatchSystem(),
     new BountySystem(),
+    new StreetSystem(),
+    new PtoolsSystem(),
     new SoundSystem(),
     new InterestSystem(),
   ];
@@ -255,7 +294,13 @@ export interface ShardStats {
   players: number;
   counters: Partial<Record<StatName, number>>;
   vis: VisStatsRow;
+  /** Seit M5 (4.11): Schattenregel je NPC-Art und Zeitanteile je System. */
+  npcShadow: NpcShadowRow;
+  tickShare: TickShareRow;
 }
+
+/** Pseudo-System für tick_share: alles nach den Systemen (Sichtbarkeit, interest, Snapshots). */
+const SHARE_NET = 'net';
 
 export interface ShardOptions {
   /** Statische Geometrie und Bewegung des Levels. */
@@ -354,9 +399,14 @@ export class Shard {
   private readonly snapshots: SnapshotWriter;
   private readonly interest: InterestApi;
   private readonly env: EnvApi;
+  /** Kennung der Level-Geometrie im Welcome (0 ohne Kacheln). */
+  private readonly levelHash: number;
   private readonly round: RoundSystem;
   /** Zuletzt an alle gemeldete Phase der Runde (Round bei jedem Wechsel). */
   private sentPhase: RoundPhase;
+  /** Wetter und Ausgangswetter der zuletzt an alle geschickten Env (Wechsel erkennen). */
+  private sentWeather = -1;
+  private sentFrom = -1;
   /** Zeitbudget für Take und für die übrigen neuen Aktionen, pro Figur (docs/design/M4.md 2.2). */
   private readonly actionBudgets = new Map<number, ActionBudget>();
   private readonly visFrame: VisFrame = createVisFrame();
@@ -366,6 +416,15 @@ export class Shard {
   private readonly slotReusableAt = new Float64Array(VIS_SLOTS);
   /** Aktionsart -> zuständiges System. */
   private readonly actionRoutes = new Map<ActionKind, System>();
+  /**
+   * tick_share (4.11): Summe und Höchstwert in ms je System seit drainStats, Index wie
+   * world.systems, dahinter net. Feste Felder statt Map: Das Messen selbst darf im Tick nichts
+   * anlegen. shareOf merkt die Systemliste, für die die Felder gelten (installSystems ersetzt sie).
+   */
+  private shareOf: readonly System[] = [];
+  private shareSum = new Float64Array(1);
+  private shareMax = new Float64Array(1);
+  private shareTicks = 0;
 
   /** Verbindungen in der Reihenfolge ihres Eintreffens (eine Map behält sie bei). */
   private readonly sessions = new Map<Connection, Session>();
@@ -458,6 +517,10 @@ export class Shard {
     this.world.installSystems(systems);
     this.interest = this.world.system<InterestApi>('interest');
     this.env = this.world.system<EnvApi>('env');
+    this.levelHash = levelHashOf(this.world.level);
+    const startEnv = this.env.current();
+    this.sentWeather = startEnv.weather;
+    this.sentFrom = startEnv.from;
     this.round = this.world.system<RoundSystem>('round');
     this.sentPhase = this.round.announcedPhase();
     this.snapshots = new SnapshotWriter(this.world);
@@ -796,6 +859,9 @@ export class Shard {
     // Geldautomat weist einen Spieler ohne Brecheisen oder Ladung sofort ab statt erst nach dem
     // Aufbrechen. Erst nach attach, weil crime.onJoin den Stand als unbekannt anlegt.
     this.world.findSystem<CrimeSystem>('crime')?.setGear(player, prybar, charges);
+    // Gekaufte Fahrzeuge aus derselben Buchung (docs/design/M5.md 5.2): Ohne sie gibt die Garage
+    // Modell 1 und 2 nicht heraus.
+    this.world.findSystem<VehiclesSystem>('vehicles')?.setVehicleSkus(player, result.data.vehicles);
   }
 
   /** Abgelehnter Beitritt: Grund nur als Kick-Grund, ohne Angaben aus dem Ledger. */
@@ -851,13 +917,16 @@ export class Shard {
         yaw: player.yaw,
         faction: player.faction,
         resumed,
-        env: packEnv(this.env.current()),
+        levelHash: this.levelHash,
         state: player.state,
       }),
     );
     // Round steht wie Welcome und ActionResult nicht im Mitschnitt: Sie kommt vor dem ersten
     // Interest-Protokoll und nennt keine Figur (nur die Zahl pro Seite).
     session.conn.send(encodeServerMessage(this.roundMessage()));
+    // Seit M5: Tageszeit und Wetter nach Welcome und Round (docs/design/M5.md 2.3). Env nennt
+    // ebenfalls keine Figur und steht wie Round nicht im Mitschnitt.
+    session.conn.send(encodeServerMessage(this.envMessage()));
     if (!this.actionBudgets.has(player.id)) {
       this.actionBudgets.set(player.id, new ActionBudget(this.limits));
     }
@@ -876,6 +945,31 @@ export class Shard {
       crew: Math.min(255, score.crew),
       police: Math.min(255, score.police),
     };
+  }
+
+  /** Nachricht Env mit dem Stand von env (nie das nächste Wetter, das kennt nur der Server). */
+  private envMessage(): EnvMessage {
+    return { type: 'env', ...this.env.current() };
+  }
+
+  /**
+   * Schickt Env an alle angemeldeten Verbindungen beim Beginn eines Wetterwechsels und alle
+   * limits.env.broadcastTicks Ticks. Der Client rechnet Tageszeit und Übergang dazwischen selbst.
+   */
+  private broadcastEnv(tick: number): void {
+    const env = this.env.current();
+    const changed = env.weather !== this.sentWeather || env.from !== this.sentFrom;
+    if (!changed && tick % this.limits.env.broadcastTicks !== 0) return;
+    this.sentWeather = env.weather;
+    this.sentFrom = env.from;
+    const bytes = encodeServerMessage({ type: 'env', ...env });
+    const capture = this.world.capture;
+    for (const session of this.sessions.values()) {
+      if (session.phase !== 'active' || !session.player) continue;
+      session.conn.send(bytes);
+      // Env nennt keine Figur. Sie steht trotzdem im Mitschnitt: jedes Byte nach dem Beitritt.
+      capture?.sent(tick, session.player, bytes);
+    }
   }
 
   /** Schickt Round an alle angemeldeten Verbindungen, wenn sich die Phase geändert hat. */
@@ -1191,8 +1285,22 @@ export class Shard {
       }
     }
 
-    // 1. movement, 2. Spielsysteme in fester Reihenfolge (createSystems).
-    for (const system of this.world.systems) system.tick?.(tick);
+    // 1. movement, 2. Spielsysteme in fester Reihenfolge (createSystems). Jedes System mit eigener
+    // Zeit für tick_share: Ein Budget je System (4.11) prüft man nur, wenn man es misst.
+    const systems = this.world.systems;
+    if (systems !== this.shareOf) this.resetShare(systems);
+    const shareSum = this.shareSum;
+    const shareMax = this.shareMax;
+    let mark = performance.now();
+    for (let i = 0; i < systems.length; i++) {
+      systems[i]!.tick?.(tick);
+      const now = performance.now();
+      const ms = now - mark;
+      mark = now;
+      shareSum[i]! += ms;
+      if (ms > shareMax[i]!) shareMax[i] = ms;
+    }
+    this.shareTicks++;
     this.broadcastRoundPhase();
     this.applyRoundEnd();
 
@@ -1222,6 +1330,37 @@ export class Shard {
       }
     }
     this.snapshots.endTick();
+    // Seit M5: Env nach den Snapshots des Ticks, damit der Mitschnitt sie nach dem
+    // Interest-Protokoll desselben Ticks führt.
+    this.broadcastEnv(tick);
+    const net = performance.now() - mark;
+    const last = shareSum.length - 1;
+    shareSum[last]! += net;
+    if (net > shareMax[last]!) shareMax[last] = net;
+  }
+
+  private resetShare(systems: readonly System[]): void {
+    this.shareOf = systems;
+    this.shareSum = new Float64Array(systems.length + 1);
+    this.shareMax = new Float64Array(systems.length + 1);
+    this.shareTicks = 0;
+  }
+
+  /** tick_share seit dem letzten Abholen, auf µs gerundet. Danach stehen die Felder auf 0. */
+  private drainShare(): TickShareRow {
+    const systems: TickShareRow['systems'] = {};
+    const round = (ms: number): number => Math.round(ms * 1000) / 1000;
+    for (let i = 0; i < this.shareSum.length; i++) {
+      const sumMs = round(this.shareSum[i]!);
+      if (sumMs === 0) continue;
+      const name = i < this.shareOf.length ? this.shareOf[i]!.name : SHARE_NET;
+      systems[name] = { sumMs, maxMs: round(this.shareMax[i]!) };
+    }
+    const row = { ticks: this.shareTicks, systems };
+    this.shareSum.fill(0);
+    this.shareMax.fill(0);
+    this.shareTicks = 0;
+    return row;
   }
 
   // -------------------------------------------------------------------------
@@ -1351,6 +1490,9 @@ export class Shard {
       players: this.sessionByPlayer.size,
       counters: this.world.stats.drain(),
       vis: this.world.visibility.stats(),
+      npcShadow:
+        this.world.findSystem<TrafficSystem>('traffic')?.drainShadowStats() ?? emptyNpcShadow(),
+      tickShare: this.drainShare(),
     };
   }
 }

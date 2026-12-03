@@ -35,6 +35,11 @@ export interface ApiConfig {
    * Game-Server). null: die neueste laufende Runde, solange es nur einen Shard gibt (bis M6).
    */
   shardId: string | null;
+  /**
+   * Nimmt `POST /api/perf-report` an (docs/design/M5.md 5.1, Schalter PERF_REPORT). Standard aus,
+   * in Produktion verboten: Die Route dient nur Messläufen in der Entwicklung und im Test.
+   */
+  perfReport: boolean;
 }
 
 function intFromEnv(
@@ -147,6 +152,17 @@ function ledgerFromEnv(
   return { ledger, databaseUrl };
 }
 
+function perfReportFromEnv(env: NodeJS.ProcessEnv, production: boolean): boolean {
+  const raw = (env.PERF_REPORT ?? '').trim().toLowerCase();
+  if (raw === '' || raw === 'off') return false;
+  if (raw !== 'on') throw new Error('PERF_REPORT muss "on" oder "off" sein');
+  if (production) {
+    // Messberichte sind Daten von Spielern, die niemand für den Betrieb braucht (M5 5.1).
+    throw new Error('PERF_REPORT=on ist mit NODE_ENV=production nicht erlaubt');
+  }
+  return true;
+}
+
 function shardIdFromEnv(env: NodeJS.ProcessEnv): string | null {
   const value = (env.SHARD_ID ?? '').trim();
   if (value.length === 0) return null;
@@ -227,5 +243,6 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): ApiConfig {
     allowedOrigins: originsFromEnv(env, production),
     ...ledgerFromEnv(env, production),
     shardId: shardIdFromEnv(env),
+    perfReport: perfReportFromEnv(env, production),
   };
 }

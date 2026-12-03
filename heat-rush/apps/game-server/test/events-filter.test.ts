@@ -116,7 +116,10 @@ describe('Zeugen und Handles', () => {
     h.ticks(4, everyone(all));
     const shooter = h.player('shooter');
     const since = h.world.tick;
-    h.world.emit({ event: shot(shooter.id), to: { kind: 'witnesses', of: [shooter.id] } });
+    h.world.emit({
+      event: shot(shooter.id),
+      to: { kind: 'witnesses', of: [{ kind: 'player', id: shooter.id }] },
+    });
     h.world.emit({ event: shot(shooter.id), to: { kind: 'player', id: shooter.id } });
     h.ticks(1, everyone(all));
 
@@ -143,7 +146,7 @@ describe('Zeugen und Handles', () => {
     const ben = h.player('b');
     h.world.emit({
       event: { type: EventType.Stunned, victim: ben.id },
-      to: { kind: 'witnesses', of: [ben.id] },
+      to: { kind: 'witnesses', of: [{ kind: 'player', id: ben.id }] },
     });
     h.ticks(1, everyone([a, b]));
     const [event] = received(a);
@@ -166,7 +169,7 @@ describe('Zeugen und Handles', () => {
       const since = h.world.tick;
       h.world.emit({
         event: { type: EventType.Died, victim: target.id },
-        to: { kind: 'witnesses', of: [target.id] },
+        to: { kind: 'witnesses', of: [{ kind: 'player', id: target.id }] },
       });
       h.ticks(1, everyone([watcher, targetConn]));
       const transmitted = interest.handleOf(h.player('watcher'), target) !== 0;
@@ -191,7 +194,10 @@ describe('Zeugen und Handles', () => {
     h.ticks(2, everyone([deadConn, other]));
     expect(h.handleOf(deadConn, otherPlayer)).toBe(0);
     const since = h.world.tick;
-    h.world.emit({ event: shot(otherPlayer.id), to: { kind: 'witnesses', of: [otherPlayer.id] } });
+    h.world.emit({
+      event: shot(otherPlayer.id),
+      to: { kind: 'witnesses', of: [{ kind: 'player', id: otherPlayer.id }] },
+    });
     h.world.emit({
       event: { type: EventType.Feed, kind: FeedKind.Knockout, actor: 'Wer', subject: 'Du' },
       to: { kind: 'player', id: dead.id },
@@ -238,7 +244,7 @@ describe('Verhüllte Fassung', () => {
       event: full,
       veiled,
       needs: [victim.id],
-      to: { kind: 'witnesses', of: [shooter.id] },
+      to: { kind: 'witnesses', of: [{ kind: 'player', id: shooter.id }] },
     });
     // HitConfirm verrät, dass da jemand steht: nur für den, der das Opfer übertragen bekommt.
     for (const viewer of [h.player('seer'), h.player('blind')]) {
@@ -288,16 +294,23 @@ describe('Verhüllte Fassung', () => {
       // Nennt eine Figur, die er nicht bekommt.
       { event: { type: EventType.Died, victim: unseen.id }, to: { kind: 'player', id: viewer.id } },
       // Braucht eine Figur, die er nicht bekommt, ohne verhüllte Fassung.
-      { event: shot(seen.id), needs: [unseen.id], to: { kind: 'witnesses', of: [seen.id] } },
+      {
+        event: shot(seen.id),
+        needs: [unseen.id],
+        to: { kind: 'witnesses', of: [{ kind: 'player', id: seen.id }] },
+      },
       // Auch die verhüllte Fassung nennt die Unbekannte.
       {
         event: shot(seen.id),
         needs: [unseen.id],
         veiled: { type: EventType.Stunned, victim: unseen.id },
-        to: { kind: 'witnesses', of: [seen.id] },
+        to: { kind: 'witnesses', of: [{ kind: 'player', id: seen.id }] },
       },
       // Zeuge wäre er nur über die Unbekannte.
-      { event: shot(unseen.id), to: { kind: 'witnesses', of: [unseen.id] } },
+      {
+        event: shot(unseen.id),
+        to: { kind: 'witnesses', of: [{ kind: 'player', id: unseen.id }] },
+      },
       // Eine Shard-ID, die es nicht gibt.
       {
         event: { type: EventType.Arrested, suspect: 9999, kind: ArrestKind.Taser },
@@ -308,7 +321,7 @@ describe('Verhüllte Fassung', () => {
     // Zum Vergleich ein Ereignis, das ankommen muss.
     h.world.emit({
       event: { type: EventType.Died, victim: seen.id },
-      to: { kind: 'witnesses', of: [seen.id] },
+      to: { kind: 'witnesses', of: [{ kind: 'player', id: seen.id }] },
     });
     h.ticks(1, everyone(all));
     expect(received(blind, since)).toEqual([
@@ -394,7 +407,10 @@ describe('Ereignisse und Snapshot gehören zusammen', () => {
     for (let tick = 0; tick < 4; tick++) {
       for (const conn of crowd) {
         const shooter = h.playerOf(conn);
-        h.world.emit({ event: shot(shooter.id), to: { kind: 'witnesses', of: [shooter.id] } });
+        h.world.emit({
+          event: shot(shooter.id),
+          to: { kind: 'witnesses', of: [{ kind: 'player', id: shooter.id }] },
+        });
       }
       const before = viewerConn.totalBytes;
       h.ticks(1, everyone(all));
@@ -423,7 +439,10 @@ describe('Ereignisse und Snapshot gehören zusammen', () => {
     h.ticks(4, everyone([slow, other]));
     const target = h.player('other');
     slow.buffered = DEFAULT_LIMITS.maxSendBufferBytes + 1;
-    h.world.emit({ event: shot(target.id), to: { kind: 'witnesses', of: [target.id] } });
+    h.world.emit({
+      event: shot(target.id),
+      to: { kind: 'witnesses', of: [{ kind: 'player', id: target.id }] },
+    });
     const ack = slow.lastSnapshot()!.tick;
     h.ticks(1, () => {
       h.input(slow, { ackTick: ack });
@@ -442,7 +461,7 @@ describe('Ereignisse und Snapshot gehören zusammen', () => {
 describe('Grenzen und Rang', () => {
   it('ordnet Spielstand vor eigener Spur, Geräusch und fremder Spur', () => {
     const player = { kind: 'player', id: 1 } as const;
-    const witnesses = { kind: 'witnesses', of: [2] } as const;
+    const witnesses = { kind: 'witnesses', of: [{ kind: 'player', id: 2 }] } as const;
     expect(EVENT_RANKS).toBe(4);
     expect(
       eventRank({ type: EventType.HitConfirm, zone: HitZone.Head, lethal: false }, player),
@@ -488,7 +507,10 @@ describe('Grenzen und Rang', () => {
     // Reihenfolge wie im Tick: erst das Gefecht (combat), danach die Systeme, die später laufen.
     const foreign = players.map((player) => shot(player.id, [player.id, 1, 2]));
     foreign.forEach((event, index) =>
-      h.world.emit({ event, to: { kind: 'witnesses', of: [players[index]!.id] } }),
+      h.world.emit({
+        event,
+        to: { kind: 'witnesses', of: [{ kind: 'player', id: players[index]!.id }] },
+      }),
     );
     const sounds: ServerEvent[] = [1, 5, 9].map((sector) => ({
       type: EventType.Sound,
@@ -507,7 +529,7 @@ describe('Grenzen und Rang', () => {
     for (const event of [...sounds, ...own, ...state]) h.world.emit({ event, to: toMe });
     h.world.emit({
       event: { type: EventType.Died, victim: players[0]!.id },
-      to: { kind: 'witnesses', of: [players[0]!.id] },
+      to: { kind: 'witnesses', of: [{ kind: 'player', id: players[0]!.id }] },
     });
     h.ticks(1, everyone(all));
 
@@ -590,8 +612,8 @@ describe('Grenzen und Rang', () => {
     const viewer = { id: 7, faction: Faction.Crew } as unknown as Player;
     const known = { has: (id: number): boolean => id === 2 };
     const few: OutgoingEvent[] = [
-      { event: shot(2), to: { kind: 'witnesses', of: [2] } },
-      { event: shot(3), to: { kind: 'witnesses', of: [3] } },
+      { event: shot(2), to: { kind: 'witnesses', of: [{ kind: 'player', id: 2 }] } },
+      { event: shot(3), to: { kind: 'witnesses', of: [{ kind: 'player', id: 3 }] } },
       {
         event: { type: EventType.HitConfirm, zone: HitZone.Head, lethal: false },
         veiled: shot(2),

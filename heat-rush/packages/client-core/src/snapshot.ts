@@ -1,10 +1,12 @@
 import {
   EntityField,
   ProtocolError,
-  SELF_FIELD_MASK,
   SelfField,
+  VehicleField,
   applyEntityRecord,
+  applyVehicleRecord,
   emptySelfState,
+  fullSelfMask,
   isTeamSlot,
   mergeSelf,
   type EntityState,
@@ -12,6 +14,7 @@ import {
   type SelfState,
   type SnapshotMessage,
   type TeamMarker,
+  type VehicleRecordState,
 } from '@heatrush/protocol';
 
 /** Eine Entität, deren Stand ein Snapshot geändert hat. */
@@ -27,11 +30,24 @@ export interface EntityUpdate {
   full: boolean;
 }
 
+/** Seit M5: ein Fahrzeug, dessen Stand ein Snapshot geändert hat (wie EntityUpdate). */
+export interface VehicleUpdate {
+  handle: number;
+  state: VehicleRecordState;
+  /** Neu, wieder übertragen oder versetzt: sofort an dieser Stelle zeigen. */
+  full: boolean;
+}
+
 /** Was ein Snapshot am Stand geändert hat. */
 export interface SnapshotChanges {
-  /** Vom Server entfernte Handles und Team-Plätze, seit M4 auch Taschen und Hubschrauber. */
+  /**
+   * Vom Server entfernte Handles und Team-Plätze, seit M4 auch Taschen und Hubschrauber, seit
+   * M5 auch Fahrzeuge.
+   */
   removed: readonly number[];
   updated: readonly EntityUpdate[];
+  /** Seit M5: Fahrzeuge mit neuem Stand. */
+  vehicles: readonly VehicleUpdate[];
   /** Türen und Container mit neuem Zustand. */
   objects: readonly ObjectRecord[];
 }
@@ -54,6 +70,8 @@ export class SnapshotState {
   readonly objects = new Map<number, ObjectRecord>();
   /** Teammitglieder ohne Sichtkontakt nach Team-Platz. */
   readonly team = new Map<number, TeamMarker>();
+  /** Seit M5: Stand jedes übertragenen Fahrzeugs nach Handle (nie zugleich unter entities). */
+  readonly vehicles = new Map<number, VehicleRecordState>();
   private selfState: SelfState | null = null;
   // Restzeit des Status, wie der Server sie zuletzt gesendet hat, und der Tick dazu.
   private statusTicks = 0;
@@ -71,7 +89,8 @@ export class SnapshotState {
    * keine Nachricht, die ihn neu anfordert, der Client muss sich neu verbinden.
    */
   apply(snapshot: SnapshotMessage): SnapshotChanges {
-    if (this.selfState === null && snapshot.selfMask !== SELF_FIELD_MASK) {
+    // Seit M5 hängt "ganz" vom Sitz ab: Insassen haben kein State, nur der Fahrer hat Drive.
+    if (this.selfState === null && snapshot.selfMask !== fullSelfMask(snapshot.self)) {
       throw new ProtocolError('Der erste Snapshot muss den ganzen eigenen Zustand tragen');
     }
     // Erst prüfen, dann ändern: Ein abgelehnter Snapshot lässt den Stand, wie er war.
@@ -81,9 +100,16 @@ export class SnapshotState {
         throw new ProtocolError('Delta für eine unbekannte Entität');
       }
     }
+    for (const record of snapshot.vehicles) {
+      if ((record.mask & VehicleField.Full) !== 0) continue;
+      if (!this.vehicles.has(record.handle) || snapshot.removed.includes(record.handle)) {
+        throw new ProtocolError('Delta für ein unbekanntes Fahrzeug');
+      }
+    }
 
     for (const handle of snapshot.removed) {
       this.entities.delete(handle);
+      this.vehicles.delete(handle);
       // Seit M4 stehen hier auch Taschen und der Hubschrauber (isRemovableId). Ihre IDs
       // überschneiden sich nicht mit Handles: Eine sichergestellte Tasche darf weder gezeichnet
       // noch anvisiert werden. Kommt sie im selben Snapshot neu, setzt "objects" sie unten wieder.
@@ -103,6 +129,18 @@ export class SnapshotState {
         full: (record.mask & EntityField.Full) !== 0,
       });
     }
+    const vehicles: VehicleUpdate[] = [];
+    for (const record of snapshot.vehicles) {
+      const state = applyVehicleRecord(this.vehicles.get(record.handle), record);
+      this.vehicles.set(record.handle, state);
+      // Ein Handle steht nie zugleich unter entities und vehicles (docs/design/M5.md 2.3).
+      this.entities.delete(record.handle);
+      vehicles.push({
+        handle: record.handle,
+        state,
+        full: (record.mask & VehicleField.Full) !== 0,
+      });
+    }
     for (const record of snapshot.objects) this.objects.set(record.id, record);
     for (const marker of snapshot.team) this.team.set(marker.slot, marker);
 
@@ -118,7 +156,7 @@ export class SnapshotState {
     }
     this.selfState = self;
     this.tick = snapshot.tick;
-    return { removed: snapshot.removed, updated, objects: snapshot.objects };
+    return { removed: snapshot.removed, updated, vehicles, objects: snapshot.objects };
   }
 
   /** Vergisst alles (neue Verbindung: Der Server beginnt wieder mit vollen Datensätzen). */
@@ -127,6 +165,7 @@ export class SnapshotState {
     this.entities.clear();
     this.objects.clear();
     this.team.clear();
+    this.vehicles.clear();
     this.selfState = null;
     this.statusTicks = 0;
     this.statusTick = 0;

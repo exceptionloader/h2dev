@@ -1,6 +1,6 @@
 /**
- * Alle Nachrichten zwischen Client und Server (Protokoll Version 4, siehe docs/design/M3.md und
- * docs/design/M4.md).
+ * Alle Nachrichten zwischen Client und Server (Protokoll Version 5, siehe docs/design/M3.md,
+ * docs/design/M4.md und docs/design/M5.md).
  * Der Snapshot steht in snapshot.ts.
  *
  * Wichtig für den Anti-Cheat: Es gibt eine feste, kleine Liste von Nachrichtentypen.
@@ -11,7 +11,12 @@
 import { ByteReader, ByteWriter, ProtocolError } from './codec';
 import {
   BUTTON_MASK,
+  CRASH_FORCE_MAX,
   EventType,
+  HitZone,
+  VEHICLE_MODEL_MAX,
+  VEHICLE_PAINT_COUNT,
+  WEATHER_RAMP_TICKS,
   ID_SELF,
   MAX_CLIENT_MESSAGE_BYTES,
   MAX_CONTENTS_ITEMS,
@@ -51,9 +56,11 @@ import {
   isSoundKind,
   isSoundRange,
   isTargetId,
+  isHandle,
   isTeamSlot,
   isValidActionParams,
-  isValidEnv,
+  isVehicleDamageCause,
+  isWeather,
   type ActionCode,
   type ActionKind,
   type ArrestKind,
@@ -62,7 +69,6 @@ import {
   type CrimeKind,
   type Faction,
   type FeedKind,
-  type HitZone,
   type IncidentState,
   type InputDevice,
   type KickReason,
@@ -72,6 +78,8 @@ import {
   type ShotImpact,
   type SoundKind,
   type SoundRange,
+  type VehicleDamageCause,
+  type Weather,
 } from './constants';
 import { SNAPSHOT_OP, decodeSnapshot, encodeSnapshot, type SnapshotMessage } from './snapshot';
 import { CHARACTER_STATE_BYTES, readState, writeState, type CharacterState } from './state';
@@ -91,6 +99,8 @@ export const ServerOp = {
   ActionResult: 0x86,
   /** Seit M4: Phase und Ende der Runde. */
   Round: 0x87,
+  /** Seit M5: Tageszeit und Wetter. */
+  Env: 0x88,
 } as const;
 
 // ---------------------------------------------------------------------------
@@ -299,9 +309,33 @@ export interface WelcomeMessage {
   faction: Faction;
   /** true: Die Verbindung hat eine Figur übernommen, die schon in der Welt stand (Reconnect). */
   resumed: boolean;
-  /** Wetter und Tageszeit des Shards (siehe packEnv). Der Client braucht sie für den Dunst. */
-  env: number;
+  /**
+   * Seit Protokoll 5: die ersten 4 Byte des SHA-256 über das Kachel-Manifest des Levels (als
+   * uint32, Big Endian gelesen). Passt er nicht zu den Kacheln des Clients, zeigt der Client
+   * "Neue Version, bitte neu laden" und trennt (Prompt Kapitel 10). 0 für Level ohne Kacheln.
+   * Wetter und Tageszeit stehen seitdem in der Nachricht Env.
+   */
+  levelHash: number;
   state: CharacterState;
+}
+
+/**
+ * Seit M5: Tageszeit und Wetter (docs/design/M5.md 2.3). Geht an jeden nach Welcome, an alle beim
+ * Beginn eines Wetterwechsels und alle 900 Ticks. Das nächste Wetter steht nie darin: Ein Client
+ * erfährt einen Wechsel erst, wenn er beginnt.
+ */
+export interface EnvMessage {
+  type: 'env';
+  /** Tick, zu dem dayPhase gilt. */
+  tick: number;
+  /** Tageszeit bei tick: 65536 Einheiten = ein Zyklus (DAY in packages/sim). */
+  dayPhase: number;
+  /** Wetter, zu dem der laufende Übergang führt (oder das gerade gilt). */
+  weather: Weather;
+  /** Wetter vor dem Übergang. Ohne Übergang (rampLeft = 0) gleich weather. */
+  from: Weather;
+  /** Verbleibende Ticks des Übergangs bei tick, 0..WEATHER_RAMP_TICKS. */
+  rampLeft: number;
 }
 
 /**
@@ -340,7 +374,10 @@ export interface ShotEvent {
   impact: ShotImpact;
 }
 
-/** Geht nur an den Schützen, und nur, wenn ihm das Opfer übertragen wird. */
+/**
+ * Geht nur an den Schützen, und nur, wenn ihm das Opfer übertragen wird. Seit M5 auch Karosserie
+ * (4) und Reifen (5) eines übertragenen Fahrzeugs, dann ist lethal immer false.
+ */
 export interface HitConfirmEvent {
   type: typeof EventType.HitConfirm;
   zone: HitZone;
@@ -424,6 +461,13 @@ export interface IncidentEvent {
   extract: number;
   exX: number;
   exZ: number;
+  /**
+   * Seit M5: Modell (1..7) des Fahrzeugs bei der letzten erlaubten Sichtung, 0 = zu Fuß oder
+   * unbekannt. So wirkt ein Fahrzeugwechsel (Prompt Kapitel 6) auch für Menschen.
+   */
+  seenModel: number;
+  /** Seit M5: Lack 0..15 dazu, 0 ohne Modell. */
+  seenPaint: number;
 }
 
 /** Seit M4: Gutschrift nach dem Commit. Geht nur an den Empfänger. */
@@ -452,6 +496,25 @@ export interface BookingEvent {
   code: BookingCode;
 }
 
+/**
+ * Seit M5: Aufprall eines Fahrzeugs. Geht an die Zeugen dieses Fahrzeugs, vehicle ist sein Handle
+ * beim Empfänger. Der andere Beteiligte steht nicht darin.
+ */
+export interface CrashEvent {
+  type: typeof EventType.Crash;
+  vehicle: number;
+  /** 1 leicht bis CRASH_FORCE_MAX schwer. */
+  force: number;
+}
+
+/** Seit M5: Schaden am eigenen Fahrzeug. Geht nur an die Insassen, nennt nur eine Richtung. */
+export interface VehicleDamageEvent {
+  type: typeof EventType.VehicleDamage;
+  amount: number;
+  fromYaw: number;
+  cause: VehicleDamageCause;
+}
+
 export type ServerEvent =
   | ShotEvent
   | HitConfirmEvent
@@ -465,7 +528,9 @@ export type ServerEvent =
   | IncidentEvent
   | PayoutEvent
   | LootLostEvent
-  | BookingEvent;
+  | BookingEvent
+  | CrashEvent
+  | VehicleDamageEvent;
 
 export interface EventsMessage {
   type: 'events';
@@ -506,7 +571,8 @@ export type ServerMessage =
   | KickMessage
   | EventsMessage
   | ActionResultMessage
-  | RoundMessage;
+  | RoundMessage
+  | EnvMessage;
 
 /** Opcode, Tick und Anzahl eines Events-Pakets. */
 export const EVENTS_HEADER_BYTES = 6;
@@ -558,13 +624,17 @@ export function eventSize(event: ServerEvent): number {
     case EventType.Feed:
       return 6 + textEncoder.encode(event.actor).length + textEncoder.encode(event.subject).length;
     case EventType.Incident:
-      return 18;
+      return 20;
     case EventType.Payout:
       return 11;
     case EventType.LootLost:
       return 7;
     case EventType.Booking:
       return 3;
+    case EventType.Crash:
+      return 4;
+    case EventType.VehicleDamage:
+      return 5;
   }
 }
 
@@ -604,6 +674,19 @@ function checkIncident(event: IncidentEvent): void {
   if (event.extract === 0 && (event.exX !== 0 || event.exZ !== 0)) {
     throw new ProtocolError('Ort eines Extraction-Punkts ohne Punkt');
   }
+  if (!isU8(event.seenModel) || event.seenModel > VEHICLE_MODEL_MAX) {
+    throw new ProtocolError('Unbekanntes Fahrzeug-Modell einer Sichtung');
+  }
+  if (!isU8(event.seenPaint) || event.seenPaint >= VEHICLE_PAINT_COUNT) {
+    throw new ProtocolError('Unbekannter Lack einer Sichtung');
+  }
+  // Ein Fahrzeug gibt es nur zu einer Sichtung, einen Lack nur zu einem Fahrzeug.
+  if (event.seenModel !== 0 && event.seenAge === SEEN_AGE_NONE) {
+    throw new ProtocolError('Fahrzeug einer Sichtung ohne Sichtung');
+  }
+  if (event.seenModel === 0 && event.seenPaint !== 0) {
+    throw new ProtocolError('Lack ohne Fahrzeug');
+  }
 }
 
 function checkEvent(event: ServerEvent): void {
@@ -614,6 +697,10 @@ function checkEvent(event: ServerEvent): void {
       break;
     case EventType.HitConfirm:
       if (!isHitZone(event.zone)) throw new ProtocolError('Unbekannte Trefferzone');
+      // Ein Fahrzeug stirbt nicht: Ein Treffer an Karosserie oder Reifen ist nie tödlich.
+      if (event.lethal && (event.zone === HitZone.Body || event.zone === HitZone.Tire)) {
+        throw new ProtocolError('Tödlicher Treffer an einem Fahrzeug');
+      }
       break;
     case EventType.Damage:
       break;
@@ -670,6 +757,20 @@ function checkEvent(event: ServerEvent): void {
     case EventType.Booking:
       if (!isBookingOp(event.op)) throw new ProtocolError('Unbekannte Buchung');
       if (!isBookingCode(event.code)) throw new ProtocolError('Unbekannter Stand einer Buchung');
+      break;
+    case EventType.Crash:
+      // Fahrzeuge haben nur Handles, auch das eigene (docs/design/M5.md 2.1).
+      if (!isHandle(event.vehicle)) throw new ProtocolError('Ungültiges Fahrzeug');
+      if (!Number.isInteger(event.force) || event.force < 1 || event.force > CRASH_FORCE_MAX) {
+        throw new ProtocolError('Stärke eines Aufpralls außerhalb des Bereichs');
+      }
+      break;
+    case EventType.VehicleDamage:
+      if (!isU8(event.amount) || event.amount === 0) {
+        throw new ProtocolError('Schaden außerhalb des Bereichs');
+      }
+      if (!isU16(event.fromYaw)) throw new ProtocolError('Richtung außerhalb des Bereichs');
+      if (!isVehicleDamageCause(event.cause)) throw new ProtocolError('Unbekannte Schadensursache');
       break;
   }
 }
@@ -730,7 +831,9 @@ function writeEvent(writer: ByteWriter, event: ServerEvent): void {
         .u8(event.seenAge)
         .u8(event.extract)
         .i16(event.exX)
-        .i16(event.exZ);
+        .i16(event.exZ)
+        .u8(event.seenModel)
+        .u8(event.seenPaint);
       break;
     case EventType.Payout:
       writer.u8(event.reason).u32(event.cash).u16(event.rep).u16(event.rank).u8(event.flags);
@@ -740,6 +843,12 @@ function writeEvent(writer: ByteWriter, event: ServerEvent): void {
       break;
     case EventType.Booking:
       writer.u8(event.op).u8(event.code);
+      break;
+    case EventType.Crash:
+      writer.u16(event.vehicle).u8(event.force);
+      break;
+    case EventType.VehicleDamage:
+      writer.u8(event.amount).u16(event.fromYaw).u8(event.cause);
       break;
   }
 }
@@ -821,7 +930,24 @@ function readEvent(reader: ByteReader): ServerEvent {
       const extract = reader.u8();
       const exX = reader.i16();
       const exZ = reader.i16();
-      event = { type, state, crime, heat, x, z, seenX, seenZ, seenAge, extract, exX, exZ };
+      const seenModel = reader.u8();
+      const seenPaint = reader.u8();
+      event = {
+        type,
+        state,
+        crime,
+        heat,
+        x,
+        z,
+        seenX,
+        seenZ,
+        seenAge,
+        extract,
+        exX,
+        exZ,
+        seenModel,
+        seenPaint,
+      };
       break;
     }
     case EventType.Payout: {
@@ -846,6 +972,19 @@ function readEvent(reader: ByteReader): ServerEvent {
       event = { type, op, code };
       break;
     }
+    case EventType.Crash: {
+      const vehicle = reader.u16();
+      const force = reader.u8();
+      event = { type, vehicle, force };
+      break;
+    }
+    case EventType.VehicleDamage: {
+      const amount = reader.u8();
+      const fromYaw = reader.u16();
+      const cause = reader.u8() as VehicleDamageCause;
+      event = { type, amount, fromYaw, cause };
+      break;
+    }
     default:
       throw new ProtocolError(`Unbekannter Ereignistyp ${type}`);
   }
@@ -861,8 +1000,8 @@ function readEvent(reader: ByteReader): ServerEvent {
 export function encodeServerMessage(message: ServerMessage): Uint8Array {
   switch (message.type) {
     case 'welcome': {
-      if (!isValidEnv(message.env)) throw new ProtocolError('Ungültige Umgebung');
-      const writer = new ByteWriter(17 + CHARACTER_STATE_BYTES);
+      if (!isU32(message.levelHash)) throw new ProtocolError('Ungültige Kennung des Levels');
+      const writer = new ByteWriter(20 + CHARACTER_STATE_BYTES);
       writer
         .u8(ServerOp.Welcome)
         .u16(message.protocolVersion)
@@ -873,7 +1012,7 @@ export function encodeServerMessage(message: ServerMessage): Uint8Array {
         .u16(message.yaw)
         .u8(message.faction)
         .u8(message.resumed ? 1 : 0)
-        .u8(message.env);
+        .u32(message.levelHash);
       writeState(writer, message.state);
       return writer.finish();
     }
@@ -913,10 +1052,36 @@ export function encodeServerMessage(message: ServerMessage): Uint8Array {
         .u8(message.crew)
         .u8(message.police)
         .finish();
+    case 'env':
+      checkEnv(message);
+      return new ByteWriter(ENV_MESSAGE_BYTES)
+        .u8(ServerOp.Env)
+        .u32(message.tick)
+        .u16(message.dayPhase)
+        .u8(message.weather)
+        .u8(message.from)
+        .u16(message.rampLeft)
+        .finish();
   }
 }
 
 export const ROUND_MESSAGE_BYTES = 9;
+export const ENV_MESSAGE_BYTES = 11;
+
+function checkEnv(message: EnvMessage): void {
+  if (!isU32(message.tick)) throw new ProtocolError('Tick außerhalb des Bereichs');
+  if (!isU16(message.dayPhase)) throw new ProtocolError('Tageszeit außerhalb des Bereichs');
+  if (!isWeather(message.weather) || !isWeather(message.from)) {
+    throw new ProtocolError('Unbekanntes Wetter');
+  }
+  if (!isU16(message.rampLeft) || message.rampLeft > WEATHER_RAMP_TICKS) {
+    throw new ProtocolError('Übergang außerhalb des Bereichs');
+  }
+  // Ohne Übergang trägt from nichts: Es muss dem Wetter gleichen, damit kein Feld Werte schmuggelt.
+  if (message.rampLeft === 0 && message.from !== message.weather) {
+    throw new ProtocolError('Wetter vor dem Übergang ohne Übergang');
+  }
+}
 
 function checkRound(message: RoundMessage): void {
   if (!isRoundPhase(message.phase)) throw new ProtocolError('Unbekannte Phase der Runde');
@@ -944,10 +1109,9 @@ export function decodeServerMessage(bytes: Uint8Array): ServerMessage {
       const yaw = reader.u16();
       const faction = readFaction(reader);
       const resumed = readFlag(reader, 'resumed');
-      const env = reader.u8();
+      const levelHash = reader.u32();
       const state = readState(reader);
       reader.expectEnd();
-      if (!isValidEnv(env)) throw new ProtocolError('Ungültige Umgebung');
       return {
         type: 'welcome',
         protocolVersion,
@@ -958,7 +1122,7 @@ export function decodeServerMessage(bytes: Uint8Array): ServerMessage {
         yaw,
         faction,
         resumed,
-        env,
+        levelHash,
         state,
       };
     }
@@ -1003,6 +1167,17 @@ export function decodeServerMessage(bytes: Uint8Array): ServerMessage {
       reader.expectEnd();
       const message: RoundMessage = { type: 'round', phase, endTick, joinOpen, crew, police };
       checkRound(message);
+      return message;
+    }
+    case ServerOp.Env: {
+      const tick = reader.u32();
+      const dayPhase = reader.u16();
+      const weather = reader.u8() as Weather;
+      const from = reader.u8() as Weather;
+      const rampLeft = reader.u16();
+      reader.expectEnd();
+      const message: EnvMessage = { type: 'env', tick, dayPhase, weather, from, rampLeft };
+      checkEnv(message);
       return message;
     }
     default:

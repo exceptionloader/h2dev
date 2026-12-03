@@ -1,4 +1,11 @@
-import { CAMERA, cameraPosition, type SimWorld, type Vec3 } from '@heatrush/sim';
+import {
+  CAMERA,
+  CHASE,
+  cameraPosition,
+  chaseCameraPosition,
+  type SimWorld,
+  type Vec3,
+} from '@heatrush/sim';
 
 /** Ist die Kamera näher am Drehpunkt, wird die eigene Figur ausgeblendet (sie füllte das Bild). */
 export const HIDE_SELF_DISTANCE = 0.6;
@@ -65,6 +72,30 @@ export function cameraPose(
     z: position.z,
     pivotDistance: Math.hypot(position.x - pivotX, position.y - pivotY, position.z - pivotZ),
   };
+}
+
+/** Verfolgerkamera: Lage und Neigung des Blicks (Bogenmaß, negativ nach unten). */
+export interface ChasePose extends CameraPose {
+  pitch: number;
+}
+
+/**
+ * Verfolgerkamera im Fahrzeug (docs/design/M5.md 6): 6 m hinter und 2,5 m über dem Fahrzeug in
+ * Blickrichtung der Eingabe, Wände schieben sie nach vorn (chaseCameraPosition, dieselbe Rechnung
+ * wie die Blickpunkte des Servers). Die Kamera blickt auf den Drehpunkt über dem Fahrzeug.
+ *
+ * @param vehicle Bodenpunkt des Fahrzeugs (dargestellt, nicht geraten)
+ * @param yaw Blickrichtung aus der Eingabe in Protokoll-Einheiten
+ */
+export function chaseCameraPose(world: SimWorld, vehicle: Vec3, yaw: number): ChasePose {
+  const position = chaseCameraPosition(world, vehicle, yaw);
+  const pivotY = vehicle.y + CHASE.pivotUp;
+  const horizontal = Math.hypot(position.x - vehicle.x, position.z - vehicle.z);
+  const pivotDistance = Math.hypot(horizontal, position.y - pivotY);
+  // Neigung zum Drehpunkt. Steht die Kamera (nach einer Wand) direkt darüber, nicht senkrecht
+  // nach unten blicken: höchstens 60°.
+  const pitch = -Math.min(Math.PI / 3, Math.atan2(position.y - pivotY, Math.max(0.5, horizontal)));
+  return { x: position.x, y: position.y, z: position.z, pivotDistance, pitch };
 }
 
 /**

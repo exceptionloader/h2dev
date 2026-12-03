@@ -230,8 +230,48 @@ describe('Laden', () => {
       offers: [
         { sku: 'tool.prybar', price: SHOP_OFFERS['tool.prybar'].price, max_qty: 1 },
         { sku: 'tool.prybar.charge', price: SHOP_OFFERS['tool.prybar.charge'].price, max_qty: 10 },
+        // Seit M5 (docs/design/M5.md 5.1): eigene Fahrzeuge, je Modell eines.
+        { sku: 'vehicle.compact', price: 2500, max_qty: 1 },
+        { sku: 'vehicle.sedan', price: 6000, max_qty: 1 },
       ],
     });
+  });
+
+  it('Fahrzeuge: je Modell eines, nur mit Guthaben, der nächste Beitritt meldet sie dem Shard', async () => {
+    const alice = await devLogin(test);
+    // 8.500 Cash vom Hehler (Faktor 0,9): genug für beide Fahrzeuge, nicht für ein zweites.
+    const ids = await (await shard()).lockerFor(alice.uid, [5000, 4445]);
+    await sell(alice, ids);
+    expect((await call(test, alice.session, 'GET', '/api/me')).json()).toMatchObject({
+      cash: 8500,
+    });
+    expect((await buy(alice, 'vehicle.compact', 2)).json()).toEqual({ error: 'limit' });
+    expect((await buy(alice, 'vehicle.van', 1)).statusCode).toBe(400);
+    const compact = await buy(alice, 'vehicle.compact', 1);
+    expect(compact.json()).toEqual({
+      balance: 6000,
+      inventory: [{ sku: 'vehicle.compact', qty: 1 }],
+    });
+    expect((await buy(alice, 'vehicle.compact', 1)).json()).toEqual({ error: 'limit' });
+    const sedan = await buy(alice, 'vehicle.sedan', 1);
+    expect(sedan.json()).toEqual({
+      balance: 0,
+      inventory: [
+        { sku: 'vehicle.compact', qty: 1 },
+        { sku: 'vehicle.sedan', qty: 1 },
+      ],
+    });
+    // Die Buchung enter des Shards liefert die Fahrzeug-SKUs (5.2), sortiert.
+    const next = await shard();
+    const entered = await next.ok({
+      kind: 'enter',
+      roundId: next.roundId,
+      uid: alice.uid,
+      side: 'crew',
+    });
+    expect(entered.vehicles).toEqual(['vehicle.compact', 'vehicle.sedan']);
+    // In der Stadt ist der Laden zu, auch für Fahrzeuge.
+    expect((await buy(alice, 'vehicle.sedan', 1)).json()).toEqual({ error: 'in_city' });
   });
 
   it('kauft nur mit Guthaben und nur bis zur Höchstmenge', async () => {

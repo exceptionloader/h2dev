@@ -28,6 +28,7 @@ import type {
   LootApi,
   MovementApi,
   RoundApi,
+  VehiclesApi,
 } from './api';
 import type { LeaveReason, System } from './system';
 
@@ -181,6 +182,7 @@ export class LifecycleSystem implements System {
   private heat: HeatApi | undefined;
   private loot: LootApi | undefined;
   private round: RoundApi | undefined;
+  private vehicles: VehiclesApi | undefined;
   private readonly spawnCount = { crew: 0, police: 0 };
   private readonly penalties = new Map<string, Penalty>();
 
@@ -193,6 +195,7 @@ export class LifecycleSystem implements System {
     this.heat = world.findSystem<HeatApi>('heat');
     this.loot = world.findSystem<LootApi>('loot');
     this.round = world.findSystem<RoundApi>('round');
+    this.vehicles = world.findSystem<VehiclesApi>('vehicles');
     for (const spawn of world.level.spawns) this.spawnCount[spawn.side]++;
   }
 
@@ -407,7 +410,7 @@ export class LifecycleSystem implements System {
     }
     this.world.emit({
       event: { type: EventType.Stunned, victim: target.id },
-      to: { kind: 'witnesses', of: [target.id] },
+      to: { kind: 'witnesses', of: [{ kind: 'player', id: target.id }] },
     });
     return true;
   }
@@ -442,7 +445,7 @@ export class LifecycleSystem implements System {
 
   /**
    * Beendet den Spawn-Schutz sofort: Schuss (combat), Aufheben von Beute (loot), Verlassen der
-   * Zone, Heat (tick), später das Einsteigen in ein Fahrzeug (M5).
+   * Zone, Heat (tick), seit M5 das Einsteigen in ein Fahrzeug (vehicles, Kapitel 6).
    */
   endProtection(player: Player): void {
     player.comp.life.protectedUntilTick = 0;
@@ -469,6 +472,8 @@ export class LifecycleSystem implements System {
     const cause = life.status;
     const count = this.spawnCount[player.side];
     const n = count > 0 ? world.random.int(count) : 0;
+    // Niemand steigt sitzend neu ein: Der Sitz wird frei, bevor die Figur an den Spawn kommt.
+    if (player.mount !== null) this.vehicles?.eject(player, 'leave');
     // Zurück in die Welt: Nur movement versetzt Figuren und hebt detached auf.
     this.movement.attach(
       player,
@@ -511,6 +516,14 @@ export class LifecycleSystem implements System {
       }
       if (comp.interact) this.interact.cancel(player, 'status');
     }
+    // Zelle und Extraction nehmen die Figur aus der Stadt: Ihr Sitz wird vorher frei (M5 4.10).
+    // In onJoin (wiederhergestellte Strafe) sitzt niemand.
+    if (
+      (status === PlayerStatus.Jailed || status === PlayerStatus.Extracted) &&
+      player.mount !== null
+    ) {
+      this.vehicles?.eject(player, 'leave');
+    }
     life.status = status;
     life.statusTicks = ticks;
     if (status !== PlayerStatus.Jailed && status !== PlayerStatus.Cuffed) life.jailReason = 0;
@@ -539,11 +552,14 @@ export class LifecycleSystem implements System {
     life.vanishTick = tick + this.world.limits.fog.deadVisibleTicks;
     this.enter(target, PlayerStatus.Dead, waitTicks);
     if (!announce) return;
+    // K. o. im Fahrzeug (docs/design/M5.md 4.10): Die Figur kommt am Ausstiegspunkt heraus, den
+    // vehicles sucht. Die Tasche liegt dann dort und nie im Fahrzeug.
+    if (target.mount !== null) this.vehicles?.eject(target, 'knockout');
     // K. o.: Die Beute fällt als Tasche an den Ort des Umfallens (docs/design/M4.md 4.7).
     this.loot?.dropAll(target, 'knockout');
     this.world.emit({
       event: { type: EventType.Died, victim: target.id },
-      to: { kind: 'witnesses', of: [target.id] },
+      to: { kind: 'witnesses', of: [{ kind: 'player', id: target.id }] },
     });
     this.feed(FeedKind.Knockout, source, target);
     this.world.telemetry.emit({

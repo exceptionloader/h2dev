@@ -8,12 +8,14 @@ import type { LedgerQueue, ShardLedgerQueue } from '../ledger/types';
 import type { Limits } from '../limits';
 import type { OutgoingEvent } from '../net/events';
 import type { CaptureSink } from '../net/interest';
-import type { WorldObject } from '../systems/api';
+import type { GarageDef, WorldObject } from '../systems/api';
 import type { System } from '../systems/system';
 import { StatCounters, type TelemetrySink, type ViolationKind } from '../telemetry';
 import type { Pvs, VisibilityBackend } from '../visibility/types';
+import { NpcStore } from './npcs';
 import type { Player } from './player';
 import type { RandomSource } from './random';
+import type { Vehicle } from './vehicle';
 
 export interface WorldOptions {
   sim: SimWorld;
@@ -34,6 +36,16 @@ export interface WorldOptions {
   onViolation?: (player: Player, kind: ViolationKind, weight: number, detail?: string) => void;
   /** Ledger-Warteschlange (seit M4). Standard: das Gerüst, das jede Buchung bestätigt. */
   ledger?: ShardLedgerQueue;
+}
+
+declare module '../content/types' {
+  interface ServerLevelDef {
+    /**
+     * Seit M5: Garagen mit Stellplatz (docs/design/M5.md 4.2). Nur im Server: Der Client erfährt
+     * eine Garage erst aus Zellen mit Sicht. Ohne Angabe: keine.
+     */
+    garages?: readonly GarageDef[];
+  }
 }
 
 /** Baut die Liste aller Welt-Objekte aus den öffentlichen und den Server-Daten des Levels. */
@@ -63,6 +75,10 @@ function collectObjects(level: LevelDef, content: ServerLevelDef): Map<number, W
       add({ kind: 'crimeTarget', id: def.id, position: { x, y, z }, def });
     }
   }
+  // Seit M5: Garagen. Der Zielpunkt ist der Schalter, nicht der Stellplatz.
+  for (const def of content.garages ?? []) {
+    add({ kind: 'garage', id: def.id, position: { ...def.position }, def });
+  }
   return objects;
 }
 
@@ -85,6 +101,9 @@ function namesEntityOrPlace(event: ServerEvent): boolean {
     case EventType.Payout:
     case EventType.LootLost:
     case EventType.Booking:
+    case EventType.Crash:
+    case EventType.VehicleDamage:
+      // Seit M5 auch Aufprall und Schaden am Fahrzeug: Sie nennen ein Fahrzeug.
       return true;
     default:
       return false;
@@ -127,11 +146,17 @@ export class World {
   readonly stats = new StatCounters();
   /** Ereignisse, die wegen MAX_PENDING_EVENTS verworfen wurden. */
   droppedEvents = 0;
+  /**
+   * Instanziierte NPCs (seit M5, docs/design/M5.md 4.1). Besitzer: traffic (Fahrzeuge) und
+   * pedestrians (Passanten). Alle anderen lesen nur.
+   */
+  readonly npcs = new NpcStore();
 
   private currentTick = 0;
   private readonly clock: () => number;
   private readonly onViolation: WorldOptions['onViolation'];
   private readonly playerMap = new Map<number, Player>();
+  private readonly vehicleMap = new Map<number, Vehicle>();
   private readonly systemMap = new Map<string, System>();
   private systemList: readonly System[] = [];
   private outbox: OutgoingEvent[] = [];
@@ -161,6 +186,14 @@ export class World {
   /** Alle Figuren in der Welt nach Shard-ID, auch solche ohne Verbindung (Reconnect-Frist). */
   get players(): ReadonlyMap<number, Player> {
     return this.playerMap;
+  }
+
+  /**
+   * Alle Fahrzeuge nach Vehicle.id (seit M5): Spielerfahrzeuge, Sperren und voll simulierte
+   * NPC-Fahrzeuge. Besitzer ist das System vehicles, nur es trägt ein und aus.
+   */
+  get vehicles(): ReadonlyMap<number, Vehicle> {
+    return this.vehicleMap;
   }
 
   /** Alle Systeme in Tick-Reihenfolge. */
@@ -245,6 +278,19 @@ export class World {
 
   removePlayer(player: Player): void {
     this.playerMap.delete(player.id);
+  }
+
+  // -------------------------------------------------------------------------
+  // Nur für das System vehicles
+  // -------------------------------------------------------------------------
+
+  addVehicle(vehicle: Vehicle): void {
+    if (this.vehicleMap.has(vehicle.id)) throw new Error(`Fahrzeug-ID ${vehicle.id} ist belegt`);
+    this.vehicleMap.set(vehicle.id, vehicle);
+  }
+
+  removeVehicle(vehicle: Vehicle): void {
+    this.vehicleMap.delete(vehicle.id);
   }
 
   /** Alle wartenden Ereignisse, in der Reihenfolge von emit. Danach ist der Ausgang leer. */

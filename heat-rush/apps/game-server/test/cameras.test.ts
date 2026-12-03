@@ -11,6 +11,7 @@ import {
 import type { CarrySummary, LootApi, MovementApi } from '../src/systems/api';
 import { CAMERA_CHECK_TICKS, type CamerasSystem } from '../src/systems/cameras';
 import type { DispatchSystem } from '../src/systems/dispatch';
+import type { VehiclesSystem } from '../src/systems/vehicles';
 import type { HeatSystem, LimitOverrides, Player } from '../src/index';
 import { createHarness, type FakeConnection, type Harness, type JoinOptions } from './helpers';
 
@@ -216,5 +217,51 @@ describe('Kameras: Strahl-Budget', () => {
     r.run(300);
     expect(r.cameras.raysCast - start).toBeLessThanOrEqual(perSecond * 10 + perSecond / 2);
     expect(r.cameras.raysCast - start).toBeGreaterThanOrEqual(perSecond * 9);
+  });
+});
+
+describe('Kameras: Fahrzeuge (docs/design/M5.md 4.7)', () => {
+  function seated(r: Rig, x: number, z: number, uids: string[]): Player[] {
+    const vehicles = r.h.system<VehiclesSystem>('vehicles');
+    const car = vehicles.spawn(2, { x, y: 0, z }, 0, 'owned');
+    if (!car) throw new Error('Kein Platz für das Fahrzeug');
+    return uids.map((uid, seat) => {
+      const player = r.robber(uid, x + 6, z, 1);
+      expect(vehicles.board(player, car, seat)).toBe(true);
+      return player;
+    });
+  }
+
+  it('ein Strahl zur Dachmitte erfasst alle Insassen, Insassen kosten keinen eigenen', async () => {
+    const r = await rig([cam(0, -30, 2.5, -40, NORTH)]);
+    const riders = seated(r, -30, -28, ['d', 'm', 'b']);
+    r.run(CAMERA_CHECK_TICKS - (r.h.world.tick % CAMERA_CHECK_TICKS));
+    const before = r.cameras.raysCast;
+    r.run(CAMERA_CHECK_TICKS * 3);
+    // Drei Durchläufe, ein Fahrzeug: drei Strahlen, nicht neun.
+    expect(r.cameras.raysCast - before).toBe(3);
+    for (const rider of riders) expect(r.cameras.sees(rider)).toBe(true);
+    // Beobachtet im Fahrzeug: heat merkt sich, worin (für den Fahrzeugwechsel, 4.10).
+    const vehicle = r.h.system<VehiclesSystem>('vehicles').vehicleOf(riders[0]!)!;
+    for (const rider of riders) expect(rider.comp.heat.seenVehicle).toBe(vehicle.id);
+  });
+
+  it('eine Wand vor dem Fahrzeug verdeckt alle Insassen', async () => {
+    const r = await rig([cam(0, 16, 2.5, -2, NORTH)]);
+    const riders = seated(r, 16, 15, ['d', 'm']);
+    r.run(CAMERA_CHECK_TICKS * 3);
+    for (const rider of riders) expect(r.cameras.sees(rider)).toBe(false);
+  });
+
+  it('außerhalb des Kegels oder ohne Belang: kein Strahl', async () => {
+    const r = await rig([cam(0, -30, 2.5, -40, NORTH)]);
+    const riders = seated(r, -30, -48, ['d']);
+    const calm = seated(r, -30, -25, ['k']);
+    r.heat.setHeat(calm[0]!, 0);
+    const before = r.cameras.raysCast;
+    r.run(CAMERA_CHECK_TICKS * 3);
+    expect(r.cameras.raysCast).toBe(before);
+    expect(r.cameras.sees(riders[0]!)).toBe(false);
+    expect(r.cameras.sees(calm[0]!)).toBe(false);
   });
 });

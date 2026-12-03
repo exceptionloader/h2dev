@@ -10,11 +10,13 @@ import { bakePvs, verifyPvs, type BakeResult } from '../src/index';
 import { Rng } from '../src/random';
 import { BakedPvs, decodePvs, serverLevelFor } from '../src/server';
 import {
+  SHAFT_CONTENT,
   STRIP_CONTENT,
   YARD_CONTAINER,
   YARD_CONTENT,
   YARD_DOOR,
   YARD_LEVEL,
+  shaftLevel,
   stripLevel,
 } from './levels';
 
@@ -396,6 +398,78 @@ describe('Bake des Graybox-Geländes', () => {
     // Unter der Bodenplatte mitten auf der Karte ist trotzdem kein gültiger Ort.
     expect(pvs.cellOf(20, -4, 20)).toBe(-1);
   });
+});
+
+/**
+ * Lässt eine Figur aus (x, z) mit Anlauf in Richtung yaw laufen, bis sie unter killY ist. Prüft in
+ * jedem Tick davor, dass sie eine gültige Zelle hat. Liefert ihren tiefsten Punkt.
+ */
+async function fallStaysValid(
+  level: LevelDef,
+  pvs: BakedPvs,
+  start: readonly [number, number],
+  yaw: number,
+): Promise<number> {
+  const sim = await SimWorld.create(level);
+  try {
+    let state: CharacterState = {
+      x: start[0],
+      y: 0.05,
+      z: start[1],
+      vx: 0,
+      vy: 0,
+      vz: 0,
+      flags: 0,
+    };
+    let lowest = state.y;
+    for (let tick = 0; tick < 300; tick++) {
+      state = sim.step(state, { moveX: 0, moveZ: MOVE_AXIS_MAX, yaw, buttons: Button.Sprint });
+      lowest = Math.min(lowest, state.y);
+      if (state.y < level.killY) break;
+      const cell = pvs.cellOf(state.x, state.y, state.z);
+      if (cell < 0) {
+        throw new Error(
+          `Figur ohne Zelle bei ${state.x.toFixed(2)}, ${state.y.toFixed(2)}, ${state.z.toFixed(2)}`,
+        );
+      }
+    }
+    return lowest;
+  } finally {
+    sim.dispose();
+  }
+}
+
+describe('Abgrund unter einem Dach (docs/OFFEN.md, Testlevel "Schacht")', () => {
+  // Eine kleine Öffnung mitten in einer Spalte und eine, die eine ganze Spalte (16 × 16 m) frei
+  // lässt: Dann gibt es in der Spalte selbst keinen Boden, nur das Dach darüber.
+  for (const [name, hole] of [
+    ['kleine Öffnung in einer Spalte', [2, 8, 2, 8]],
+    ['Öffnung über eine ganze Spalte', [16, 32, 16, 32]],
+  ] as const) {
+    it(`eine Figur, die in die ${name} fällt, hat bis zum Zurücksetzen eine gültige Zelle`, async () => {
+      const level = shaftLevel(hole);
+      const bake = await bakePvs({ level, content: SHAFT_CONTENT });
+      const pvs = decodePvs(bake.file, level, SHAFT_CONTENT);
+      expect(bake.stats.rejectedPoints).toBe(0);
+      const check = await verifyPvs({ level, pvs, pairs: 20_000 });
+      expect(check.violations + check.displacedViolations + check.invalidPositions).toBe(0);
+
+      // Von Westen, Süden und schräg in die Öffnung unter dem Dach laufen und fallen.
+      const [x0, x1, z0, z1] = hole;
+      const cx = (x0 + x1) / 2;
+      const cz = (z0 + z1) / 2;
+      for (const [start, yaw] of [
+        [[x0 - 4, cz], 16384],
+        [[cx, z0 - 4], 0],
+        [[x0 - 3, z0 - 3], 8192],
+      ] as const) {
+        // Die Figur ist wirklich gefallen, sonst prüfte der Test nichts.
+        expect(await fallStaysValid(level, pvs, start, yaw)).toBeLessThan(level.killY);
+      }
+      // Unter der Bodenplatte weit weg von der Öffnung ist trotzdem kein gültiger Ort.
+      expect(pvs.cellOf(-56, -4, -56)).toBe(-1);
+    });
+  }
 });
 
 /**

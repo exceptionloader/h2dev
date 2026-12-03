@@ -43,6 +43,14 @@ export interface ColumnScan {
   highest: number;
   /** Mindestens eine Senkrechte trifft gar keine Geometrie: ein Abgrund. */
   hasVoid: boolean;
+  /**
+   * Höchste Oberkante eines freien Abschnitts, der bis zur Unterkante des Rasters reicht und
+   * nicht auf Geometrie beginnt (-Infinity: keiner). Unter einer Bodenplatte liegt sie an deren
+   * Unterkante, unter den Flächen ringsum. Liegt sie höher als eine Standfläche daneben, ist
+   * dort eine Öffnung mit etwas darüber, etwa ein Dach über einem Schacht: ein Abgrund, auch wenn
+   * jede Senkrechte Geometrie trifft (docs/OFFEN.md, Abgrund unter einem Dach).
+   */
+  openTop: number;
 }
 
 /**
@@ -73,6 +81,8 @@ export class CellSampler {
   private readonly grounded = new Uint8Array(129);
   private freeCount = 0;
   private probeIsVoid = false;
+  /** Oberkante des freien Abschnitts ab der Unterkante ohne Boden darunter, sonst -Infinity. */
+  private probeOpenTop = -Infinity;
   /**
    * Pro Spalte zusätzliche Senkrechten (x, z hintereinander) über schmalen und gedrehten
    * Quadern. Eine Mauer von 0,4 m verfehlt das Gitter leicht, auf ihrer Krone kann aber eine
@@ -138,6 +148,10 @@ export class CellSampler {
     }
     this.freeCount = count;
     this.probeIsVoid = !touched;
+    this.probeOpenTop =
+      count > 0 && this.grounded[0] === 0 && this.free[0]! <= this.bottom + 1e-6
+        ? this.free[1]!
+        : -Infinity;
   }
 
   private probeX(column: number, index: number): number {
@@ -154,7 +168,9 @@ export class CellSampler {
     let lowest = Infinity;
     let highest = -Infinity;
     let hasVoid = false;
+    let openTop = -Infinity;
     const standing = (): void => {
+      if (this.probeOpenTop > openTop) openTop = this.probeOpenTop;
       for (let index = 0; index < this.freeCount; index++) {
         if (this.grounded[index] === 0) continue;
         const low = this.free[index * 2]!;
@@ -179,7 +195,7 @@ export class CellSampler {
         standing();
       }
     }
-    return { lowest, highest, hasVoid };
+    return { lowest, highest, hasVoid, openTop };
   }
 
   /**
@@ -187,7 +203,9 @@ export class CellSampler {
    *
    * Boden: die tiefste Standfläche der Spalte und ihrer Nachbarn (eine Figur am Rand steht mit
    * dem halben Körper in der Nachbarspalte). Neben einem Abgrund ist der Boden die Unterkante
-   * des Rasters: Wer von der Kante fällt, ist bis zum Zurücksetzen gültig unterwegs.
+   * des Rasters: Wer von der Kante fällt, ist bis zum Zurücksetzen gültig unterwegs. Ein Abgrund
+   * ist eine Spalte mit einer Senkrechten ohne Geometrie oder mit einer Öffnung nach unten, die
+   * über eine Standfläche der Spalte oder ihrer Nachbarn hinaufreicht (ColumnScan.openTop).
    *
    * Decke: die höchste Standfläche in Reichweite plus Sprunghöhe. Eine entfernte hohe Fläche
    * zählt nur so hoch, wie eine Figur von dort im Fallen noch ankommen kann.
@@ -212,6 +230,30 @@ export class CellSampler {
         (2 * MOVE.jumpSpeed) / MOVE.gravity;
       voidReach = Math.max(1, Math.ceil((fallTime * MOVE.sprintSpeed) / cellSize));
     }
+    // Abgründe: ohne Geometrie oder mit einer Öffnung über den Böden ringsum.
+    const abyss = new Uint8Array(this.columnCount);
+    for (let row = 0; row < rows; row++) {
+      for (let column = 0; column < columns; column++) {
+        const scan = scans[row * columns + column]!;
+        if (scan.hasVoid) {
+          abyss[row * columns + column] = 1;
+          continue;
+        }
+        if (scan.openTop === -Infinity) continue;
+        let nearLowest = Infinity;
+        for (let dz = -1; dz <= 1; dz++) {
+          for (let dx = -1; dx <= 1; dx++) {
+            const otherRow = row + dz;
+            const otherColumn = column + dx;
+            if (otherRow < 0 || otherRow >= rows || otherColumn < 0 || otherColumn >= columns) {
+              continue;
+            }
+            nearLowest = Math.min(nearLowest, scans[otherRow * columns + otherColumn]!.lowest);
+          }
+        }
+        if (scan.openTop > nearLowest) abyss[row * columns + column] = 1;
+      }
+    }
     for (let row = 0; row < rows; row++) {
       for (let column = 0; column < columns; column++) {
         const index = row * columns + column;
@@ -228,7 +270,8 @@ export class CellSampler {
             const scan = scans[otherRow * columns + otherColumn]!;
             const steps = Math.max(Math.abs(dx), Math.abs(dz));
             if (steps <= 1 && scan.lowest < floor) floor = scan.lowest;
-            if (steps <= voidReach && scan.hasVoid) nearVoid = true;
+            if (steps <= voidReach && abyss[otherRow * columns + otherColumn] === 1)
+              nearVoid = true;
             if (steps <= radius && Number.isFinite(scan.highest)) {
               const gap = Math.max(0, steps - 1) * cellSize;
               const height = scan.highest + CEILING_MARGIN - fallAfter(gap / MOVE.sprintSpeed);

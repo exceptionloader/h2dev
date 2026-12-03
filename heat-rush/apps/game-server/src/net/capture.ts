@@ -1,4 +1,6 @@
-import { PROTOCOL_VERSION } from '@heatrush/protocol';
+import { PROTOCOL_VERSION, isWeather, type Weather } from '@heatrush/protocol';
+import type { EnvState } from '@heatrush/sim';
+import type { EnvSystem } from '../systems/env';
 import type { Player } from '../world/player';
 import type { World } from '../world/world';
 import type { CaptureSink, InterestReason, InterestView } from './interest';
@@ -19,6 +21,13 @@ import type { CaptureSink, InterestReason, InterestView } from './interest';
 
 /** Kennung am Anfang jeder Mitschnitt-Datei und Version des Formats. */
 export const CAPTURE_MAGIC = 0x50435248; // "HRCP"
+/**
+ * Seit M5 gibt es die Arten Others (Fahrzeuge und NPCs) und Env (Wetter und Tageszeit) als
+ * eigene Datensätze, dazu im Frame je ein Bit für mitgeführtes Licht (4) und für den Sitz in
+ * einem Fahrzeug (8). In älteren Mitschnitten sind beide 0. Die bisherigen Datensätze
+ * sind unverändert, ein älterer Mitschnitt liest sich weiter, darum bleibt die Version
+ * (docs/OFFEN.md). Ein älterer Leser bricht an einer neuen Art mit "Unbekannter Datensatz" ab.
+ */
 export const CAPTURE_VERSION = 1;
 const HEADER_BYTES = 12;
 
@@ -30,6 +39,16 @@ export const CaptureKind = {
   Interest: 2,
   /** Eine Nachricht an einen Client, Byte für Byte. */
   Sent: 3,
+  /**
+   * Seit M5: Fahrzeuge und NPCs aus demselben interest.update(), direkt nach dem Datensatz
+   * Interest des Betrachters. Fehlt, wenn er keine bekommt.
+   */
+  Others: 4,
+  /**
+   * Seit M5: Wetter und Tageszeit wie in der Nachricht Env, direkt nach dem ersten Frame und
+   * nach jedem Frame, vor dem sich die Umgebung geändert hat. Gilt ab diesem Tick.
+   */
+  Env: 5,
 } as const;
 
 /** Gründe im Mitschnitt, in der Reihenfolge von InterestReason. Der Index + 1 steht in der Datei. */
@@ -41,6 +60,12 @@ export const CAPTURE_REASONS: readonly InterestReason[] = Object.freeze([
   'linger',
   'fallback',
   'workerDown',
+  // Seit M5: Fahrzeuge und NPCs (Datensatz Others).
+  'own',
+  'occupant',
+  'plan',
+  'real',
+  'shadow',
 ]);
 
 export interface CaptureFigure {
@@ -50,6 +75,16 @@ export interface CaptureFigure {
   connected: boolean;
   /** Absichtlich nicht in der Welt (Versteck, Zelle, tot): wird Fremden nie übertragen. */
   detached: boolean;
+  /**
+   * Seit M5: Licht, das die Figur mit sich trägt (Mündungsfeuer, Scheinwerfer), siehe
+   * EnvSystem.carriesLight. Ob sie in einer beleuchteten Zone steht, steht nicht hier.
+   */
+  light: boolean;
+  /**
+   * Seit M5: sitzt in einem Fahrzeug (player.mount). Dann liegen die Blickpunkte am Fahrzeug
+   * (docs/design/M5.md 4.9), die Lage ist der Sitzpunkt.
+   */
+  seated: boolean;
   /** 0 Crew, 1 Polizei. */
   faction: number;
   party: number;
@@ -86,11 +121,51 @@ export interface CaptureInterest {
   }[];
   /**
    * Objekt-IDs in Sicht: Türen, Container und Delikt-Ziele aus dem PVS, dahinter die Welt-Ziele
-   * (Taschen, Hubschrauber), die der Betrachter in diesem Tick bekommt.
+   * (Taschen, Hubschrauber, Nagelgurte), die der Betrachter in diesem Tick bekommt, und seit M5
+   * die Kameras, die er in diesem Tick neu bekommen darf (InterestView.cameras).
    */
   objects: number[];
   team: { target: number; slot: number }[];
 }
+
+/** Seit M5: Fahrzeuge und NPCs eines Betrachters aus demselben interest.update(). */
+export interface CaptureOthers {
+  kind: typeof CaptureKind.Others;
+  tick: number;
+  viewer: number;
+  /** Spielerfahrzeuge (Vehicle.id). */
+  vehicles: {
+    id: number;
+    handle: number;
+    tier: number;
+    fresh: boolean;
+    reason: InterestReason;
+  }[];
+  /** NPCs (Index im NpcStore) und ob der Betrachter den Schatten bekommt. */
+  npcs: {
+    index: number;
+    generation: number;
+    handle: number;
+    tier: number;
+    fresh: boolean;
+    shadow: boolean;
+    reason: InterestReason;
+  }[];
+}
+
+/** Seit M5: Wetter und Tageszeit ab diesem Tick (Felder wie in der Nachricht Env). */
+export interface CaptureEnv {
+  kind: typeof CaptureKind.Env;
+  tick: number;
+  env: EnvState;
+}
+
+/** Bytes eines Datensatzes Env. */
+export const CAPTURE_ENV_BYTES = 15;
+
+/** Bytes eines Fahrzeugs und eines NPCs im Datensatz Others. */
+export const CAPTURE_VEHICLE_BYTES = 7;
+export const CAPTURE_NPC_BYTES = 9;
 
 export interface CaptureSent {
   kind: typeof CaptureKind.Sent;
@@ -100,7 +175,8 @@ export interface CaptureSent {
   bytes: Uint8Array;
 }
 
-export type CaptureRecord = CaptureFrame | CaptureInterest | CaptureSent;
+export type CaptureRecord =
+  CaptureFrame | CaptureInterest | CaptureSent | CaptureOthers | CaptureEnv;
 
 const FIGURE_BYTES = 24;
 const DEFAULT_CHUNK_BYTES = 1 << 20;
@@ -113,6 +189,9 @@ const MAX_RECORD_BYTES = 1 << 16;
  */
 export class CaptureRecorder implements CaptureSink {
   private world: World | null = null;
+  private env: EnvSystem | undefined;
+  /** Zuletzt geschriebene Umgebung. EnvSystem ersetzt das Objekt bei jedem Wechsel. */
+  private lastEnv: EnvState | null = null;
   private chunk: Uint8Array;
   private view: DataView;
   private offset = 0;
@@ -148,10 +227,15 @@ export class CaptureRecorder implements CaptureSink {
   /** Gibt dem Recorder die Welt: Ab jetzt beginnt jeder Tick mit der Lage aller Figuren. */
   bind(world: World): void {
     this.world = world;
+    this.env = world.findSystem<EnvSystem>('env');
+    this.lastEnv = null;
   }
 
   interest(tick: number, viewer: Player, view: InterestView): void {
     this.frame(tick);
+    const vehicles = view.vehicles ?? [];
+    const npcs = view.npcs ?? [];
+    const cameras = view.cameras ?? [];
     const size =
       1 +
       4 +
@@ -159,10 +243,10 @@ export class CaptureRecorder implements CaptureSink {
       1 +
       view.entities.length * 7 +
       2 +
-      (view.objects.length + view.worldTargets.length) * 2 +
+      (view.objects.length + view.worldTargets.length + cameras.length) * 2 +
       1 +
       view.team.length * 3;
-    const out = this.reserve(size);
+    let out = this.reserve(size);
     let at = this.offset;
     out.setUint8(at, CaptureKind.Interest);
     out.setUint32(at + 1, tick, true);
@@ -177,9 +261,10 @@ export class CaptureRecorder implements CaptureSink {
       out.setUint8(at + 6, CAPTURE_REASONS.indexOf(entry.reason) + 1);
       at += 7;
     }
-    // Welt-Ziele stehen mit in der Objektliste: Ohne sie meldete tools/fogcheck jede Tasche und den
-    // Hubschrauber als Objekt ohne Sicht, und ein Leck dort fiele nicht auf.
-    out.setUint16(at, view.objects.length + view.worldTargets.length, true);
+    // Welt-Ziele und Kameras stehen mit in der Objektliste: Ohne sie meldete tools/fogcheck jede
+    // Tasche, jeden Gurt, den Hubschrauber und jede Kamera als Objekt ohne Sicht, und ein Leck
+    // dort fiele nicht auf.
+    out.setUint16(at, view.objects.length + view.worldTargets.length + cameras.length, true);
     at += 2;
     for (const object of view.objects) {
       out.setUint16(at, object.id, true);
@@ -189,12 +274,49 @@ export class CaptureRecorder implements CaptureSink {
       out.setUint16(at, id, true);
       at += 2;
     }
+    for (const id of cameras) {
+      out.setUint16(at, id, true);
+      at += 2;
+    }
     out.setUint8(at, view.team.length);
     at += 1;
     for (const member of view.team) {
       out.setUint16(at, member.target.id, true);
       out.setUint8(at + 2, member.slot);
       at += 3;
+    }
+    this.commit(at);
+    if (vehicles.length === 0 && npcs.length === 0) return;
+    // Seit M5: Fahrzeuge und NPCs, damit tools/fogcheck auch ihre Handles zuordnen kann.
+    // Art, Tick, Betrachter, dann je eine Zahl und die Einträge.
+    out = this.reserve(
+      11 + vehicles.length * CAPTURE_VEHICLE_BYTES + npcs.length * CAPTURE_NPC_BYTES,
+    );
+    at = this.offset;
+    out.setUint8(at, CaptureKind.Others);
+    out.setUint32(at + 1, tick, true);
+    out.setUint16(at + 5, viewer.id, true);
+    at += 7;
+    out.setUint16(at, vehicles.length, true);
+    at += 2;
+    for (const entry of vehicles) {
+      out.setUint16(at, entry.vehicle.id, true);
+      out.setUint16(at + 2, entry.handle, true);
+      out.setUint8(at + 4, entry.tier);
+      out.setUint8(at + 5, entry.fresh ? 1 : 0);
+      out.setUint8(at + 6, CAPTURE_REASONS.indexOf(entry.reason) + 1);
+      at += CAPTURE_VEHICLE_BYTES;
+    }
+    out.setUint16(at, npcs.length, true);
+    at += 2;
+    for (const entry of npcs) {
+      out.setUint16(at, entry.index, true);
+      out.setUint16(at + 2, entry.generation, true);
+      out.setUint16(at + 4, entry.handle, true);
+      out.setUint8(at + 6, entry.tier);
+      out.setUint8(at + 7, (entry.fresh ? 1 : 0) | (entry.shadow ? 2 : 0));
+      out.setUint8(at + 8, CAPTURE_REASONS.indexOf(entry.reason) + 1);
+      at += CAPTURE_NPC_BYTES;
     }
     this.commit(at);
   }
@@ -231,6 +353,7 @@ export class CaptureRecorder implements CaptureSink {
     const world = this.world;
     if (!world) return;
     const doors = world.sim.occluderIds();
+    const env = this.env;
     const out = this.reserve(1 + 4 + 1 + world.players.size * FIGURE_BYTES + 2 + doors.length * 2);
     let at = this.offset;
     out.setUint8(at, CaptureKind.Frame);
@@ -240,7 +363,13 @@ export class CaptureRecorder implements CaptureSink {
     for (const player of world.players.values()) {
       out.setUint16(at, player.id, true);
       out.setUint8(at + 2, player.visSlot);
-      out.setUint8(at + 3, (player.connected ? 1 : 0) | (player.detached ? 2 : 0));
+      out.setUint8(
+        at + 3,
+        (player.connected ? 1 : 0) |
+          (player.detached ? 2 : 0) |
+          (env !== undefined && env.carriesLight(player) ? 4 : 0) |
+          (player.mount !== null ? 8 : 0),
+      );
       out.setUint8(at + 4, player.faction);
       out.setUint16(at + 5, player.party, true);
       out.setFloat32(at + 7, player.state.x, true);
@@ -262,6 +391,25 @@ export class CaptureRecorder implements CaptureSink {
     }
     out.setUint16(countAt, closed, true);
     this.commit(at);
+    const state = env?.current();
+    if (state !== undefined && state !== this.lastEnv) {
+      this.lastEnv = state;
+      this.writeEnv(tick, state);
+    }
+  }
+
+  /** Datensatz Env: Tick, dann die Felder der Nachricht Env. */
+  private writeEnv(tick: number, env: EnvState): void {
+    const out = this.reserve(CAPTURE_ENV_BYTES);
+    const at = this.offset;
+    out.setUint8(at, CaptureKind.Env);
+    out.setUint32(at + 1, tick, true);
+    out.setUint32(at + 5, env.tick, true);
+    out.setUint16(at + 9, env.dayPhase, true);
+    out.setUint8(at + 11, env.weather);
+    out.setUint8(at + 12, env.from);
+    out.setUint16(at + 13, env.rampLeft, true);
+    this.commit(at + CAPTURE_ENV_BYTES);
   }
 
   /** Sorgt für size Bytes am Stück im aktuellen Puffer. Ein Datensatz wird nie geteilt. */
@@ -280,6 +428,17 @@ export class CaptureRecorder implements CaptureSink {
     this.totalBytes += end - this.offset;
     this.offset = end;
   }
+}
+
+function captureReason(value: number): InterestReason {
+  const reason = CAPTURE_REASONS[value - 1];
+  if (reason === undefined) throw new Error('Unbekannter Grund im Mitschnitt');
+  return reason;
+}
+
+function captureWeather(value: number): Weather {
+  if (!isWeather(value)) throw new Error('Unbekanntes Wetter im Mitschnitt');
+  return value;
 }
 
 /** Liest den Kopf einer Mitschnitt-Datei. Wirft, wenn es keine ist. */
@@ -323,6 +482,8 @@ export function* readCapture(bytes: Uint8Array): Generator<CaptureRecord> {
           visSlot: view.getUint8(at + 2),
           connected: (flags & 1) !== 0,
           detached: (flags & 2) !== 0,
+          light: (flags & 4) !== 0,
+          seated: (flags & 8) !== 0,
           faction: view.getUint8(at + 4),
           party: view.getUint16(at + 5, true),
           x: view.getFloat32(at + 7, true),
@@ -374,6 +535,49 @@ export function* readCapture(bytes: Uint8Array): Generator<CaptureRecord> {
         at += 3;
       }
       yield { kind, tick, viewer, entities, objects, team };
+    } else if (kind === CaptureKind.Others) {
+      const viewer = view.getUint16(at + 5, true);
+      at += 7;
+      const vehicleCount = view.getUint16(at, true);
+      at += 2;
+      const vehicles: CaptureOthers['vehicles'] = [];
+      for (let index = 0; index < vehicleCount; index++) {
+        vehicles.push({
+          id: view.getUint16(at, true),
+          handle: view.getUint16(at + 2, true),
+          tier: view.getUint8(at + 4),
+          fresh: view.getUint8(at + 5) !== 0,
+          reason: captureReason(view.getUint8(at + 6)),
+        });
+        at += CAPTURE_VEHICLE_BYTES;
+      }
+      const npcCount = view.getUint16(at, true);
+      at += 2;
+      const npcs: CaptureOthers['npcs'] = [];
+      for (let index = 0; index < npcCount; index++) {
+        const flags = view.getUint8(at + 7);
+        npcs.push({
+          index: view.getUint16(at, true),
+          generation: view.getUint16(at + 2, true),
+          handle: view.getUint16(at + 4, true),
+          tier: view.getUint8(at + 6),
+          fresh: (flags & 1) !== 0,
+          shadow: (flags & 2) !== 0,
+          reason: captureReason(view.getUint8(at + 8)),
+        });
+        at += CAPTURE_NPC_BYTES;
+      }
+      yield { kind, tick, viewer, vehicles, npcs };
+    } else if (kind === CaptureKind.Env) {
+      const env: EnvState = {
+        tick: view.getUint32(at + 5, true),
+        dayPhase: view.getUint16(at + 9, true),
+        weather: captureWeather(view.getUint8(at + 11)),
+        from: captureWeather(view.getUint8(at + 12)),
+        rampLeft: view.getUint16(at + 13, true),
+      };
+      at += CAPTURE_ENV_BYTES;
+      yield { kind, tick, env };
     } else if (kind === CaptureKind.Sent) {
       const viewer = view.getUint16(at + 5, true);
       const length = view.getUint16(at + 7, true);

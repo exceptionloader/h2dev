@@ -33,9 +33,11 @@ import {
   type Player,
   type RandomSource,
   type HeatSystem,
+  type Vehicle,
   type WorldObject,
 } from '../src/index';
 import type { InterestSystem } from '../src/systems/interest';
+import type { VehiclesSystem } from '../src/systems/vehicles';
 import {
   ScriptedVisibility,
   createHarness,
@@ -1242,5 +1244,102 @@ describe('Voraussetzungen der Szenen', () => {
       expect(h.sim.isInsideGeometry(x, 0.05, z), `${x}/${z}`).toBe(false);
     }
     expect(GRAYBOX_LEVEL.lightZones ?? []).toEqual([]);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Seit M5: Fahrzeuge (docs/design/M5.md 4.9, 8.4 Regel 3)
+// ---------------------------------------------------------------------------
+
+describe('Fahrzeuge im Interest (docs/design/M5.md 4.9)', () => {
+  function vehicles(): VehiclesSystem {
+    return h.system<VehiclesSystem>('vehicles');
+  }
+
+  function car(x: number, z: number): Vehicle {
+    const vehicle = vehicles().spawn(1, { x, y: 0, z }, 0, 'owned');
+    if (!vehicle) throw new Error('Kein Fahrzeug');
+    return vehicle;
+  }
+
+  const vehicleReason = (viewer: Player, vehicle: Vehicle): InterestReason | undefined =>
+    interest.view(viewer).vehicles?.find((candidate) => candidate.vehicle === vehicle)?.reason;
+
+  it('überträgt ein Fahrzeug nur mit Sichtlinie, ohne nie', async () => {
+    await setup();
+    visibility.defaultBits = 0;
+    const viewer = join('v');
+    put(viewer, 0, 0);
+    const parked = car(20, 0);
+    run(3);
+    expect(vehicleReason(viewer, parked)).toBeUndefined();
+    visibility.set(viewer, parked.visSlot, SEEN);
+    run(1);
+    expect(vehicleReason(viewer, parked)).toBe('potential');
+    // Angriff: Der Client kann keine Fahrzeuge anfordern. Ohne Sicht endet die Übertragung nach
+    // dem Nachlauf.
+    visibility.hide(viewer, parked.visSlot);
+    run(FOG.lingerTicks + 2);
+    expect(vehicleReason(viewer, parked)).toBeUndefined();
+  });
+
+  it('das eigene Fahrzeug kommt immer, auch ohne Sichtlinie (own)', async () => {
+    await setup();
+    visibility.defaultBits = 0;
+    const driver = join('d');
+    put(driver, 0, 0);
+    const ride = car(0, 0);
+    expect(vehicles().board(driver, ride, 0)).toBe(true);
+    run(2);
+    expect(vehicleReason(driver, ride)).toBe('own');
+    const handle = interest.handleOfRef(driver, { kind: 'vehicle', id: ride.id });
+    expect(handle).not.toBe(0);
+    // Ein voller Datensatz des Fahrzeugs, und Self.Seat nennt dasselbe Handle.
+    const full = conn(driver)
+      .snapshots()
+      .flatMap((s) => s.raw.vehicles)
+      .find((r) => r.handle === handle && (r.mask & 1) !== 0);
+    expect(full).toBeDefined();
+    expect(conn(driver).lastSnapshot()!.self.seat.vehicle).toBe(handle);
+  });
+
+  it('ein übertragener Insasse erzwingt sein Fahrzeug (occupant), die Sitze nennen nur gehaltene Handles', async () => {
+    await setup();
+    visibility.defaultBits = 0;
+    const viewer = join('v');
+    const driver = join('d');
+    const passenger = join('p');
+    put(viewer, 0, 0);
+    const ride = car(30, 0);
+    expect(vehicles().board(driver, ride, 0)).toBe(true);
+    expect(vehicles().board(passenger, ride, 1)).toBe(true);
+    // Der Betrachter sieht nur den Fahrer, nicht das Fahrzeug und nicht den Mitfahrer.
+    visibility.set(viewer, driver, SEEN);
+    run(3);
+    expect(vehicleReason(viewer, ride)).toBe('occupant');
+    const handle = interest.handleOfRef(viewer, { kind: 'vehicle', id: ride.id });
+    expect(handle).not.toBe(0);
+    const driverHandle = h.handleOf(viewer, driver);
+    expect(driverHandle).not.toBe(0);
+    expect(h.handleOf(viewer, passenger)).toBe(0);
+    // Der volle Datensatz des Fahrzeugs nennt den Fahrer, den Mitfahrer nicht.
+    const full = conn(viewer)
+      .snapshots()
+      .flatMap((s) => s.raw.vehicles)
+      .find((r) => r.handle === handle && (r.mask & 1) !== 0);
+    expect(full).toBeDefined();
+    expect(full!.seats).toEqual([driverHandle, 0, 0, 0]);
+  });
+
+  it('Fahrzeuge des eigenen Teams kommen immer (team)', async () => {
+    await setup();
+    visibility.defaultBits = 0;
+    const viewer = join('v', { party: 7 });
+    const mate = join('m', { party: 7 });
+    put(viewer, 0, 0);
+    const ride = car(100, 0);
+    expect(vehicles().board(mate, ride, 0)).toBe(true);
+    run(3);
+    expect(vehicleReason(viewer, ride)).toBe('team');
   });
 });

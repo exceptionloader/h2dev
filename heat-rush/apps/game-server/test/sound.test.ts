@@ -29,8 +29,16 @@ import {
   type Player,
   type Pvs,
   type System,
+  type Vehicle,
 } from '../src/index';
-import { MAX_QUEUED_NOISES, type SoundSystem } from '../src/systems/sound';
+import {
+  LOOP_INTERVAL_TICKS,
+  MAX_QUEUED_NOISES,
+  VEHICLE_SOUND_RANGE,
+  type SoundSystem,
+} from '../src/systems/sound';
+import type { VehiclesSystem } from '../src/systems/vehicles';
+import { VisBit } from '../src/visibility/types';
 import {
   createHarness,
   openPvs,
@@ -1126,5 +1134,102 @@ describe('Verstecke (docs/design/M3.md 4.7)', () => {
     expect(hide.phaseOf(hider.player)).toBe(HidePhase.Leaving);
     run(1);
     expect(heard(outside).slice(before)).toMatchObject([{ kind: SoundKind.Hide }]);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Seit M5: Fahrzeuge (docs/design/M5.md 4.9)
+// ---------------------------------------------------------------------------
+
+describe('Fahrzeuge: Motor, Sirene, Crash und Reifen', () => {
+  function vehicles(): VehiclesSystem {
+    return h.system<VehiclesSystem>('vehicles');
+  }
+
+  function spawnCar(x: number, z: number, origin: Vehicle['origin'] = 'owned'): Vehicle {
+    const car = vehicles().spawn(1, { x, y: 0, z }, 0, origin);
+    if (!car) throw new Error('Kein Fahrzeug');
+    return car;
+  }
+
+  it('Motor und Sirene kommen als Schleife höchstens 2-mal pro Sekunde, mit 60 und 150 m Reichweite', async () => {
+    await setupExact();
+    const driver = join('d', 'police');
+    const near = join('n');
+    const mid = join('m');
+    const far = join('f');
+    const car = spawnCar(0, 0);
+    expect(vehicles().board(driver.player, car, 0)).toBe(true);
+    car.siren = true;
+    place(near, 40, 0);
+    place(mid, 0, 100);
+    place(far, -200, 0);
+    run(90);
+    const engines = heard(near, SoundKind.Engine);
+    const sirens = heard(near, SoundKind.Siren);
+    // 3 Sekunden: höchstens 6 Schleifen je Art, und mindestens 5 (eine pro LOOP_INTERVAL_TICKS).
+    expect(engines.length).toBeGreaterThanOrEqual(90 / LOOP_INTERVAL_TICKS - 1);
+    expect(engines.length).toBeLessThanOrEqual(90 / LOOP_INTERVAL_TICKS);
+    expect(sirens.length).toBeGreaterThanOrEqual(90 / LOOP_INTERVAL_TICKS - 1);
+    expect(sirens.length).toBeLessThanOrEqual(90 / LOOP_INTERVAL_TICKS);
+    for (let i = 1; i < engines.length; i++) {
+      expect(engines[i]!.tick - engines[i - 1]!.tick).toBe(LOOP_INTERVAL_TICKS);
+    }
+    expect(VEHICLE_SOUND_RANGE.engine).toBe(60);
+    expect(VEHICLE_SOUND_RANGE.siren).toBe(150);
+    expect(heard(mid, SoundKind.Engine)).toEqual([]);
+    expect(heard(mid, SoundKind.Siren).length).toBeGreaterThanOrEqual(5);
+    expect(heard(far)).toEqual([]);
+  });
+
+  it('wer das Fahrzeug übertragen bekommt, hört es nicht: auch nicht der Fahrer selbst', async () => {
+    await setupExact();
+    const driver = join('d');
+    const watcher = join('w');
+    const blind = join('b');
+    const car = spawnCar(0, 0);
+    expect(vehicles().board(driver.player, car, 0)).toBe(true);
+    place(watcher, 10, 0);
+    place(blind, -10, 0);
+    h.visibility!.set(watcher.player, car.visSlot, VisBit.Potential | VisBit.Los);
+    run(45);
+    expect(heard(watcher, SoundKind.Engine)).toEqual([]);
+    expect(heard(driver, SoundKind.Engine)).toEqual([]);
+    expect(heard(blind, SoundKind.Engine).length).toBeGreaterThanOrEqual(2);
+  });
+
+  it('Crash und quietschende Reifen einmalig mit 80 und 40 m Reichweite', async () => {
+    await setupExact();
+    const near = join('n');
+    const mid = join('m');
+    const car = spawnCar(0, 0);
+    place(near, 30, 0);
+    place(mid, 60, 0);
+    run(2);
+    inTick = () => {
+      sound.vehicleNoise(car, SoundKind.Crash);
+      sound.vehicleNoise(car, SoundKind.Tires);
+    };
+    run(2);
+    expect(heard(near, SoundKind.Crash)).toHaveLength(1);
+    expect(heard(near, SoundKind.Tires)).toHaveLength(1);
+    expect(heard(mid, SoundKind.Crash)).toHaveLength(1);
+    expect(heard(mid, SoundKind.Tires)).toEqual([]);
+    // Ein geparktes Auto ohne Fahrer und ohne Sirene ist still.
+    expect(heard(near, SoundKind.Engine)).toEqual([]);
+  });
+
+  it('NPC-Fahrzeuge sind still: Ihr Geräusch verriete Fahrzeuge hinter Wänden (Schattenregel)', async () => {
+    await setupExact();
+    const listener = join('l');
+    const npc = spawnCar(0, 0, 'npc');
+    npc.siren = true;
+    place(listener, 10, 0);
+    inTick = () => {
+      sound.loop(npc, SoundKind.Engine);
+      sound.vehicleNoise(npc, SoundKind.Crash);
+    };
+    run(60);
+    expect(heard(listener)).toEqual([]);
   });
 });

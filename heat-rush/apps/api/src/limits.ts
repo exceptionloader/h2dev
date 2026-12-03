@@ -15,6 +15,9 @@ export const API_LIMITS = {
    */
   failedAuthPerMinute: 600,
   windowMs: 60_000,
+  /** Messberichte (`POST /api/perf-report`, docs/design/M5.md 5.1) pro Konto und Stunde. */
+  perfReportsPerHour: 6,
+  perfWindowMs: 3_600_000,
 } as const;
 
 export type LimitResult = { ok: true } | { ok: false; retryInS: number };

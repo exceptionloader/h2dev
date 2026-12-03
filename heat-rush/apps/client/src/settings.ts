@@ -1,5 +1,7 @@
 import { isLocale, type Locale } from '@heatrush/content';
+import { DEFAULT_VOLUMES, sanitizeVolumes, type Volumes } from './audio-model';
 import { DEFAULT_BINDINGS, parseBindings, type Bindings } from './bindings';
+import { isQualityChoice, type QualityChoice } from './quality';
 import type { KeyValueStore } from './storage';
 
 /** Schriftgröße in drei Stufen: klein, normal, groß. */
@@ -22,6 +24,10 @@ export interface Settings {
    * auch ohne: Er gehört zum Schuss und zeigt, wohin der nächste geht.
    */
   readonly screenShake: boolean;
+  /** Seit M5: Grafik-Profil. "auto" wählt nach Gerät (Handy niedrig, sonst mittel). */
+  readonly quality: QualityChoice;
+  /** Seit M5: Lautstärke von Musik, Effekten und Stimmen getrennt (Prompt 6a), je 0 bis 1. */
+  readonly volume: Volumes;
 }
 
 export const DEFAULT_SETTINGS: Settings = Object.freeze({
@@ -30,6 +36,8 @@ export const DEFAULT_SETTINGS: Settings = Object.freeze({
   sensitivity: 1,
   textSize: 1,
   screenShake: true,
+  quality: 'auto',
+  volume: DEFAULT_VOLUMES,
 });
 
 /** Die Versionsnummer steht im Schlüssel: Ein neues Format liest alte Einträge gar nicht erst. */
@@ -63,12 +71,15 @@ export function sanitizeSettings(value: unknown): Settings {
   const locale = read('locale');
   const textSize = read('textSize');
   const screenShake = read('screenShake');
+  const quality = read('quality');
   return Object.freeze({
     locale: isLocale(locale) ? locale : null,
     bindings: parseBindings(read('bindings')),
     sensitivity: clampSensitivity(read('sensitivity')),
     textSize: isTextSize(textSize) ? textSize : DEFAULT_SETTINGS.textSize,
     screenShake: typeof screenShake === 'boolean' ? screenShake : DEFAULT_SETTINGS.screenShake,
+    quality: isQualityChoice(quality) ? quality : DEFAULT_SETTINGS.quality,
+    volume: sanitizeVolumes(read('volume')),
   });
 }
 

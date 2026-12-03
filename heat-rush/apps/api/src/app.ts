@@ -16,6 +16,7 @@ import type { ApiConfig } from './config';
 import { createDiscordGateway, DiscordError, type DiscordGateway } from './discord';
 import { registerEconomyRoutes, type ApiLedger } from './economy';
 import { gameNameFor } from './names';
+import { ConsoleApiTelemetry, type ApiTelemetrySink } from './perf';
 import { NO_ROUNDS, type RoundDirectory } from './rounds';
 
 export const BODY_LIMIT_BYTES = 4096;
@@ -90,6 +91,11 @@ export interface AppDeps {
   ledger?: ApiLedger;
   /** Laufende Runde für /api/join und /api/me. Ohne Angabe kennt die API keine Runde. */
   rounds?: RoundDirectory;
+  /**
+   * Ziel der Zeilen `client_perf` (seit M5, nur mit PERF_REPORT=on). Standard: eine JSON-Zeile pro
+   * Bericht auf stdout. Tests fangen sie hierüber ab.
+   */
+  telemetry?: ApiTelemetrySink;
 }
 
 function setBaseHeaders(reply: FastifyReply): void {
@@ -169,6 +175,10 @@ export function buildApp(config: ApiConfig, deps: AppDeps = {}): FastifyInstance
     deps.sleep ?? ((ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms)));
   if (config.authMode === 'discord' && !config.instanceCheck && production) {
     throw new Error('Die Instanzprüfung darf in Produktion nicht abgeschaltet sein');
+  }
+  if (config.perfReport && production) {
+    // Zweite Sperre neben loadConfig: Messberichte nur in Entwicklung und Test (M5 5.1).
+    throw new Error('PERF_REPORT=on ist in Produktion nicht erlaubt');
   }
   const allowedOrigins = config.allowedOrigins === null ? null : new Set(config.allowedOrigins);
   const discord = config.authMode === 'discord' ? resolveDiscord(config, deps) : null;
@@ -344,7 +354,17 @@ export function buildApp(config: ApiConfig, deps: AppDeps = {}): FastifyInstance
     }
 
     // Konto, Schließfach, Hehler und Laden (seit M4): nur mit Sitzung.
-    registerEconomyRoutes(routes, { secret, ledger, rounds, now });
+    // Messberichte (seit M5) nur mit PERF_REPORT=on, sonst gibt es die Route nicht.
+    const perfTelemetry = config.perfReport
+      ? (deps.telemetry ?? new ConsoleApiTelemetry())
+      : undefined;
+    registerEconomyRoutes(routes, {
+      secret,
+      ledger,
+      rounds,
+      now,
+      ...(perfTelemetry === undefined ? {} : { perfTelemetry }),
+    });
   });
 
   return app;

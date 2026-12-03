@@ -12,6 +12,9 @@ import {
   SelfFlag,
   ShotImpact,
   emptyCarry,
+  emptyDrive,
+  emptyPolice,
+  emptySeat,
   emptyExtract,
   packLook,
   type SelfState,
@@ -70,6 +73,10 @@ function self(overrides: Partial<SelfState> = {}): SelfState {
     carry: emptyCarry(),
     extract: emptyExtract(),
     charges: 0,
+    // Seit Protokoll 5 (M5): Sitz, Fahrzeugzustand und Polizei-Werkzeuge.
+    seat: emptySeat(),
+    drive: emptyDrive(),
+    police: emptyPolice(),
     ...overrides,
   };
 }

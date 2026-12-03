@@ -91,6 +91,8 @@ export interface WorldEventSink {
   ownShot(tick: number, weapon: WeaponDef): void;
   /** Treffer an der eigenen Figur. */
   damaged(): void;
+  /** Abzug bei leerem Magazin (vorhergesagt, einmal pro Tastendruck). */
+  dryFire(): void;
 }
 
 export interface CombatView {
@@ -203,6 +205,7 @@ export class CombatController {
     if (prediction.dryFire) {
       this.pendingClicks++;
       this.stats.dryFires++;
+      this.sink.dryFire();
     }
     this.surrenderState = surrenderHint(sample.buttons, view.side, view.self);
     this.surrender.update(this.surrenderState === 'holding');

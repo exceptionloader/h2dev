@@ -23,6 +23,33 @@ export interface TouchInteract {
   readonly progress: number | null;
 }
 
+/**
+ * Seit M5: Knöpfe der Polizei-Werkzeuge. Sie erscheinen nur, wenn sie gerade möglich sind
+ * (Sirene am Steuer eines Dienstwagens, Sperre mit Stelle und ohne Abklingzeit, Nagelgurt zu
+ * Fuß mit Gurt in der Hand). Ein Druck ist nur ein Wunsch, der Server prüft alles.
+ */
+export type TouchTool = 'siren' | 'roadblock' | 'spike';
+const TOUCH_TOOLS: readonly TouchTool[] = ['siren', 'roadblock', 'spike'];
+const TOOL_LABELS: Readonly<Record<TouchTool, Message>> = Object.freeze({
+  siren: msg('police.siren'),
+  roadblock: msg('police.roadblock'),
+  spike: msg('police.spikeLay'),
+});
+const TOOL_ICONS: Readonly<Record<TouchTool, IconName>> = Object.freeze({
+  siren: 'siren',
+  roadblock: 'roadblock',
+  spike: 'spike',
+});
+/** Knöpfe ohne Wirkung im Fahrzeug: Sie verschwinden dort (M5.md 6, Touch). */
+const HIDDEN_WHEN_DRIVING: readonly TouchButton[] = [
+  'fire',
+  'aim',
+  'reload',
+  'switchWeapon',
+  'surrender',
+];
+const HANDBRAKE_LABEL = msg('drive.handbrake');
+
 const IDLE_INTERACT: TouchInteract = Object.freeze({
   icon: 'interact',
   label: msg('touch.interact'),
@@ -77,6 +104,9 @@ export class TouchControls {
   private stickShown = false;
   private radius = 1;
   private enabled = false;
+  private driving = false;
+  private readonly tools = new Map<TouchTool, HTMLElement>();
+  private onTool: ((tool: TouchTool) => void) | null = null;
 
   constructor(private readonly tracker: DeviceTracker) {
     this.state = new TouchState(window.innerWidth, 1);
@@ -100,6 +130,19 @@ export class TouchControls {
       this.root.append(button);
     }
 
+    for (const tool of TOUCH_TOOLS) {
+      const button = el('div', `touch-button touch-tool touch-${tool}`);
+      button.dataset.tool = tool;
+      button.setAttribute('role', 'button');
+      bindText(button, TOOL_LABELS[tool], 'aria-label');
+      const label = el('span', 'touch-label');
+      bindText(label, TOOL_LABELS[tool]);
+      button.append(icon(TOOL_ICONS[tool]), label);
+      button.hidden = true;
+      this.tools.set(tool, button);
+      this.root.append(button);
+    }
+
     const root = this.root;
     root.addEventListener('pointerdown', (event) => {
       if (event.pointerType === 'touch') {
@@ -115,6 +158,12 @@ export class TouchControls {
         root.setPointerCapture(event.pointerId);
       } catch {
         // Der Zeiger ist schon wieder weg. Dann kommt auch kein weiteres Ereignis.
+      }
+      const toolHit = event.target instanceof Element ? event.target.closest('[data-tool]') : null;
+      const tool = toolHit instanceof HTMLElement ? toolHit.dataset.tool : undefined;
+      if (tool === 'siren' || tool === 'roadblock' || tool === 'spike') {
+        this.onTool?.(tool);
+        return;
       }
       const hit = event.target instanceof Element ? event.target.closest('[data-touch]') : null;
       const name = hit instanceof HTMLElement ? hit.dataset.touch : undefined;
@@ -182,6 +231,35 @@ export class TouchControls {
       if (next.progress === null) button.style.removeProperty('--progress');
       else button.style.setProperty('--progress', next.progress.toFixed(3));
       button.classList.toggle('busy', next.progress !== null);
+    }
+  }
+
+  /**
+   * Seit M5: im Fahrzeug. Die Sprungtaste heißt dann Handbremse (input-state.ts), Waffenknöpfe
+   * verschwinden. Der linke Stick lenkt und gibt Gas, wie zu Fuß die Bewegung.
+   */
+  setDriving(driving: boolean): void {
+    if (driving === this.driving) return;
+    this.driving = driving;
+    for (const name of HIDDEN_WHEN_DRIVING) {
+      const button = this.buttons.get(name);
+      if (button) button.hidden = driving;
+    }
+    const jump = this.buttons.get('jump');
+    const label = this.labels.get('jump');
+    if (jump && label) {
+      const text = driving ? HANDBRAKE_LABEL : BUTTON_LABELS.jump;
+      bindText(jump, text, 'aria-label');
+      bindText(label, text);
+    }
+  }
+
+  /** Seit M5: welche Polizei-Knöpfe gerade möglich sind, und wer den Druck bekommt. */
+  setTools(available: ReadonlySet<TouchTool>, onTool: (tool: TouchTool) => void): void {
+    this.onTool = onTool;
+    for (const [tool, button] of this.tools) {
+      const show = available.has(tool);
+      if (button.hidden === show) button.hidden = !show;
     }
   }
 

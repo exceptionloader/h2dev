@@ -21,6 +21,7 @@ import {
 } from '@heatrush/ledger';
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import { API_LIMITS, WindowLimiter } from './limits';
+import { registerPerfReport, type ApiTelemetrySink } from './perf';
 import { describeRound, type RoundDirectory } from './rounds';
 
 /** Was die API vom Ledger braucht. PgLedger und MemoryLedger erfüllen es beide. */
@@ -36,9 +37,15 @@ export interface EconomyOptions {
   ledger: ApiLedger;
   rounds: RoundDirectory;
   now: () => number;
+  /**
+   * Ziel der Messberichte (`POST /api/perf-report`, M5 5.1). Nur gesetzt, wenn PERF_REPORT=on:
+   * Ohne Angabe gibt es die Route nicht.
+   */
+  perfTelemetry?: ApiTelemetrySink;
 }
 
-type Access = 'read' | 'write';
+/** Lesen, Schreiben oder Messbericht: Jede Art hat ihren eigenen Zähler pro Konto. */
+type Access = 'read' | 'write' | 'perf';
 
 /** Kleinbuchstaben wie randomUUID: Der Ledger kennt nur diese Form. */
 const UUID_PATTERN = '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$';
@@ -113,6 +120,8 @@ export function registerEconomyRoutes(routes: FastifyInstance, options: EconomyO
   const reads = new WindowLimiter(API_LIMITS.readPerMinute, API_LIMITS.windowMs);
   const writes = new WindowLimiter(API_LIMITS.writePerMinute, API_LIMITS.windowMs);
   const failed = new WindowLimiter(API_LIMITS.failedAuthPerMinute, API_LIMITS.windowMs);
+  const perfs = new WindowLimiter(API_LIMITS.perfReportsPerHour, API_LIMITS.perfWindowMs);
+  const limiters: Record<Access, WindowLimiter> = { read: reads, write: writes, perf: perfs };
 
   /**
    * Prüft die Sitzung in dieser Reihenfolge: Signatur und Ablauf (ohne Datenbank), Limit des
@@ -138,7 +147,7 @@ export function registerEconomyRoutes(routes: FastifyInstance, options: EconomyO
       return null;
     }
     const claims = verified.claims;
-    const limit = (access === 'read' ? reads : writes).take(String(claims.account), t);
+    const limit = limiters[access].take(String(claims.account), t);
     if (!limit.ok) {
       tooMany(reply, limit.retryInS);
       return null;
@@ -287,4 +296,13 @@ export function registerEconomyRoutes(routes: FastifyInstance, options: EconomyO
       };
     },
   );
+
+  if (options.perfTelemetry !== undefined) {
+    registerPerfReport(
+      routes,
+      (request, reply) => authenticate(request, reply, 'perf'),
+      options.perfTelemetry,
+      PER_ACCOUNT,
+    );
+  }
 }
