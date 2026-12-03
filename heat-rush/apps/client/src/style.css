@@ -1,0 +1,2040 @@
+/* Nur System-Schriften: Im Discord-iframe dürfen keine fremden Adressen geladen werden. */
+:root {
+  /* Sicherheitsränder: Discord setzt sie auf dem Handy selbst, sonst gelten die des Browsers. */
+  --safe-top: var(--discord-safe-area-inset-top, env(safe-area-inset-top, 0px));
+  --safe-right: var(--discord-safe-area-inset-right, env(safe-area-inset-right, 0px));
+  --safe-bottom: var(--discord-safe-area-inset-bottom, env(safe-area-inset-bottom, 0px));
+  --safe-left: var(--discord-safe-area-inset-left, env(safe-area-inset-left, 0px));
+  --crew: #ff9a6b;
+  --police: #8fb4ff;
+  --glass: rgb(10 12 16 / 66%);
+}
+
+/* Schriftgröße in drei Stufen (Einstellungen). Alle Maße der Oberfläche hängen an rem. */
+html {
+  font-size: 16px;
+}
+
+html[data-text-size='0'] {
+  font-size: 14px;
+}
+
+html[data-text-size='2'] {
+  font-size: 19px;
+}
+
+html,
+body {
+  margin: 0;
+  width: 100%;
+  height: 100%;
+  overflow: hidden;
+  background: #14171c;
+  color: #f2f4f7;
+  font-family: system-ui, sans-serif;
+  -webkit-text-size-adjust: 100%;
+  overscroll-behavior: none;
+}
+
+[hidden] {
+  display: none !important;
+}
+
+.icon {
+  fill: currentColor;
+  flex: none;
+}
+
+#game {
+  display: block;
+  width: 100%;
+  height: 100%;
+  outline: none;
+  touch-action: none;
+}
+
+/* ---------------------------------------------------------------- Anzeige im Spiel */
+
+#hud {
+  position: fixed;
+  inset: 0;
+  z-index: 10;
+  pointer-events: none;
+  text-shadow: 0 1px 2px rgb(0 0 0 / 70%);
+}
+
+.hud-vitals,
+.hud-weapon,
+.hud-heat,
+.hud-protected,
+.hud-banner,
+.hud-target {
+  position: absolute;
+  padding: 0.45rem 0.7rem;
+  background: var(--glass);
+  border-radius: 6px;
+}
+
+.hud-label {
+  font-size: 0.72rem;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  opacity: 0.85;
+}
+
+.hud-number {
+  min-width: 2ch;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+}
+
+.hud-vitals {
+  left: calc(var(--safe-left) + 1rem);
+  bottom: calc(var(--safe-bottom) + 1rem);
+}
+
+/* Seite: Symbol und Name. Die Farbe kommt nur dazu. */
+.hud-side {
+  display: flex;
+  align-items: center;
+  gap: 0.4rem;
+  margin-bottom: 0.35rem;
+  font-weight: 700;
+}
+
+.hud-side .icon {
+  width: 1.4rem;
+  height: 1.4rem;
+}
+
+.hud-side[data-side='crew'] {
+  color: var(--crew);
+}
+
+.hud-side[data-side='police'] {
+  color: var(--police);
+}
+
+.hud-health {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+}
+
+.hud-bar {
+  width: 9.5rem;
+  height: 0.7rem;
+  overflow: hidden;
+  background: rgb(255 255 255 / 16%);
+  border: 1px solid rgb(255 255 255 / 60%);
+  border-radius: 3px;
+}
+
+.hud-bar-fill {
+  height: 100%;
+  background: #58c26b;
+}
+
+.hud-status {
+  margin-top: 0.3rem;
+  font-size: 0.9rem;
+}
+
+.hud-heat {
+  top: calc(var(--safe-top) + 0.6rem);
+  right: calc(var(--safe-right) + 3.6rem);
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+}
+
+.hud-pips {
+  display: flex;
+  gap: 0.35rem;
+}
+
+/* Leerer Punkt: Kreis mit Rand. Gefüllter Punkt: ausgefüllte Raute. Form und Füllung, dazu die Zahl. */
+.hud-pip {
+  box-sizing: border-box;
+  width: 0.75rem;
+  height: 0.75rem;
+  border: 2px solid rgb(255 255 255 / 80%);
+  border-radius: 50%;
+}
+
+.hud-pip.filled {
+  background: #ffb02e;
+  border-color: #ffb02e;
+  border-radius: 2px;
+  transform: rotate(45deg);
+}
+
+.hud-weapon {
+  right: calc(var(--safe-right) + 1rem);
+  bottom: calc(var(--safe-bottom) + 1rem);
+  min-width: 9rem;
+  text-align: right;
+}
+
+.hud-weapon-name {
+  font-weight: 700;
+}
+
+.hud-ammo {
+  display: flex;
+  align-items: baseline;
+  justify-content: flex-end;
+  gap: 0.5rem;
+}
+
+.hud-ammo .hud-number {
+  font-size: 1.35rem;
+}
+
+.hud-reloading {
+  font-size: 0.85rem;
+}
+
+.hud-slots {
+  margin: 0.35rem 0 0;
+  padding: 0;
+  list-style: none;
+  font-size: 0.8rem;
+}
+
+.hud-slot {
+  padding: 0.05rem 0.35rem;
+  border: 1px solid transparent;
+  opacity: 0.75;
+}
+
+/* Gewählte Waffe: Rahmen und fette Schrift, nicht nur eine andere Farbe. */
+.hud-slot[aria-current='true'] {
+  border-color: #fff;
+  border-radius: 3px;
+  font-weight: 700;
+  opacity: 1;
+}
+
+.hud-protected {
+  top: calc(var(--safe-top) + 5.4rem);
+  left: 50%;
+  display: flex;
+  align-items: center;
+  gap: 0.4rem;
+  transform: translateX(-50%);
+}
+
+.hud-protected .icon {
+  width: 1.2rem;
+  height: 1.2rem;
+}
+
+.hud-banner {
+  top: 22%;
+  left: 50%;
+  font-size: 1.5rem;
+  font-weight: 700;
+  transform: translateX(-50%);
+}
+
+.hud-target {
+  top: calc(50% + 3.2rem);
+  left: 50%;
+  font-size: 0.85rem;
+  transform: translateX(-50%);
+}
+
+/* Fadenkreuz: vier Striche um die Mitte. --gap ist der Streukegel der Waffe in Pixeln. */
+.crosshair {
+  --gap: 3px;
+  position: absolute;
+  top: 50%;
+  left: 50%;
+  width: 0;
+  height: 0;
+}
+
+.crosshair i {
+  position: absolute;
+  background: #fff;
+  box-shadow: 0 0 0 1px rgb(0 0 0 / 65%);
+}
+
+.crosshair-top,
+.crosshair-bottom {
+  left: -1px;
+  width: 2px;
+  height: 9px;
+}
+
+.crosshair-left,
+.crosshair-right {
+  top: -1px;
+  width: 9px;
+  height: 2px;
+}
+
+.crosshair-top {
+  bottom: var(--gap);
+}
+
+.crosshair-bottom {
+  top: var(--gap);
+}
+
+.crosshair-left {
+  right: var(--gap);
+}
+
+.crosshair-right {
+  left: var(--gap);
+}
+
+.crosshair-dot {
+  top: -1px;
+  left: -1px;
+  width: 2px;
+  height: 2px;
+}
+
+/* Figur in Reichweite: ein Ring um das Fadenkreuz. */
+.crosshair.on-target::after {
+  --ring: calc(var(--gap) + 15px);
+  content: '';
+  position: absolute;
+  top: calc(-1 * var(--ring));
+  left: calc(-1 * var(--ring));
+  box-sizing: border-box;
+  width: calc(2 * var(--ring));
+  height: calc(2 * var(--ring));
+  border: 2px solid #fff;
+  border-radius: 50%;
+  box-shadow: 0 0 0 1px rgb(0 0 0 / 65%);
+}
+
+/* Schussbahn blockiert: Das Kreuz kippt zum X und färbt sich, dazu ein Text darunter. */
+.crosshair.blocked {
+  transform: rotate(45deg);
+}
+
+.crosshair.blocked i {
+  background: #ff6a55;
+}
+
+.crosshair.blocked .crosshair-dot {
+  display: none;
+}
+
+.hud-blocked {
+  position: absolute;
+  top: calc(50% + 1.4rem);
+  left: 50%;
+  padding: 0.15rem 0.5rem;
+  border-radius: 4px;
+  background: var(--glass);
+  color: #ffb3a8;
+  font-size: 0.72rem;
+  transform: translateX(-50%);
+}
+
+/* ---------------------------------------------------------------- Kampf */
+
+/* Treffer: vier schräge Striche. Kopf größer und dicker, tödlich zusätzlich mit Ring. */
+.hit-marker {
+  --size: 14px;
+  --thick: 3px;
+  position: absolute;
+  top: 50%;
+  left: 50%;
+  width: 0;
+  height: 0;
+}
+
+.hit-marker i {
+  position: absolute;
+  width: var(--thick);
+  height: var(--size);
+  background: #fff;
+  box-shadow: 0 0 0 1px rgb(0 0 0 / 70%);
+}
+
+.hit-marker .hit-a {
+  left: 8px;
+  bottom: 5px;
+  transform: rotate(45deg);
+}
+
+.hit-marker .hit-b {
+  left: 8px;
+  top: 5px;
+  transform: rotate(-45deg);
+}
+
+.hit-marker .hit-c {
+  right: 8px;
+  top: 5px;
+  transform: rotate(45deg);
+}
+
+.hit-marker .hit-d {
+  right: 8px;
+  bottom: 5px;
+  transform: rotate(-45deg);
+}
+
+.hit-marker[data-kind='head'] {
+  --size: 19px;
+  --thick: 4px;
+}
+
+.hit-marker[data-kind='head'] i {
+  background: #ffd84a;
+}
+
+.hit-marker[data-kind='lethal'] {
+  --size: 21px;
+  --thick: 4px;
+}
+
+.hit-marker[data-kind='lethal'] i {
+  background: #ff4a3a;
+}
+
+.hit-marker[data-kind='lethal']::after {
+  content: '';
+  position: absolute;
+  top: -22px;
+  left: -22px;
+  width: 44px;
+  height: 44px;
+  box-sizing: border-box;
+  border: 3px solid #ff4a3a;
+  border-radius: 50%;
+}
+
+.hit-marker.show {
+  animation: hit-pop 0.25s ease-out;
+}
+
+@keyframes hit-pop {
+  from {
+    transform: scale(1.5);
+  }
+  to {
+    transform: scale(1);
+  }
+}
+
+/* Richtung eines erlittenen Treffers: ein Keil auf einem Ring um die Mitte. */
+.damage-ring {
+  position: absolute;
+  top: 50%;
+  left: 50%;
+  width: 0;
+  height: 0;
+}
+
+.damage-arrow {
+  position: absolute;
+  top: 0;
+  left: 0;
+  width: 0;
+  height: 0;
+}
+
+.damage-arrow::before {
+  content: '';
+  position: absolute;
+  top: -130px;
+  left: -26px;
+  border-left: 26px solid transparent;
+  border-right: 26px solid transparent;
+  border-bottom: 22px solid rgb(255 60 45 / 85%);
+  filter: drop-shadow(0 0 2px rgb(0 0 0 / 80%));
+}
+
+/* Meldungen am Rand: nur Ereignisse, die dieser Spieler mitbekommen hat. */
+.combat-feed {
+  position: absolute;
+  top: calc(var(--safe-top) + 3.2rem);
+  right: calc(var(--safe-right) + 1rem);
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 0.3rem;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  font-size: 0.82rem;
+}
+
+.combat-feed li {
+  max-width: 22rem;
+  padding: 0.25rem 0.6rem;
+  border-radius: 4px;
+  background: var(--glass);
+  overflow-wrap: anywhere;
+}
+
+/* Ergeben und Handschellen: Ring füllt sich, solange die Taste gehalten wird. */
+.hold-ring {
+  --progress: 0;
+  position: absolute;
+  top: calc(50% - 30px);
+  left: calc(50% - 30px);
+  width: 60px;
+  height: 60px;
+  border-radius: 50%;
+  background: conic-gradient(#fff calc(var(--progress) * 360deg), rgb(255 255 255 / 22%) 0);
+  mask: radial-gradient(farthest-side, transparent calc(100% - 5px), #000 calc(100% - 4px));
+}
+
+.hold-label,
+.click-cue,
+.combat-notice,
+.ammo-warning {
+  position: absolute;
+  padding: 0.3rem 0.7rem;
+  border-radius: 4px;
+  background: var(--glass);
+  font-size: 0.85rem;
+  transform: translateX(-50%);
+}
+
+.hold-label {
+  top: calc(50% + 2.6rem);
+  left: 50%;
+  max-width: 24rem;
+  text-align: center;
+}
+
+.click-cue {
+  top: calc(50% - 2.6rem);
+  left: 50%;
+  font-weight: 700;
+  letter-spacing: 0.08em;
+}
+
+.click-cue.show {
+  animation: click-fade 0.35s ease-out forwards;
+}
+
+@keyframes click-fade {
+  from {
+    opacity: 1;
+  }
+  to {
+    opacity: 0;
+  }
+}
+
+.combat-notice {
+  bottom: calc(var(--safe-bottom) + 4.2rem);
+  left: 50%;
+  max-width: 26rem;
+  text-align: center;
+}
+
+/* Munition: Warnung und Nachladen unten in der Mitte, die Stufe steht auch als Text da. */
+.ammo-warning {
+  bottom: calc(var(--safe-bottom) + 7.2rem);
+  left: 50%;
+  font-weight: 700;
+}
+
+.ammo-warning[data-level='low'] {
+  color: #ffd84a;
+}
+
+.ammo-warning[data-level='empty'],
+.ammo-warning[data-level='out'] {
+  color: #ff8a7a;
+}
+
+.reload-bar {
+  position: absolute;
+  bottom: calc(var(--safe-bottom) + 6.2rem);
+  left: 50%;
+  width: 9rem;
+  height: 6px;
+  overflow: hidden;
+  border-radius: 3px;
+  background: rgb(255 255 255 / 25%);
+  transform: translateX(-50%);
+}
+
+.reload-fill {
+  width: 0;
+  height: 100%;
+  background: #fff;
+}
+
+.reload-bar.unknown .reload-fill {
+  width: 35%;
+  animation: reload-sweep 0.9s linear infinite;
+}
+
+@keyframes reload-sweep {
+  from {
+    transform: translateX(-100%);
+  }
+  to {
+    transform: translateX(300%);
+  }
+}
+
+/* K. o. und Zelle: eigene Ebene über der Touch-Bedienung, nur der Knopf nimmt Klicks an. Sie
+   deckt die Welt zu: Tote und Häftlinge bekommen vom Server keine Figuren mehr, nur die Marker
+   ihres Teams und Meldungen (beides liegt in #hud-top darüber). */
+.downed {
+  position: fixed;
+  inset: 0;
+  z-index: 16;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: var(--safe-top) var(--safe-right) var(--safe-bottom) var(--safe-left);
+  background: radial-gradient(ellipse at center, rgb(26 4 4 / 90%), rgb(14 2 2 / 97%));
+  pointer-events: none;
+  text-shadow: 0 1px 2px rgb(0 0 0 / 70%);
+}
+
+/* Zelle: Gitterstäbe, damit der Unterschied zum K. o. nicht nur am Text hängt. */
+.downed[data-kind='jailed'] {
+  background: repeating-linear-gradient(
+    90deg,
+    rgb(6 7 10 / 99%) 0 14px,
+    rgb(16 19 25 / 93%) 14px 70px
+  );
+}
+
+.downed-view {
+  max-width: 22rem;
+  margin: 0.6rem auto 0;
+  font-size: 0.8rem;
+  opacity: 0.85;
+}
+
+.downed-panel {
+  min-width: 16rem;
+  padding: 1.2rem 1.8rem;
+  border-radius: 8px;
+  background: var(--glass);
+  text-align: center;
+  pointer-events: auto;
+}
+
+.downed-title {
+  margin: 0 0 0.4rem;
+  font-size: 1.6rem;
+}
+
+.downed-time,
+.downed-hint {
+  margin: 0.3rem 0;
+  font-variant-numeric: tabular-nums;
+}
+
+.downed-hint {
+  font-size: 0.8rem;
+  opacity: 0.85;
+}
+
+.downed-respawn {
+  margin: 0.5rem 0 0.2rem;
+  padding: 0.6rem 1.2rem;
+  border: 1px solid #d9482b;
+  border-radius: 4px;
+  background: #d9482b;
+  color: inherit;
+  font: inherit;
+  font-weight: 700;
+  cursor: pointer;
+}
+
+.downed-respawn:disabled {
+  border-color: #5a6472;
+  background: #232830;
+  cursor: default;
+  opacity: 0.7;
+}
+
+body.touch .combat-feed {
+  top: calc(var(--safe-top) + 6.5rem);
+}
+
+/* ---------------------------------------------------------------- Sinne und Interaktion (M3) */
+
+/* Ebene über dem Bildschirm für K. o. und Zelle: Meldungen und Team-Marker. */
+#hud-top {
+  position: fixed;
+  inset: 0;
+  z-index: 17;
+  pointer-events: none;
+  text-shadow: 0 1px 2px rgb(0 0 0 / 70%);
+}
+
+/* Hinweis am Ziel: Taste und was sie hier tut. */
+.hud-hint {
+  position: absolute;
+  top: calc(50% + 5.4rem);
+  left: 50%;
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  max-width: 24rem;
+  padding: 0.3rem 0.7rem;
+  border-radius: 4px;
+  background: var(--glass);
+  font-size: 0.9rem;
+  transform: translateX(-50%);
+}
+
+.hud-hint-key {
+  min-width: 1.2rem;
+  padding: 0.05rem 0.35rem;
+  border: 1px solid rgb(255 255 255 / 75%);
+  border-radius: 3px;
+  font: inherit;
+  font-weight: 700;
+  text-align: center;
+}
+
+/* Geräusch-Ring um die Bildmitte. Ein Bogen ist genau einen Sektor breit (22,5°): Genauer
+   nennt der Server die Richtung nicht, und genauer zeigt sie die Anzeige nicht. */
+.sound-ring {
+  --r: clamp(90px, 24vh, 160px);
+  position: absolute;
+  top: 50%;
+  left: 50%;
+  width: 0;
+  height: 0;
+}
+
+.sound-mark {
+  position: absolute;
+  top: 0;
+  left: 0;
+  width: 0;
+  height: 0;
+}
+
+.sound-arc {
+  --w: 4px;
+  position: absolute;
+  top: calc(-1 * var(--r));
+  left: calc(-1 * var(--r));
+  width: calc(2 * var(--r));
+  height: calc(2 * var(--r));
+  border-radius: 50%;
+  /* Genau ein Sektor breit (--sector setzt der Code aus SOUND_SECTORS), mittig über der Marke. */
+  background: conic-gradient(
+    from calc(var(--sector, 0.3927rad) / -2),
+    #fff 0 var(--sector, 0.3927rad),
+    transparent 0
+  );
+  mask: radial-gradient(
+    farthest-side,
+    transparent calc(100% - var(--w) - 1px),
+    #000 calc(100% - var(--w))
+  );
+}
+
+/* Lautstärke 1 bis 3: dünner bis dicker Bogen (zusätzlich zum Wort für die Entfernung). */
+.sound-mark[data-volume='2'] .sound-arc {
+  --w: 7px;
+}
+
+.sound-mark[data-volume='3'] .sound-arc {
+  --w: 10px;
+}
+
+.sound-badge {
+  position: absolute;
+  top: calc(-1 * var(--r) - 3.1rem);
+  left: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 1px;
+  padding: 0.2rem 0.4rem;
+  border-radius: 4px;
+  background: var(--glass);
+  font-size: 0.68rem;
+  line-height: 1.1;
+  white-space: nowrap;
+}
+
+.sound-badge .icon {
+  width: 1.1rem;
+  height: 1.1rem;
+}
+
+.sound-range {
+  opacity: 0.85;
+}
+
+/* Marker der Teammitglieder: Symbol, Name, Entfernung und Status als Text. Der Rahmen hält die
+   Sicherheitsränder ein, die Lage kommt in Prozent aus dem Code. */
+.team-layer {
+  position: absolute;
+  inset: calc(var(--safe-top) + 0.4rem) calc(var(--safe-right) + 0.4rem)
+    calc(var(--safe-bottom) + 0.4rem) calc(var(--safe-left) + 0.4rem);
+}
+
+.team-marker {
+  position: absolute;
+  display: flex;
+  align-items: center;
+  gap: 0.3rem;
+  padding: 0.2rem 0.45rem;
+  border: 1px solid rgb(255 255 255 / 70%);
+  border-radius: 4px;
+  background: var(--glass);
+  font-size: 0.72rem;
+  line-height: 1.15;
+  transform: translate(-50%, -50%);
+}
+
+.team-marker .icon {
+  width: 1.1rem;
+  height: 1.1rem;
+}
+
+.team-text {
+  display: flex;
+  flex-direction: column;
+}
+
+.team-name {
+  max-width: 9rem;
+  overflow: hidden;
+  font-weight: 700;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.team-distance {
+  font-variant-numeric: tabular-nums;
+}
+
+.team-status {
+  font-weight: 700;
+}
+
+/* Pfeil am Bildrand: zeigt, wohin man sich drehen muss. */
+.team-arrow {
+  width: 0;
+  height: 0;
+  border-right: 6px solid transparent;
+  border-bottom: 11px solid #fff;
+  border-left: 6px solid transparent;
+}
+
+/* Im Versteck: Man sieht nur durch den Schlitz. */
+.slit-view {
+  position: absolute;
+  inset: 0;
+}
+
+.slit-top,
+.slit-bottom {
+  position: absolute;
+  right: 0;
+  left: 0;
+  height: 31%;
+  background: #05060a;
+}
+
+.slit-top {
+  top: 0;
+}
+
+.slit-bottom {
+  bottom: 0;
+}
+
+/* Der Text steht über dem Schlitz: Unter ihm liegt der Hinweis zur Taste. */
+.slit-text {
+  position: absolute;
+  top: calc(31% - 2.4rem);
+  right: 0;
+  left: 0;
+  margin: 0;
+  padding: 0 1rem;
+  font-size: 0.9rem;
+  text-align: center;
+}
+
+/* Inhalt eines selbst geöffneten Containers. Reine Anzeige, nimmt keine Eingaben an. */
+.container-list {
+  position: fixed;
+  z-index: 16;
+  text-shadow: 0 1px 2px rgb(0 0 0 / 70%);
+  top: 28%;
+  right: calc(var(--safe-right) + 1rem);
+  box-sizing: border-box;
+  min-width: 11rem;
+  max-width: min(18rem, 40vw);
+  max-height: 46vh;
+  overflow-y: auto;
+  padding: 0.5rem 0.8rem;
+  border-radius: 6px;
+  background: var(--glass);
+  font-size: 0.85rem;
+}
+
+.container-title {
+  display: flex;
+  align-items: center;
+  gap: 0.4rem;
+  margin: 0 0 0.3rem;
+  font-size: 0.9rem;
+}
+
+.container-title .icon {
+  width: 1.1rem;
+  height: 1.1rem;
+}
+
+.container-items {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+/* Jede Zeile mindestens 44 px hoch: auch mit dem Finger sicher zu treffen (6a). */
+.container-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+  min-height: 44px;
+  border-bottom: 1px solid rgb(255 255 255 / 12%);
+}
+
+.container-row.taken .container-name {
+  opacity: 0.6;
+  text-decoration: line-through;
+}
+
+.container-take {
+  min-width: 44px;
+  min-height: 44px;
+  padding: 0 0.8rem;
+  border: 1px solid #d9482b;
+  border-radius: 4px;
+  background: #d9482b;
+  color: inherit;
+  font: inherit;
+  font-weight: 700;
+  cursor: pointer;
+  pointer-events: auto;
+  touch-action: none;
+}
+
+/* Wunsch unterwegs: gestrichelter Rand statt nur einer anderen Farbe. */
+.container-take.pending {
+  border-style: dashed;
+  border-color: #fff;
+  background: #232830;
+}
+
+.container-empty {
+  margin: 0;
+  opacity: 0.85;
+}
+
+/* Mit Touch-Bedienung liegen rechts die Knöpfe: Die Liste wandert nach links. */
+body.touch .container-list {
+  top: calc(var(--safe-top) + 5.2rem);
+  right: auto;
+  left: calc(var(--safe-left) + 0.6rem);
+  max-height: 34vh;
+}
+
+body.touch .sound-ring {
+  --r: clamp(70px, 20vh, 130px);
+}
+
+#debug {
+  position: fixed;
+  top: calc(var(--safe-top) + 8px);
+  left: calc(var(--safe-left) + 8px);
+  z-index: 11;
+  margin: 0;
+  padding: 8px 10px;
+  background: rgb(10 12 16 / 72%);
+  border-radius: 4px;
+  font:
+    12px/1.45 ui-monospace,
+    monospace;
+  pointer-events: none;
+}
+
+#hint {
+  position: fixed;
+  bottom: calc(var(--safe-bottom) + 1rem);
+  left: 50%;
+  z-index: 12;
+  transform: translateX(-50%);
+  padding: 0.4rem 0.8rem;
+  background: rgb(10 12 16 / 72%);
+  border-radius: 4px;
+  font-size: 0.82rem;
+  pointer-events: none;
+}
+
+/* ---------------------------------------------------------------- Touch-Bedienung */
+
+#touch {
+  /* Größe eines Knopfs: folgt der Bildschirmhöhe, bleibt aber gut treffbar. */
+  --u: clamp(48px, 15vh, 84px);
+  --stick-radius: 54px;
+  position: fixed;
+  inset: 0;
+  z-index: 15;
+  touch-action: none;
+  user-select: none;
+  -webkit-user-select: none;
+  -webkit-touch-callout: none;
+}
+
+.touch-stick {
+  position: absolute;
+  bottom: calc(var(--safe-bottom) + 9vh);
+  left: calc(var(--safe-left) + 6vw);
+  box-sizing: border-box;
+  width: calc(2 * var(--stick-radius));
+  height: calc(2 * var(--stick-radius));
+  background: rgb(10 12 16 / 28%);
+  border: 2px solid rgb(255 255 255 / 45%);
+  border-radius: 50%;
+  pointer-events: none;
+}
+
+/* Innerer Ring: Bis hierhin ausgelenkt schleicht die Figur. Gestrichelt, damit er sich vom
+   Rand des Sticks auch ohne Farbe unterscheidet, und beim Schleichen durchgezogen. */
+.touch-sneak-ring {
+  --zone: 0.45;
+  position: absolute;
+  top: 50%;
+  left: 50%;
+  box-sizing: border-box;
+  width: calc(var(--zone) * 100%);
+  height: calc(var(--zone) * 100%);
+  border: 2px dashed rgb(255 255 255 / 45%);
+  border-radius: 50%;
+  transform: translate(-50%, -50%);
+}
+
+.touch-stick.sneaking .touch-sneak-ring {
+  border-style: solid;
+  border-color: #fff;
+  background: rgb(255 255 255 / 14%);
+}
+
+.touch-knob {
+  position: absolute;
+  top: 50%;
+  left: 50%;
+  width: 44%;
+  height: 44%;
+  margin: -22% 0 0 -22%;
+  background: rgb(255 255 255 / 55%);
+  border-radius: 50%;
+}
+
+.touch-button {
+  position: absolute;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 2px;
+  box-sizing: border-box;
+  width: var(--u);
+  height: var(--u);
+  background: rgb(10 12 16 / 45%);
+  border: 2px solid rgb(255 255 255 / 55%);
+  border-radius: 50%;
+  color: #fff;
+  /* Die Schrift folgt der Knopfgröße, damit das längste Wort hineinpasst. Die Schriftgröße
+     aus den Einstellungen wirkt in engen Grenzen mit. */
+  font-size: clamp(0.5rem, calc(var(--u) * 0.165), 0.75rem);
+  line-height: 1;
+}
+
+.touch-label {
+  max-width: 92%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.touch-button .icon {
+  width: 40%;
+  height: 40%;
+}
+
+/* Gedrückt (und Zielen eingeschaltet): dickerer Rand und hellere Fläche. */
+.touch-button[aria-pressed='true'] {
+  background: rgb(255 255 255 / 38%);
+  border-width: 5px;
+  border-color: #fff;
+}
+
+.touch-fire {
+  right: calc(var(--safe-right) + var(--u) * 1.25);
+  bottom: calc(var(--safe-bottom) + var(--u) * 0.9);
+  width: calc(var(--u) * 1.45);
+  height: calc(var(--u) * 1.45);
+}
+
+.touch-jump {
+  right: calc(var(--safe-right) + var(--u) * 0.2);
+  bottom: calc(var(--safe-bottom) + var(--u) * 0.35);
+}
+
+.touch-aim {
+  right: calc(var(--safe-right) + var(--u) * 0.15);
+  bottom: calc(var(--safe-bottom) + var(--u) * 1.55);
+}
+
+.touch-reload {
+  right: calc(var(--safe-right) + var(--u) * 1.6);
+  bottom: calc(var(--safe-bottom) + var(--u) * 2.55);
+}
+
+.touch-switchWeapon {
+  right: calc(var(--safe-right) + var(--u) * 0.45);
+  bottom: calc(var(--safe-bottom) + var(--u) * 2.8);
+}
+
+.touch-interact {
+  right: calc(var(--safe-right) + var(--u) * 2.9);
+  bottom: calc(var(--safe-bottom) + var(--u) * 1.75);
+}
+
+.touch-surrender {
+  right: calc(var(--safe-right) + var(--u) * 2.95);
+  bottom: calc(var(--safe-bottom) + var(--u) * 0.35);
+}
+
+/* Interagieren: Mit einem Ziel im Blick (oder im Versteck) hebt sich der Knopf ab, und der
+   Text darf umbrechen ("Versteck verlassen"). */
+.touch-interact[data-available='true'] {
+  border-style: double;
+  border-width: 6px;
+  border-color: #fff;
+}
+
+.touch-interact[data-available='true'] .touch-label {
+  white-space: normal;
+  text-align: center;
+}
+
+/* Fortschritt der laufenden Interaktion als Ring um den Knopf. Die Dauer zählt der Server. */
+.touch-interact.busy::after {
+  content: '';
+  position: absolute;
+  inset: -8px;
+  border-radius: 50%;
+  background: conic-gradient(#fff calc(var(--progress, 0) * 360deg), rgb(255 255 255 / 22%) 0);
+  mask: radial-gradient(farthest-side, transparent calc(100% - 5px), #000 calc(100% - 4px));
+}
+
+/* Mit Touch-Bedienung gehören die unteren Ecken den Daumen: Die Anzeigen wandern nach oben. */
+body.touch .hud-vitals {
+  top: calc(var(--safe-top) + 0.6rem);
+  bottom: auto;
+  left: calc(var(--safe-left) + 0.6rem);
+}
+
+/* Waffe und Munition rechts oben unter Heat und Zahnrad, flach in zwei Zeilen: Rechts unten
+   liegen die Knöpfe, und oben in der Mitte stieße die Anzeige auf kleinen Handys an die
+   Lebensanzeige. Gemessen in rem, damit sie mit der Schriftgröße mitwandert. */
+body.touch .hud-weapon {
+  top: calc(var(--safe-top) + 3.6rem);
+  bottom: auto;
+  box-sizing: border-box;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  justify-content: flex-end;
+  column-gap: 0.75rem;
+  min-width: 0;
+  max-width: 42vw;
+}
+
+body.touch .hud-slots {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 0.2rem;
+  width: 100%;
+}
+
+body.touch #debug {
+  top: calc(var(--safe-top) + 6.5rem);
+  font-size: 10px;
+}
+
+/* Nur Querformat: Hochkant bittet die Oberfläche darum, das Gerät zu drehen. */
+#rotate {
+  position: fixed;
+  inset: 0;
+  z-index: 50;
+  display: none;
+  align-items: center;
+  justify-content: center;
+  padding: 2rem;
+  background: #14171c;
+  font-size: 1.2rem;
+  text-align: center;
+}
+
+@media (orientation: portrait) {
+  body.touch #rotate {
+    display: flex;
+  }
+}
+
+/* ---------------------------------------------------------------- Dialoge */
+
+#overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 20;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: var(--safe-top) var(--safe-right) var(--safe-bottom) var(--safe-left);
+  background: rgb(10 12 16 / 78%);
+}
+
+.panel {
+  max-width: 34rem;
+  max-height: 100%;
+  overflow: auto;
+  padding: 1.5rem 2rem;
+  text-align: center;
+}
+
+.panel h1 {
+  margin: 0 0 0.75rem;
+  font-size: 1.75rem;
+  letter-spacing: 0.12em;
+}
+
+.panel input,
+.panel button {
+  margin: 0.25rem;
+  padding: 0.5rem 0.9rem;
+  border: 1px solid #5a6472;
+  border-radius: 4px;
+  background: #232830;
+  color: inherit;
+  font: inherit;
+}
+
+.panel button {
+  cursor: pointer;
+  background: #d9482b;
+  border-color: #d9482b;
+}
+
+/* Seitenwahl: zwei große Knöpfe mit Symbol und Namen. */
+.side-choice {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 1rem;
+  justify-content: center;
+  margin-top: 0.5rem;
+}
+
+.panel .side-button,
+.menu .side-button {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 0.4rem;
+  width: 12rem;
+  min-height: 11rem;
+  margin: 0;
+  padding: 1rem;
+  background: #232830;
+  border: 3px solid currentColor;
+  border-radius: 10px;
+}
+
+.panel .side-button:hover,
+.panel .side-button:focus-visible,
+.menu .side-button:hover,
+.menu .side-button:focus-visible {
+  background: #2e3540;
+  outline: 3px solid #fff;
+  outline-offset: 2px;
+}
+
+.side-button .icon {
+  width: 4.5rem;
+  height: 4.5rem;
+}
+
+.side-crew {
+  color: var(--crew);
+}
+
+.side-police {
+  color: var(--police);
+}
+
+.side-name {
+  font-size: 1.4rem;
+  font-weight: 700;
+}
+
+.side-hint {
+  color: #f2f4f7;
+  font-size: 0.85rem;
+}
+
+/* ---------------------------------------------------------------- Einstellungen */
+
+#gear {
+  position: fixed;
+  top: calc(var(--safe-top) + 0.5rem);
+  right: calc(var(--safe-right) + 0.5rem);
+  z-index: 30;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 2.6rem;
+  height: 2.6rem;
+  padding: 0;
+  background: var(--glass);
+  border: 1px solid rgb(255 255 255 / 45%);
+  border-radius: 6px;
+  color: inherit;
+  cursor: pointer;
+}
+
+#gear .icon {
+  width: 1.5rem;
+  height: 1.5rem;
+}
+
+#settings {
+  position: fixed;
+  inset: 0;
+  z-index: 40;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  box-sizing: border-box;
+  padding: calc(var(--safe-top) + 0.5rem) calc(var(--safe-right) + 0.5rem)
+    calc(var(--safe-bottom) + 0.5rem) calc(var(--safe-left) + 0.5rem);
+  background: rgb(10 12 16 / 78%);
+}
+
+.settings-panel {
+  box-sizing: border-box;
+  width: min(36rem, 100%);
+  max-height: 100%;
+  overflow: auto;
+  padding: 1rem 1.25rem;
+  background: #1b1f26;
+  border: 1px solid #5a6472;
+  border-radius: 8px;
+}
+
+.settings-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 1rem;
+}
+
+.settings-panel h2 {
+  margin: 0;
+  font-size: 1.3rem;
+}
+
+.settings-panel h3 {
+  margin: 1rem 0 0.25rem;
+  font-size: 1rem;
+}
+
+.settings-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 1rem;
+  padding: 0.3rem 0;
+}
+
+.settings-name {
+  flex: 1;
+}
+
+.settings-panel button,
+.settings-panel select {
+  padding: 0.35rem 0.7rem;
+  background: #232830;
+  border: 1px solid #5a6472;
+  border-radius: 4px;
+  color: inherit;
+  font: inherit;
+  cursor: pointer;
+}
+
+/* Gewählt oder eingeschaltet: heller Rahmen und fette Schrift. */
+.settings-panel button[aria-pressed='true'],
+.settings-panel button[aria-checked='true'] {
+  border-color: #fff;
+  box-shadow: inset 0 0 0 1px #fff;
+  font-weight: 700;
+}
+
+.settings-choice,
+.settings-keys,
+.settings-slider {
+  display: flex;
+  align-items: center;
+  gap: 0.4rem;
+}
+
+.settings-slider output {
+  min-width: 4ch;
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}
+
+.settings-key {
+  min-width: 7.5rem;
+}
+
+.settings-key.capturing {
+  border-style: dashed;
+  border-color: #fff;
+}
+
+.settings-reset {
+  margin-top: 0.75rem;
+}
+
+/* ---------------------------------------------------------------- Crime-Loop (M4) */
+
+.loop-hud,
+.loop-marks {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+}
+
+.loop-clock,
+.loop-score,
+.loop-carry,
+.loop-extract,
+.loop-key-hint,
+.loop-incident,
+.loop-notice {
+  position: absolute;
+  padding: 0.4rem 0.7rem;
+  border-radius: 6px;
+  background: var(--glass);
+}
+
+.loop-clock {
+  top: calc(var(--safe-top) + 0.6rem);
+  left: 50%;
+  display: flex;
+  align-items: center;
+  gap: 0.4rem;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+  transform: translateX(-50%);
+}
+
+.loop-hud .icon {
+  width: 1.1rem;
+  height: 1.1rem;
+}
+
+/* Schlussphase: Balken über die ganze Breite mit Symbol und Text. */
+.loop-banner {
+  position: absolute;
+  top: calc(var(--safe-top) + 2.9rem);
+  right: 0;
+  left: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 0.5rem;
+  padding: 0.35rem calc(var(--safe-right) + 1rem) 0.35rem calc(var(--safe-left) + 1rem);
+  background: rgb(150 24 16 / 85%);
+  font-weight: 700;
+  text-align: center;
+}
+
+.loop-banner[data-kind='ended'] {
+  background: rgb(30 36 46 / 90%);
+}
+
+#hud:has(.loop-banner:not([hidden])) .combat-feed {
+  top: calc(var(--safe-top) + 5.6rem);
+}
+
+/* Punktetafel (Tab): eigenes Team mit Namen, Gegenseite nur als Zahl. */
+.loop-score {
+  top: 24%;
+  left: 50%;
+  min-width: 16rem;
+  padding: 0.8rem 1.2rem;
+  transform: translateX(-50%);
+}
+
+.loop-score h2 {
+  margin: 0 0 0.4rem;
+  font-size: 1rem;
+}
+
+.loop-score ul {
+  margin: 0 0 0.5rem;
+  padding: 0 0 0 1.1rem;
+}
+
+.loop-score-counts {
+  margin: 0;
+  font-variant-numeric: tabular-nums;
+}
+
+.loop-notices {
+  position: absolute;
+  top: 34%;
+  left: calc(var(--safe-left) + 1rem);
+  display: flex;
+  flex-direction: column;
+  gap: 0.4rem;
+  max-width: min(20rem, 36vw);
+}
+
+.loop-notice {
+  position: static;
+  border-left: 4px solid #fff;
+  font-size: 0.85rem;
+}
+
+.loop-notice p {
+  margin: 0;
+}
+
+.loop-notice p + p {
+  font-weight: 700;
+}
+
+/* Ton der Meldung: Randform und Farbe, der Text sagt das Gleiche. */
+.loop-notice-good {
+  border-left: 4px solid #4ade80;
+}
+
+.loop-notice-bad {
+  border-left: 4px double #f87171;
+}
+
+/* Beute: Stückzahl, Gewicht, Wert, dazu Symbole für heiß, gesperrt und schwer. */
+.loop-carry {
+  bottom: calc(var(--safe-bottom) + 7rem);
+  left: calc(var(--safe-left) + 1rem);
+  font-size: 0.85rem;
+}
+
+.loop-carry.hot {
+  border: 2px solid #f97316;
+}
+
+.loop-carry-head,
+.loop-flag,
+.loop-extract-head {
+  display: flex;
+  align-items: center;
+  gap: 0.35rem;
+}
+
+.loop-carry-head {
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+}
+
+.loop-carry-flags {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.2rem 0.6rem;
+}
+
+.loop-key-hint {
+  position: static;
+  display: flex;
+  align-items: center;
+  gap: 0.4rem;
+  margin-top: 0.3rem;
+  padding: 0;
+  background: none;
+}
+
+.loop-extract-hint {
+  position: absolute;
+  top: calc(50% + 7.6rem);
+  left: 50%;
+  margin: 0;
+  padding: 0.3rem 0.7rem;
+  background: var(--glass);
+  transform: translateX(-50%);
+}
+
+.loop-extract {
+  top: calc(50% + 7.6rem);
+  left: 50%;
+  width: min(22rem, 60vw);
+  transform: translateX(-50%);
+}
+
+.loop-extract-bar {
+  height: 0.5rem;
+  margin-top: 0.35rem;
+  overflow: hidden;
+  border: 1px solid rgb(255 255 255 / 60%);
+  border-radius: 3px;
+}
+
+.loop-extract-fill {
+  width: 0;
+  height: 100%;
+  background: #4ade80;
+}
+
+/* Buchung läuft: gestreifter Balken, damit der Unterschied nicht nur am Text hängt. */
+.loop-extract[data-phase='booking'] .loop-extract-fill {
+  width: 100% !important;
+  background: repeating-linear-gradient(45deg, #4ade80 0 8px, #166534 8px 16px);
+}
+
+/* Einsatz-Karte der Polizei. */
+.loop-incident {
+  top: calc(var(--safe-top) + 3.2rem);
+  left: calc(var(--safe-left) + 1rem);
+  max-width: min(20rem, 40vw);
+  font-size: 0.82rem;
+}
+
+.loop-incident.ended {
+  opacity: 0.7;
+}
+
+.loop-incident-line {
+  display: flex;
+  align-items: center;
+  gap: 0.35rem;
+  margin: 0.1rem 0;
+}
+
+.loop-mark {
+  position: absolute;
+  display: flex;
+  align-items: center;
+  gap: 0.3rem;
+  padding: 0.2rem 0.45rem;
+  border: 1px solid #4ade80;
+  border-radius: 4px;
+  background: var(--glass);
+  font-size: 0.72rem;
+  line-height: 1.15;
+  transform: translate(-50%, -50%);
+}
+
+/* Touch: Knöpfe für Ablegen und Extraction, nur wenn sie etwas tun können. Eigene Ebene über
+   der Touch-Bedienung, sonst fängt deren Fläche das Tippen ab. */
+.loop-actions {
+  position: fixed;
+  bottom: calc(var(--safe-bottom) + 1rem);
+  left: 50%;
+  z-index: 16;
+  display: flex;
+  gap: 0.8rem;
+  transform: translateX(-50%);
+  pointer-events: none;
+}
+
+.loop-button {
+  display: flex;
+  align-items: center;
+  gap: 0.4rem;
+  min-width: 44px;
+  min-height: 48px;
+  padding: 0 1rem;
+  border: 2px solid rgb(255 255 255 / 70%);
+  border-radius: 24px;
+  background: rgb(10 12 16 / 70%);
+  color: #fff;
+  font: inherit;
+  font-weight: 700;
+  pointer-events: auto;
+  touch-action: none;
+}
+
+.loop-button .icon {
+  width: 1.3rem;
+  height: 1.3rem;
+}
+
+.loop-start-extract {
+  border-color: #4ade80;
+}
+
+body.touch .loop-notices {
+  top: calc(var(--safe-top) + 7.6rem);
+  left: 50%;
+  transform: translateX(-50%);
+}
+
+body.touch .loop-carry {
+  bottom: auto;
+  top: calc(var(--safe-top) + 6.6rem);
+  left: calc(var(--safe-left) + 0.6rem);
+}
+
+body.touch .loop-incident {
+  top: calc(var(--safe-top) + 6.6rem);
+  left: calc(var(--safe-left) + 0.6rem);
+}
+
+.hud-heat-icon {
+  width: 1.1rem;
+  height: 1.1rem;
+}
+
+/* ---------------------------------------------------------------- Menü zwischen den Einsätzen */
+
+.menu {
+  position: fixed;
+  inset: 0;
+  z-index: 19;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  box-sizing: border-box;
+  padding: calc(var(--safe-top) + 0.5rem) calc(var(--safe-right) + 0.5rem)
+    calc(var(--safe-bottom) + 0.5rem) calc(var(--safe-left) + 0.5rem);
+  background: rgb(10 12 16 / 82%);
+}
+
+.menu-panel {
+  display: grid;
+  grid-template-columns: 1fr;
+  gap: 1rem 1.6rem;
+  box-sizing: border-box;
+  width: min(60rem, 100%);
+  max-height: 100%;
+  overflow: auto;
+  padding: 1rem 1.4rem;
+  border-radius: 8px;
+  background: #1a1e25;
+}
+
+/* Querformat: zwei Spalten (links Konto und Einstieg, rechts Hehler und Laden). */
+@media (orientation: landscape) and (min-width: 36rem) {
+  .menu-panel {
+    grid-template-columns: 1fr 1fr;
+  }
+}
+
+.menu-column {
+  display: flex;
+  flex-direction: column;
+  gap: 0.6rem;
+  min-width: 0;
+}
+
+.menu-title,
+.menu-section h2 {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  margin: 0;
+}
+
+.menu-title {
+  font-size: 1.5rem;
+  letter-spacing: 0.08em;
+}
+
+.menu-section h2 {
+  font-size: 1.1rem;
+}
+
+.menu .icon {
+  width: 1.4rem;
+  height: 1.4rem;
+}
+
+.menu .side-button .icon {
+  width: 3.2rem;
+  height: 3.2rem;
+}
+
+.menu .side-button {
+  width: 11rem;
+  min-height: 8rem;
+  color: inherit;
+  font: inherit;
+  cursor: pointer;
+}
+
+.menu .side-crew {
+  color: var(--crew);
+}
+
+.menu .side-police {
+  color: var(--police);
+}
+
+.menu-name {
+  margin: 0;
+  font-size: 1.15rem;
+  font-weight: 700;
+  overflow-wrap: anywhere;
+}
+
+.menu-line,
+.menu-info {
+  margin: 0;
+  font-variant-numeric: tabular-nums;
+}
+
+.menu-info {
+  font-size: 0.85rem;
+  opacity: 0.85;
+}
+
+.menu-error {
+  padding-left: 0.5rem;
+  border-left: 4px double #f87171;
+}
+
+.menu-city {
+  margin: 0;
+  padding: 0.5rem 0.7rem;
+  border: 2px dashed #f59e0b;
+  border-radius: 6px;
+}
+
+.menu-play-title {
+  margin: 0.4rem 0 0;
+  font-size: 1.1rem;
+}
+
+.menu-list {
+  margin: 0;
+  padding: 0;
+  max-height: 34vh;
+  overflow: auto;
+  list-style: none;
+}
+
+/* Zeilen mindestens 44 px hoch: per Touch sicher zu treffen. */
+.menu-row,
+.menu-row label {
+  display: flex;
+  align-items: center;
+  gap: 0.6rem;
+  min-height: 44px;
+}
+
+.menu-row {
+  border-bottom: 1px solid rgb(255 255 255 / 10%);
+}
+
+.menu-row label {
+  flex: 1;
+  cursor: pointer;
+}
+
+.menu-row input[type='checkbox'] {
+  width: 1.3rem;
+  height: 1.3rem;
+  margin: 0;
+}
+
+.menu-row-name {
+  flex: 1;
+}
+
+.menu-row-price {
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.menu-action,
+.menu-buy {
+  min-width: 44px;
+  min-height: 44px;
+  padding: 0 1rem;
+  border: 1px solid #d9482b;
+  border-radius: 4px;
+  background: #d9482b;
+  color: inherit;
+  font: inherit;
+  font-weight: 700;
+  cursor: pointer;
+}
+
+.menu-action:disabled,
+.menu-buy:disabled {
+  border-color: #5a6472;
+  background: #232830;
+  cursor: default;
+  opacity: 0.7;
+}
+
+.menu.in-city .menu-fence,
+.menu.in-city .menu-shop {
+  opacity: 0.75;
+}
+
+/* ---- M5: Stadt, Fahren, Karte -------------------------------------------------------------- */
+
+/* Ausgeblendete Touch-Knöpfe (im Fahrzeug ohne Wirkung, Polizei-Knöpfe nur wenn möglich). */
+.touch-button[hidden] {
+  display: none;
+}
+
+.touch-siren,
+.touch-spike {
+  right: calc(var(--safe-right) + var(--u) * 1.6);
+  bottom: calc(var(--safe-bottom) + var(--u) * 2.55);
+}
+
+.touch-roadblock {
+  right: calc(var(--safe-right) + var(--u) * 0.45);
+  bottom: calc(var(--safe-bottom) + var(--u) * 2.8);
+}
+
+.city-hud {
+  position: fixed;
+  top: calc(var(--safe-top) + 0.6rem);
+  left: calc(var(--safe-left) + 1rem);
+  display: flex;
+  flex-direction: column;
+  gap: 0.4rem;
+  pointer-events: none;
+  color: #fff;
+  font-size: 0.9rem;
+  text-shadow: 0 1px 2px rgb(0 0 0 / 80%);
+}
+
+.city-hud[hidden],
+.city-hud > [hidden] {
+  display: none;
+}
+
+.city-sky,
+.city-notice,
+.city-drive,
+.city-police {
+  display: flex;
+  flex-direction: column;
+  gap: 0.15rem;
+  padding: 0.35rem 0.6rem;
+  border-radius: 4px;
+  background: rgb(10 14 20 / 55%);
+}
+
+.city-sky {
+  flex-direction: row;
+  gap: 0.6rem;
+}
+
+/* Fahranzeige unten links, über dem Stick-Bereich frei. */
+.city-drive {
+  position: fixed;
+  left: calc(var(--safe-left) + 1rem);
+  bottom: calc(var(--safe-bottom) + 1rem);
+  font-size: 1rem;
+}
+
+body.touch .city-drive {
+  bottom: auto;
+  top: calc(var(--safe-top) + 3.4rem);
+}
+
+.city-line {
+  display: flex;
+  align-items: center;
+  gap: 0.35rem;
+  white-space: nowrap;
+}
+
+.city-line .icon {
+  width: 1.1em;
+  height: 1.1em;
+  flex: none;
+}
+
+/* Warnung und Gefahr: Farbe ist nur das zweite Merkmal, das erste ist Symbol und Text. */
+.city-line.warn {
+  color: #ffd166;
+}
+
+.city-line.bad {
+  color: #ff7b6b;
+  font-weight: 700;
+}
+
+.city-line kbd {
+  min-width: 1.4em;
+  padding: 0 0.3em;
+  border: 1px solid rgb(255 255 255 / 60%);
+  border-radius: 3px;
+  font: inherit;
+  font-size: 0.8em;
+  text-align: center;
+}
+
+.city-map {
+  position: fixed;
+  inset: calc(var(--safe-top) + 1rem) calc(var(--safe-right) + 1rem) calc(var(--safe-bottom) + 1rem)
+    calc(var(--safe-left) + 1rem);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 0.5rem;
+  pointer-events: none;
+  background: rgb(5 8 12 / 70%);
+  color: #fff;
+}
+
+.city-map[hidden] {
+  display: none;
+}
+
+.city-map h2 {
+  margin: 0;
+  font-size: 1.2rem;
+}
+
+.city-map canvas {
+  width: min(80vh, 90vw);
+  height: min(80vh, 90vw);
+  border: 1px solid rgb(255 255 255 / 30%);
+  image-rendering: auto;
+}
+
+.settings-perf {
+  margin: 0.3rem 0;
+  font-variant-numeric: tabular-nums;
+  white-space: pre-line;
+}

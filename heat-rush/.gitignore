@@ -1,0 +1,17 @@
+node_modules
+dist
+.env
+.env.*
+!.env.example
+*.log
+coverage
+
+# Wegwerf-Dateien von Prüfläufen
+**/zz-review-*
+
+# Build-Ergebnisse und Mitschnitte des Fog-of-War (M3): gebackene Sichtbarkeits-Tabellen mit
+# Manifest (pnpm pvs:bake) und Mitschnitte (pnpm fog:capture). Sie enthalten Server-Wissen.
+apps/game-server/data/
+*.pvs
+*.pvs.manifest
+*.hrcap

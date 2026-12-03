@@ -1,0 +1,29 @@
+{
+  "name": "@heatrush/client",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "vite",
+    "build": "vite build",
+    "preview": "vite preview",
+    "typecheck": "tsc --noEmit -p tsconfig.json"
+  },
+  "dependencies": {
+    "@babylonjs/core": "^9.38.1",
+    "@babylonjs/ktx2decoder": "9.38.1",
+    "@babylonjs/loaders": "9.38.1",
+    "@discord/embedded-app-sdk": "^2.5.0",
+    "@heatrush/client-core": "workspace:*",
+    "@heatrush/content": "workspace:*",
+    "@heatrush/protocol": "workspace:*",
+    "@heatrush/sim": "workspace:*",
+    "babylonjs-gltf2interface": "9.38.1",
+    "babylonjs-ktx2decoder": "9.38.1",
+    "draco3dgltf": "1.5.9",
+    "meshoptimizer": "1.3.0"
+  },
+  "devDependencies": {
+    "vite": "^7.0.0"
+  }
+}

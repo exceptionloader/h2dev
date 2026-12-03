@@ -1,0 +1,34 @@
+{
+  "name": "@heatrush/game-server",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "scripts": {
+    "dev": "tsx watch --env-file-if-exists=../../.env src/main.ts",
+    "start": "node --env-file-if-exists=../../.env dist/main.js",
+    "build": "tsup",
+    "pvs:bake": "pnpm -w pvs:bake",
+    "map:build": "pnpm -w map:build",
+    "typecheck": "tsc --noEmit -p tsconfig.json"
+  },
+  "dependencies": {
+    "@dimforge/rapier3d-deterministic-compat": "0.21.0",
+    "@heatrush/anticheat": "workspace:*",
+    "@heatrush/content": "workspace:*",
+    "@heatrush/ledger": "workspace:*",
+    "@heatrush/protocol": "workspace:*",
+    "@heatrush/session": "workspace:*",
+    "@heatrush/sim": "workspace:*",
+    "pg": "8.23.1",
+    "ws": "^8.18.0"
+  },
+  "devDependencies": {
+    "@heatrush/client-core": "workspace:*",
+    "@heatrush/redteam": "workspace:*",
+    "@types/ws": "^8.5.13",
+    "tsup": "^8.3.5"
+  }
+}

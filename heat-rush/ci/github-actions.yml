@@ -1,0 +1,207 @@
+# CI für HEAT RUSH (GitHub Actions).
+#
+# Diese Datei ist eine Vorlage und läuft hier noch nicht. Zum Einschalten kopierst du sie nach
+# .github/workflows/heat-rush.yml im Wurzelverzeichnis des Repositorys.
+#
+# Job "pruefen":  Sichtbarkeits-Tabellen backen (Graybox, Blockviertel, seit M4 Kioskviertel) und
+#                 gegen die Physik prüfen, dann Formatierung, Typprüfung, Linter, alle Tests, Build
+#                 aller Pakete, Bundle-Prüfung (alles in "pnpm verify"). Die Tests enthalten die
+#                 Abnahme von M3 in der Kurzfassung (Mitschnitt mit 80 Bots über 3.600 Ticks im
+#                 Zeitraffer, ESP-Client, Invarianten, Lasttest der Sichtbarkeit) und seit M4 die
+#                 Tests mit Datenbank ("pnpm test:db"): Ledger, API, Loop über echte WebSockets,
+#                 Wirtschafts-Chaos mit 10.000 Buchungen und den Absturz-Test mit SIGKILL.
+#                 PostgreSQL 16 läuft dafür als Dienst neben dem Job (HR_TEST_DATABASE_URL). Ohne
+#                 diese Variable starten die Tests selbst einen Wegwerf-Server aus den lokalen
+#                 Binärdateien (tools/pgtest, HR_PG_BIN).
+# Job "browser":  Determinismus-Test in Chromium, Firefox und WebKit sowie der Rauchtest im Browser
+#                 (Phase 4 mit einem Wegwerf-PostgreSQL 16 aus den Paketen des Runners).
+# Job "nebel":    Abnahme M3 in voller Länge: 10 Minuten Echtzeit über echte WebSockets mit dem
+#                 Worker der Sichtbarkeit, danach die Auswertung des Mitschnitts (pnpm fog:capture).
+# Job "budgets":  Seit M5 (docs/design/M5.md 1.3): Draw Calls und Dreiecke der Messszene an 12
+#                 Blickpunkten in den Profilen low und medium (pnpm perf:scene, Chromium mit
+#                 Software-Rendering) und die Download-Größen bis "spielbar" und je Bezirk
+#                 (pnpm perf:size). Die Zählwerte hängen nicht an der GPU des Runners.
+#
+# Seit M5 enthalten die Tests in "pruefen" auch Port Solano: Lasttest mit 48 und 80 fahrenden
+# Bots (load-drive), Sichtbarkeit unter Last und Mitschnitt mit Fahrzeugen und NPCs, Karten-
+# Abnahme (map-reach). Sie brauchen die Sichtbarkeits-Tabelle apps/game-server/data/4.pvs. Fehlt
+# sie, backen die Tests sie selbst (etwa 4 Minuten auf 4 Kernen); der Zwischenspeicher unten hält
+# sie, solange sich Karte, Server-Daten und Bake-Werkzeug nicht ändern (Schlüssel: Hash des
+# Manifests und der Quellen).
+#
+# Zeitmessungen hängen an der Maschine. Die gehosteten Runner von GitHub haben wenige, geteilte
+# Kerne: Schlägt dort nur eine Zeitgrenze fehl (fog-load, load-drive, Job "nebel"), den Lauf auf
+# einem eigenen Runner mit mindestens 4 Kernen wiederholen, statt eine Grenze zu lockern. Der
+# Lasttest mit Fahrzeugen hält sein Budget auch auf der Build-Maschine (4 Kerne) noch nicht: Die
+# Messwerte stehen in docs/M5.md, der offene Punkt in docs/OFFEN.md (M5).
+name: HEAT RUSH
+
+on:
+  push:
+    paths:
+      - 'heat-rush/**'
+  pull_request:
+    paths:
+      - 'heat-rush/**'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: heat-rush-${{ github.ref }}
+  cancel-in-progress: true
+
+defaults:
+  run:
+    working-directory: heat-rush
+
+jobs:
+  pruefen:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    # PostgreSQL 16 für "pnpm test:db" (docs/design/M4.md 8.1). Jede Testdatei legt sich darin eine
+    # eigene Datenbank an und löscht sie danach. Der Dienst lebt nur so lange wie der Job.
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: postgres
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 2s
+          --health-timeout 5s
+          --health-retries 30
+    env:
+      HR_TEST_DATABASE_URL: postgres://postgres:postgres@127.0.0.1:5432/postgres
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+        with:
+          package_json_file: heat-rush/package.json
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+          cache-dependency-path: heat-rush/pnpm-lock.yaml
+      - run: pnpm install --frozen-lockfile
+      # Die Tabelle ist ein Build-Ergebnis und liegt nicht im Repository. Fehlt sie, backen die
+      # Tests sie selbst in einen Zwischenspeicher. Hier entsteht sie mit --verify: 100.000
+      # zufällige Punktpaare mit freier Sicht müssen in erlaubten Zellen liegen.
+      - name: Sichtbarkeits-Tabellen backen und prüfen
+        run: pnpm pvs:bake --verify
+      # Das Kioskviertel (Level 3, M4) gehört nicht zu den Standard-Levels des Bake-Werkzeugs.
+      # Ohne seine Tabelle startet ein Produktionsserver mit LEVEL_ID=3 nicht.
+      - name: Sichtbarkeits-Tabelle für das Kioskviertel backen und prüfen
+        run: pnpm pvs:bake --level 3 --verify
+      # Port Solano (Level 4, M5): Das Backen dauert Minuten, darum aus dem Zwischenspeicher. Der
+      # Schlüssel hängt am Manifest der Karte und an allem, was die Tabelle bestimmt; passt die
+      # Datei trotzdem nicht, verwerfen die Tests sie und backen neu (Prüfung des Hashs beim Laden).
+      - name: Sichtbarkeits-Tabelle von Port Solano aus dem Zwischenspeicher
+        uses: actions/cache@v4
+        with:
+          path: heat-rush/apps/game-server/data/4.pvs
+          key: pvs-4-${{ hashFiles('heat-rush/packages/content/src/portsolano/**', 'heat-rush/apps/game-server/src/content/portsolano.server.ts', 'heat-rush/apps/game-server/src/content/plan/**', 'heat-rush/apps/game-server/src/visibility/**', 'heat-rush/tools/pvs-bake/src/**', 'heat-rush/tools/mapgen/src/**') }}
+      - run: pnpm verify
+      # Der Server startet den Worker aus einer eigenen Datei neben main.js. Fehlt sie im
+      # Paket, startet ein Produktionsserver nicht.
+      - name: Worker der Sichtbarkeit liegt im Build
+        run: test -f apps/game-server/dist/main.js && test -f apps/game-server/dist/visibility-worker.js
+
+  nebel:
+    needs: pruefen
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+        with:
+          package_json_file: heat-rush/package.json
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+          cache-dependency-path: heat-rush/pnpm-lock.yaml
+      - run: pnpm install --frozen-lockfile
+      - name: Sichtbarkeits-Tabelle für das Blockviertel
+        run: pnpm pvs:bake --level 2
+      # 80 Bots wie in Kapitel 12 des Prompts. Endet mit Code 1, wenn ein Byte von einer
+      # unsichtbaren Figur handelt oder ein Paar in die Rückfallregel fiel (dann ist der Lauf
+      # ungültig: Die Maschine war zu langsam, siehe docs/M3.md).
+      - name: Mitschnitt über 10 Minuten in Echtzeit und Auswertung
+        run: pnpm fog:capture --minutes 10 --bots 80
+
+  browser:
+    needs: pruefen
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+        with:
+          package_json_file: heat-rush/package.json
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+          cache-dependency-path: heat-rush/pnpm-lock.yaml
+      - run: pnpm install --frozen-lockfile
+      # Playwright gehört nicht zu den Projekt-Abhängigkeiten und wird nur hier installiert.
+      - run: pnpm add --save-dev --workspace-root playwright
+      - run: pnpm exec playwright install --with-deps chromium firefox webkit
+      - name: Determinismus (Node gegen Chromium, Firefox, WebKit)
+        run: pnpm determinism
+        env:
+          # Alle drei sind Pflicht: Fehlt einer, schlägt der Schritt fehl statt ihn zu überspringen.
+          DETERMINISM_REQUIRE: chromium,firefox,webkit
+      # Phase 4 des Rauchtests (seit M4) startet einen Wegwerf-PostgreSQL 16 aus tools/pgtest
+      # (Temp-Verzeichnis, freier Port) und braucht dafür initdb, postgres und pg_isready.
+      - name: PostgreSQL 16 für den Rauchtest
+        run: sudo apt-get update && sudo apt-get install -y postgresql-16
+      - name: Rauchtest im Browser
+        run: pnpm smoke
+        env:
+          HR_PG_BIN: /usr/lib/postgresql/16/bin
+
+  budgets:
+    needs: pruefen
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+        with:
+          package_json_file: heat-rush/package.json
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+          cache-dependency-path: heat-rush/pnpm-lock.yaml
+      - run: pnpm install --frozen-lockfile
+      # Playwright gehört nicht zu den Projekt-Abhängigkeiten und wird nur hier installiert.
+      - run: pnpm add --save-dev --workspace-root playwright
+      - run: pnpm exec playwright install --with-deps chromium
+      # Karte und Produktions-Build des Clients: Grundlage beider Messungen.
+      - name: Karte bauen
+        run: pnpm map:build
+      - name: Client bauen
+        run: pnpm --filter @heatrush/client build
+      # Download bis "spielbar" ≤ 20 MB, JavaScript und WASM ≤ 4 MB, jeder Bezirk ≤ 15 MB.
+      - name: Download-Größen
+        run: pnpm perf:size
+      # Profil low ≤ 300 Draw Calls und ≤ 500.000 Dreiecke, medium ≤ 800 und ≤ 1,5 Mio., nie mehr
+      # als 24 voll animierte Figuren. Endet mit Code 1, wenn die Stadt nicht geladen wurde.
+      - name: Draw Calls und Dreiecke der Messszene
+        run: pnpm perf:scene
+        env:
+          PERF_PORT: '3271'
+      - name: Messwerte aufheben
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: budgets
+          path: heat-rush/node_modules/.cache/heatrush/perf-*.json
+          if-no-files-found: ignore

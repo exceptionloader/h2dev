@@ -1,0 +1,17 @@
+{
+  "name": "@heatrush/sim",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "scripts": {
+    "typecheck": "tsc --noEmit -p tsconfig.json"
+  },
+  "dependencies": {
+    "@dimforge/rapier3d-deterministic-compat": "0.21.0",
+    "@heatrush/content": "workspace:*",
+    "@heatrush/protocol": "workspace:*"
+  }
+}

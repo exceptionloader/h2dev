@@ -1,0 +1,15 @@
+{
+  "name": "@heatrush/content",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "exports": {
+    ".": "./src/index.ts",
+    "./i18n/de.json": "./i18n/de.json",
+    "./i18n/en.json": "./i18n/en.json"
+  },
+  "scripts": {
+    "typecheck": "tsc --noEmit -p tsconfig.json"
+  },
+  "dependencies": {}
+}
