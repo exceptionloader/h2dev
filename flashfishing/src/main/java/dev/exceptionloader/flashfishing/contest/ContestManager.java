@@ -49,6 +49,8 @@ public final class ContestManager {
     private volatile @Nullable Contest current;
     private volatile boolean ready;
     private volatile long lastStart;
+    // Ende des letzten Wettbewerbs: ein geplanter Termin, der in einen manuellen fällt, wird übersprungen
+    private volatile long lastEnd;
     private ScheduledTask ticker;
 
     public ContestManager(FlashFishing plugin, ContestStore store) {
@@ -64,10 +66,12 @@ public final class ContestManager {
             if (error != null) {
                 plugin.getLogger().severe("Wettbewerbe konnten nicht geladen werden: " + Database.rootMessage(error));
                 lastStart = System.currentTimeMillis();
+                lastEnd = lastStart;
                 ready = true;
                 return;
             }
             lastStart = state.lastStart();
+            lastEnd = state.lastEnd();
             Contest open = state.open();
             if (open != null) {
                 if (System.currentTimeMillis() < open.endsAt()) {
@@ -122,7 +126,7 @@ public final class ContestManager {
         Optional<ZonedDateTime> active = settings.schedule().active(instant);
         if (active.isPresent()) {
             long start = active.get().toInstant().toEpochMilli();
-            if (start > lastStart) {
+            if (start > lastStart && start >= lastEnd) {
                 begin(start, start + settings.duration().toMillis(), randomMode(settings));
                 return;
             }
@@ -187,10 +191,33 @@ public final class ContestManager {
         hideBars();
 
         List<Contest.Entry> ranking = contest.ranking();
-        store.finish(contest, ranking, Math.min(now, contest.endsAt()));
+        long endedAt = Math.min(now, contest.endsAt());
         lastStart = Math.max(lastStart, contest.startsAt());
+        lastEnd = Math.max(lastEnd, endedAt);
 
         Messages messages = plugin.messages();
+        Settings.ContestSettings settings = plugin.settings().contest();
+        boolean prizes = ranking.size() >= settings.minParticipants();
+
+        // Erst "abgeschlossen" speichern, dann auszahlen. Klappt das Speichern nicht, bleibt der Wettbewerb
+        // offen und wird beim nächsten Start ausgewertet. Lieber später als doppelt.
+        store.finish(contest, ranking, endedAt).whenComplete((ignored, error) ->
+                Bukkit.getGlobalRegionScheduler().execute(plugin, () -> {
+                    if (error != null) {
+                        plugin.getLogger().severe("Wettbewerb konnte nicht abgeschlossen werden ("
+                                + Database.rootMessage(error) + "). Preise werden beim nächsten Serverstart ausgezahlt.");
+                        return;
+                    }
+                    if (prizes) {
+                        for (int i = 0; i < ranking.size(); i++) {
+                            Settings.Reward reward = settings.rewards().get(i + 1);
+                            if (reward != null) {
+                                pay(ranking.get(i), i + 1, reward);
+                            }
+                        }
+                    }
+                }));
+
         if (ranking.isEmpty()) {
             messages.broadcast("contest.end-empty", lang -> TagResolver.empty());
             return;
@@ -208,17 +235,8 @@ public final class ContestManager {
                 messages.send(player, "contest.end-own", Placeholder.unparsed("place", String.valueOf(i + 1)));
             }
         }
-
-        Settings.ContestSettings settings = plugin.settings().contest();
-        if (ranking.size() < settings.minParticipants()) {
+        if (!prizes) {
             messages.broadcast("contest.end-too-few", lang -> TagResolver.empty());
-            return;
-        }
-        for (int i = 0; i < ranking.size(); i++) {
-            Settings.Reward reward = settings.rewards().get(i + 1);
-            if (reward != null) {
-                pay(ranking.get(i), i + 1, reward);
-            }
         }
     }
 

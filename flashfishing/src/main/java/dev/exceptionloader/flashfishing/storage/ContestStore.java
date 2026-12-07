@@ -15,7 +15,7 @@ import java.util.logging.Logger;
 public final class ContestStore {
 
     /** Stand beim Serverstart: ein evtl. noch offener Wettbewerb und der letzte Starttermin. */
-    public record State(@Nullable Contest open, long lastStart) {
+    public record State(@Nullable Contest open, long lastStart, long lastEnd) {
     }
 
     private final Database db;
@@ -33,10 +33,13 @@ public final class ContestStore {
     public CompletableFuture<State> loadState() {
         return db.query(connection -> {
             long lastStart = 0;
-            try (PreparedStatement ps = connection.prepareStatement("SELECT MAX(starts_at) FROM " + contests);
+            long lastEnd = 0;
+            try (PreparedStatement ps = connection.prepareStatement(
+                    "SELECT MAX(starts_at), MAX(CASE WHEN finished = 1 THEN ends_at ELSE 0 END) FROM " + contests);
                  ResultSet rs = ps.executeQuery()) {
                 if (rs.next()) {
                     lastStart = rs.getLong(1);
+                    lastEnd = rs.getLong(2);
                 }
             }
 
@@ -57,7 +60,7 @@ public final class ContestStore {
                 }
             }
             if (open == null) {
-                return new State(null, lastStart);
+                return new State(null, lastStart, lastEnd);
             }
 
             try (PreparedStatement ps = connection.prepareStatement(
@@ -77,7 +80,7 @@ public final class ContestStore {
                 ps.setInt(1, open.id());
                 ps.executeUpdate();
             }
-            return new State(open, lastStart);
+            return new State(open, lastStart, lastEnd);
         });
     }
 
@@ -127,9 +130,14 @@ public final class ContestStore {
         });
     }
 
-    public void finish(Contest contest, List<Contest.Entry> ranking, long endedAt) {
-        db.write("Wettbewerb abschließen", connection -> {
+    /**
+     * Markiert den Wettbewerb als abgeschlossen. Erst wenn das geklappt hat, darf ausgezahlt werden.
+     * Hat er keine ID (DB war schon beim Start weg), gibt es auch nichts, das doppelt ausgewertet werden könnte.
+     */
+    public CompletableFuture<Void> finish(Contest contest, List<Contest.Entry> ranking, long endedAt) {
+        return db.execute(connection -> {
             if (contest.id() < 0) {
+                logger.warning("Wettbewerb ohne Datenbank-Eintrag beendet, Ergebnis wird nicht gespeichert");
                 return;
             }
             Database.transaction(connection, () -> {
