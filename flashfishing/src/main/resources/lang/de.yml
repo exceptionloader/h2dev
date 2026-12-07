@@ -79,13 +79,13 @@ book:
     - ''
     - '<gray>Fänge: <white><catches>'
     - '<gray>Arten: <white><caught>/<total>'
-    - '<gray>Bonus auf seltene Fische: <white>+<bonus> %'
+    - '<gray>Chance auf Seltenes: <white>+<bonus> %'
   profile-lore-max:
     - '<gray>Du hast das Max-Level erreicht.'
     - ''
     - '<gray>Fänge: <white><catches>'
     - '<gray>Arten: <white><caught>/<total>'
-    - '<gray>Bonus auf seltene Fische: <white>+<bonus> %'
+    - '<gray>Chance auf Seltenes: <white>+<bonus> %'
   sell-name: '<color:#FFFA35>Fische verkaufen'
   sell-lore:
     - '<gray>Verkauf die Fische aus deinem Inventar.'
@@ -107,6 +107,11 @@ sell:
     - ''
     - '<gray>Preis: <white><price>'
     - '<gray>Klick zum Verkaufen.'
+  trophy-lore:
+    - ''
+    - '<gray>Preis: <white><price>'
+    - '<gray>Shift-Klick zum Verkaufen.'
+  trophy-shift: '<prefix><gray>Trophäen verkaufst du mit Shift-Klick, damit nichts aus Versehen weg ist.'
   all-name: '<color:#FFFA35>Alles verkaufen'
   all-lore:
     - '<gray>Fische: <white><amount>'
@@ -167,6 +172,7 @@ admin:
   given: '<prefix><green><white><player></white> hat <article> <fish> <green>(<white><size> cm</white>) bekommen.'
   give-failed: '<prefix><red>Der Fisch konnte nicht eingetragen werden: <white><error>'
   unknown-fish: '<prefix><red>Einen Fisch namens <white><id></white> gibt es nicht.'
+  unknown-mode: '<prefix><red>Einen Modus <white><mode></white> gibt es nicht, nimm points oder species.'
   contest-started: '<prefix><green>Wettbewerb gestartet.'
   contest-running: '<prefix><red>Es läuft schon ein Wettbewerb.'
   contest-not-running: '<prefix><red>Gerade läuft kein Wettbewerb.'

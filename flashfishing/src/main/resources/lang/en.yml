@@ -79,13 +79,13 @@ book:
     - ''
     - '<gray>Catches: <white><catches>'
     - '<gray>Species: <white><caught>/<total>'
-    - '<gray>Rare fish bonus: <white>+<bonus> %'
+    - '<gray>Chance of rare fish: <white>+<bonus> %'
   profile-lore-max:
     - "<gray>You've reached the max level."
     - ''
     - '<gray>Catches: <white><catches>'
     - '<gray>Species: <white><caught>/<total>'
-    - '<gray>Rare fish bonus: <white>+<bonus> %'
+    - '<gray>Chance of rare fish: <white>+<bonus> %'
   sell-name: '<color:#FFFA35>Sell fish'
   sell-lore:
     - '<gray>Sell the fish in your inventory.'
@@ -107,6 +107,11 @@ sell:
     - ''
     - '<gray>Price: <white><price>'
     - '<gray>Click to sell.'
+  trophy-lore:
+    - ''
+    - '<gray>Price: <white><price>'
+    - '<gray>Shift-click to sell.'
+  trophy-shift: "<prefix><gray>Trophies need a shift-click to sell, so nothing goes by accident."
   all-name: '<color:#FFFA35>Sell everything'
   all-lore:
     - '<gray>Fish: <white><amount>'
@@ -167,6 +172,7 @@ admin:
   given: '<prefix><green><white><player></white> received <article> <fish> <green>(<white><size> cm</white>).'
   give-failed: "<prefix><red>Couldn't register the fish: <white><error>"
   unknown-fish: "<prefix><red>There's no fish called <white><id></white>."
+  unknown-mode: "<prefix><red>There's no mode called <white><mode></white>, use points or species."
   contest-started: '<prefix><green>Contest started.'
   contest-running: '<prefix><red>A contest is already running.'
   contest-not-running: '<prefix><red>No contest is running.'

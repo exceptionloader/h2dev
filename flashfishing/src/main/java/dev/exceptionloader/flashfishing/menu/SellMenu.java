@@ -69,7 +69,15 @@ public final class SellMenu extends Menu {
 
             // Hotbar (0-8) unten, wie im eigenen Inventar
             int slot = i < 9 ? 27 + i : i - 9;
-            set(slot, displayItem(storage[i], price, lang), event -> ff.sales().sell(viewer, List.of(data), this));
+            // Trophäen nur per Shift-Klick, damit kein legendärer Fisch aus Versehen weg ist
+            boolean trophy = type.rarity().atLeast(Rarity.EPIC);
+            set(slot, displayItem(storage[i], price, trophy, lang), event -> {
+                if (trophy && !event.isShiftClick()) {
+                    messages.send(viewer, "sell.trophy-shift");
+                    return;
+                }
+                ff.sales().sell(viewer, List.of(data), this);
+            });
         }
 
         set(BACK_SLOT, Icons.icon(Material.ARROW, messages.get(lang, "sell.back-name"), List.of()), event -> later(() -> {
@@ -102,11 +110,11 @@ public final class SellMenu extends Menu {
         }
     }
 
-    private ItemStack displayItem(ItemStack original, double price, Lang lang) {
+    private ItemStack displayItem(ItemStack original, double price, boolean trophy, Lang lang) {
         ItemStack display = ff.items().displayCopy(original);
         display.editMeta(meta -> {
             List<Component> lore = meta.lore() == null ? new ArrayList<>() : new ArrayList<>(meta.lore());
-            lore.addAll(ff.messages().lore(lang, "sell.fish-lore",
+            lore.addAll(ff.messages().lore(lang, trophy ? "sell.trophy-lore" : "sell.fish-lore",
                     Placeholder.unparsed("price", ff.economy().format(price))));
             meta.lore(lore);
         });

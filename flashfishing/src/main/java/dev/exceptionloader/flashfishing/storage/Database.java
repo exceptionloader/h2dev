@@ -51,7 +51,7 @@ public final class Database {
         config.setJdbcUrl("jdbc:mariadb://" + settings.host() + ":" + settings.port() + "/" + settings.name());
         config.setUsername(settings.user());
         config.setPassword(settings.password());
-        // ein Worker-Thread plus ab und zu der Login-Thread, mehr braucht es nicht
+        // alles läuft über den einen Worker-Thread (auch das Laden beim Login), die zweite Verbindung ist Reserve
         config.setMaximumPoolSize(2);
         config.setMinimumIdle(1);
         config.setConnectionTimeout(5000);
@@ -103,7 +103,8 @@ public final class Database {
                             uuid CHAR(36) NOT NULL PRIMARY KEY,
                             name VARCHAR(16) NOT NULL,
                             xp BIGINT NOT NULL DEFAULT 0,
-                            catches INT NOT NULL DEFAULT 0
+                            catches INT NOT NULL DEFAULT 0,
+                            INDEX idx_xp (xp)
                         )""".formatted(table("players")));
                 st.executeUpdate("""
                         CREATE TABLE IF NOT EXISTS %s (

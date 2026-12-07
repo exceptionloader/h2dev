@@ -35,6 +35,7 @@ import org.jspecify.annotations.Nullable;
 import java.util.List;
 import java.util.Locale;
 import java.util.UUID;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ThreadLocalRandom;
 
 /**
@@ -43,6 +44,8 @@ import java.util.concurrent.ThreadLocalRandom;
 public final class FishingCommand {
 
     private final FlashFishing plugin;
+    private volatile CompletableFuture<List<AnglerStore.TopEntry>> topCache;
+    private volatile long topCachedAt;
 
     private FishingCommand(FlashFishing plugin) {
         this.plugin = plugin;
@@ -156,7 +159,7 @@ public final class FishingCommand {
         CommandSender sender = ctx.getSource().getSender();
         Messages messages = plugin.messages();
         Lang lang = messages.lang(sender);
-        plugin.anglers().top(10).whenComplete((top, error) -> {
+        topList().whenComplete((top, error) -> {
             if (error != null) {
                 plugin.getLogger().warning("Rangliste fehlgeschlagen: " + Database.rootMessage(error));
                 messages.send(sender, "top.failed");
@@ -179,13 +182,27 @@ public final class FishingCommand {
         return Command.SINGLE_SUCCESS;
     }
 
+    // Die Rangliste ändert sich nicht sekündlich, und so kann niemand den DB-Thread mit /angeln top zuspammen
+    private CompletableFuture<List<AnglerStore.TopEntry>> topList() {
+        long now = System.currentTimeMillis();
+        CompletableFuture<List<AnglerStore.TopEntry>> cached = topCache;
+        if (cached != null && now - topCachedAt < 30_000 && !cached.isCompletedExceptionally()) {
+            return cached;
+        }
+        topCachedAt = now;
+        topCache = plugin.anglers().top(10);
+        return topCache;
+    }
+
     private int startContest(CommandContext<CommandSourceStack> ctx, int minutes, @Nullable String rawMode) {
         ContestMode mode = null;
         if (rawMode != null) {
             try {
                 mode = ContestMode.valueOf(rawMode.toUpperCase(Locale.ROOT));
             } catch (IllegalArgumentException e) {
-                mode = null;
+                plugin.messages().send(ctx.getSource().getSender(), "admin.unknown-mode",
+                        Placeholder.unparsed("mode", rawMode));
+                return 0;
             }
         }
         plugin.contests().startNow(minutes, mode, ctx.getSource().getSender());

@@ -12,6 +12,7 @@ import dev.exceptionloader.flashfishing.contest.Contest;
 import dev.exceptionloader.flashfishing.fish.FishRegistry;
 import dev.exceptionloader.flashfishing.fish.FishType;
 import dev.exceptionloader.flashfishing.fish.Rarity;
+import dev.exceptionloader.flashfishing.fish.RarityConfig;
 import dev.exceptionloader.flashfishing.storage.AnglerStore;
 import dev.exceptionloader.flashfishing.util.Formats;
 import net.kyori.adventure.text.Component;
@@ -152,7 +153,9 @@ public final class FishBookMenu extends Menu {
         Settings settings = ff.settings();
         Leveling.Progress progress = settings.leveling().progress(profile.xp());
 
-        double bonus = settings.rarity(Rarity.RARE).levelBonus() * (progress.level() - 1) * 100;
+        // wie viel öfter "selten oder besser" beißt als auf Level 1, wenn gerade alle Seltenheiten verfügbar sind
+        double base = rareShare(settings, 1);
+        double bonus = base > 0 ? (rareShare(settings, progress.level()) / base - 1) * 100 : 0;
         TagResolver tags = TagResolver.resolver(
                 Placeholder.unparsed("level", String.valueOf(progress.level())),
                 Placeholder.unparsed("xp", Formats.whole(progress.xpInLevel(), lang)),
@@ -169,6 +172,20 @@ public final class FishBookMenu extends Menu {
                 messages.lore(lang, progress.maxed() ? "book.profile-lore-max" : "book.profile-lore", tags));
         head.editMeta(SkullMeta.class, meta -> meta.setOwningPlayer(viewer));
         return head;
+    }
+
+    private static double rareShare(Settings settings, int level) {
+        double rare = 0;
+        double total = 0;
+        for (Rarity rarity : Rarity.values()) {
+            RarityConfig config = settings.rarity(rarity);
+            double weight = config.weight() * (1 + config.levelBonus() * (level - 1));
+            total += weight;
+            if (rarity.atLeast(Rarity.RARE)) {
+                rare += weight;
+            }
+        }
+        return total <= 0 ? 0 : rare / total;
     }
 
     private ItemStack contestIcon() {

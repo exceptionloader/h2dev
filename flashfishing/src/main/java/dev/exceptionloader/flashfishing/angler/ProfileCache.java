@@ -6,6 +6,7 @@ import org.bukkit.Bukkit;
 import org.jspecify.annotations.Nullable;
 
 import java.util.Map;
+import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeUnit;
@@ -14,6 +15,7 @@ import java.util.logging.Logger;
 public final class ProfileCache {
 
     private final Map<UUID, AnglerProfile> profiles = new ConcurrentHashMap<>();
+    private final Set<UUID> loading = ConcurrentHashMap.newKeySet();
     private final AnglerStore store;
     private final Logger logger;
 
@@ -41,14 +43,19 @@ public final class ProfileCache {
     }
 
     public void load(UUID uuid, String name) {
+        // pro Spieler nur ein Ladevorgang gleichzeitig, sonst könnte ein älterer Stand einen neueren überschreiben
+        if (profiles.containsKey(uuid) || !loading.add(uuid)) {
+            return;
+        }
         store.load(uuid, name).whenComplete((profile, error) -> {
+            loading.remove(uuid);
             if (error != null) {
                 logger.warning("Angeldaten von " + name + " konnten nicht geladen werden: " + Database.rootMessage(error));
                 return;
             }
             // in der Zwischenzeit wieder gegangen? dann nicht im Speicher liegen lassen
             if (Bukkit.getPlayer(uuid) != null) {
-                profiles.put(uuid, profile);
+                profiles.putIfAbsent(uuid, profile);
             }
         });
     }
