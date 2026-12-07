@@ -5,6 +5,6 @@ public enum CatchQuality {
     FULL,
     /** höchstens ungewöhnlich, halbe XP */
     REDUCED,
-    /** nur Müll und Gewöhnliches, keine XP, zählt nicht im Wettbewerb */
+    /** nur Müll, keine Angel-XP, keine Erfahrungskugeln, zählt nirgends */
     POOR
 }

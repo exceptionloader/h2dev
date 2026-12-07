@@ -6,6 +6,7 @@ import org.bukkit.Material;
 import org.bukkit.block.Block;
 import org.bukkit.block.BlockFace;
 import org.bukkit.block.data.Levelled;
+import org.bukkit.block.data.Waterlogged;
 import org.bukkit.entity.FishHook;
 
 import java.util.Set;
@@ -52,6 +53,10 @@ final class OpenWater {
         Material type = block.getType();
         if (type == Material.WATER) {
             return block.getBlockData() instanceof Levelled levelled && levelled.getLevel() == 0;
+        }
+        // wie Vanilla: geflutete Blöcke ohne Kollision (Korallen, Korallenfächer, ...) zählen als Wasser
+        if (block.getBlockData() instanceof Waterlogged waterlogged && waterlogged.isWaterlogged()) {
+            return block.isPassable();
         }
         return WATER_PLANTS.contains(type);
     }

@@ -81,6 +81,10 @@ public final class FishingListener implements Listener {
 
         AntiFarm.Verdict verdict = plugin.antiFarm().check(player, event.getHook(), now);
         plugin.antiFarm().warn(player, verdict.reason(), plugin.messages());
+        if (verdict.quality() == CatchQuality.POOR) {
+            // auch keine Vanilla-Erfahrung, sonst wäre eine Farm immer noch gut für Mending
+            event.setExpToDrop(0);
+        }
 
         int level = settings.leveling().level(profile.xp());
         CatchRoller.Outcome outcome = plugin.roller().roll(player, event.getHook(), event.getHand(), level,

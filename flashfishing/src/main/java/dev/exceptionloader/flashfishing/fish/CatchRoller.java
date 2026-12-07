@@ -2,6 +2,7 @@ package dev.exceptionloader.flashfishing.fish;
 
 import dev.exceptionloader.flashfishing.antifarm.CatchQuality;
 import dev.exceptionloader.flashfishing.config.Settings;
+import org.bukkit.Bukkit;
 import org.bukkit.Location;
 import org.bukkit.Material;
 import org.bukkit.World;
@@ -50,16 +51,14 @@ public final class CatchRoller {
         Settings s = settings.get();
         Settings.CatchSettings catching = s.catching();
 
-        List<FishType> available = available(hook.getLocation());
-
+        // Farm-Fänge bringen nur Müll. Ein gewöhnlicher Fisch wäre verkaufbar und würde eine Farm doch lohnen.
         if (quality == CatchQuality.POOR) {
-            List<FishType> common = available.stream().filter(t -> t.rarity() == Rarity.COMMON).toList();
-            if (common.isEmpty() || random.nextBoolean()) {
-                return junk(catching, random);
-            }
-            FishType type = CatchTable.pick(common, FishType::weight, random);
-            return new FishCatch(type, CatchTable.size(type.minSize(), type.maxSize(), catching.sizeSkew(), random), null);
+            return junk(catching, random);
         }
+
+        // das Biom liegt am Schwimmer; gehört der Block nicht zu unserer Region, nehmen wir den Spieler
+        Location where = Bukkit.isOwnedByCurrentRegion(hook.getLocation()) ? hook.getLocation() : player.getLocation();
+        List<FishType> available = available(where);
 
         if (random.nextDouble() < catching.junkChance()) {
             return junk(catching, random);
@@ -98,7 +97,12 @@ public final class CatchRoller {
                 random);
 
         double size = CatchTable.size(type.minSize(), type.maxSize(), catching.sizeSkew(), random);
-        return new FishCatch(type, size, bait != null ? baitSlot : null);
+
+        // Verbraucht wird ein Köder nur, wenn er etwas gebracht hat. Brot als Proviant in der Zweithand
+        // soll nicht bei jedem Barsch verschwinden.
+        boolean baitWorked = bait != null && (bait == type.bait()
+                || (s.baits().get(bait) > 1 && quality == CatchQuality.FULL));
+        return new FishCatch(type, size, baitWorked ? baitSlot : null);
     }
 
     /** Alle Fische, die an dieser Stelle gerade beißen können. */
