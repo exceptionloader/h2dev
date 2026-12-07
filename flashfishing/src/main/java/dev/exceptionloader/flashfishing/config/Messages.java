@@ -7,11 +7,13 @@ import net.kyori.adventure.text.minimessage.tag.resolver.Placeholder;
 import net.kyori.adventure.text.minimessage.tag.resolver.TagResolver;
 import org.bukkit.Bukkit;
 import org.bukkit.command.CommandSender;
+import org.bukkit.configuration.InvalidConfigurationException;
 import org.bukkit.configuration.file.YamlConfiguration;
 import org.bukkit.entity.Player;
 import org.bukkit.plugin.java.JavaPlugin;
 
 import java.io.File;
+import java.io.IOException;
 import java.io.InputStream;
 import java.io.InputStreamReader;
 import java.nio.charset.StandardCharsets;
@@ -54,15 +56,27 @@ public final class Messages {
                 plugin.saveResource(path, false);
             }
             YamlConfiguration bundled = bundled(plugin, path);
-            YamlConfiguration yaml = YamlConfiguration.loadConfiguration(file);
-
+            YamlConfiguration yaml = new YamlConfiguration();
+            String problem = null;
+            try {
+                yaml.load(file);
+            } catch (IOException | InvalidConfigurationException e) {
+                problem = "hatte einen Syntaxfehler";
+            }
             // Texte mit geänderten Platzhaltern würden sonst kaputt angezeigt
-            if (yaml.getInt("version", 0) < bundled.getInt("version", 0)) {
+            if (problem == null && yaml.getInt("version", 0) < bundled.getInt("version", 0)) {
+                problem = "war veraltet";
+            }
+
+            if (problem != null) {
                 File backup = new File(file.getParentFile(), lang.code() + ".yml.old");
                 if ((!backup.exists() || backup.delete()) && file.renameTo(backup)) {
                     plugin.saveResource(path, true);
                     yaml = YamlConfiguration.loadConfiguration(file);
-                    plugin.getLogger().warning(path + " war veraltet und wurde ersetzt, die alte Datei liegt unter " + backup.getName());
+                    plugin.getLogger().warning(path + " " + problem + " und wurde ersetzt, die alte Datei liegt unter " + backup.getName());
+                } else {
+                    plugin.getLogger().warning(path + " " + problem + ", es gelten die Standardtexte");
+                    yaml = new YamlConfiguration();
                 }
             }
 

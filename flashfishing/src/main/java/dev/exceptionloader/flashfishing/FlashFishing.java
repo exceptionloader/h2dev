@@ -24,12 +24,17 @@ import dev.exceptionloader.flashfishing.storage.Database;
 import io.papermc.paper.plugin.lifecycle.event.types.LifecycleEvents;
 import io.papermc.paper.threadedregions.scheduler.ScheduledTask;
 import org.bukkit.Bukkit;
+import org.bukkit.configuration.InvalidConfigurationException;
 import org.bukkit.configuration.file.YamlConfiguration;
 import org.bukkit.entity.Player;
 import org.bukkit.plugin.PluginManager;
 import org.bukkit.plugin.java.JavaPlugin;
 
 import java.io.File;
+import java.io.IOException;
+import java.io.InputStream;
+import java.io.InputStreamReader;
+import java.nio.charset.StandardCharsets;
 import java.util.concurrent.TimeUnit;
 
 public final class FlashFishing extends JavaPlugin {
@@ -139,11 +144,18 @@ public final class FlashFishing extends JavaPlugin {
         if (!new File(getDataFolder(), "fish.yml").exists()) {
             saveResource("fish.yml", false);
         }
-        reloadConfig();
+        YamlConfiguration config = readYaml("config.yml");
+        // fehlende Abschnitte kommen aus der config.yml im Jar
+        try (InputStream in = getResource("config.yml")) {
+            if (in != null) {
+                config.setDefaults(YamlConfiguration.loadConfiguration(new InputStreamReader(in, StandardCharsets.UTF_8)));
+            }
+        } catch (IOException e) {
+            getLogger().warning("config.yml im Jar nicht lesbar: " + e.getMessage());
+        }
 
-        Settings newSettings = Settings.load(getConfig(), getLogger()::warning);
-        FishRegistry newFish = FishRegistry.load(
-                YamlConfiguration.loadConfiguration(new File(getDataFolder(), "fish.yml")), getLogger()::warning);
+        Settings newSettings = Settings.load(config, getLogger()::warning);
+        FishRegistry newFish = FishRegistry.load(readYaml("fish.yml"), getLogger()::warning);
         Messages newMessages = Messages.load(this, newSettings.defaultLang(), newSettings.clientLocale());
 
         for (String id : newSettings.contest().speciesPool()) {
@@ -160,6 +172,21 @@ public final class FlashFishing extends JavaPlugin {
         settings = newSettings;
         fish = newFish;
         messages = newMessages;
+    }
+
+    /**
+     * Bukkits loadConfiguration verschluckt Syntaxfehler und liefert eine leere Datei. Dann würden still
+     * die Standardwerte laufen (andere Termine, andere Preise). Hier gibt es stattdessen einen klaren Fehler.
+     */
+    private YamlConfiguration readYaml(String name) {
+        YamlConfiguration yaml = new YamlConfiguration();
+        try {
+            yaml.load(new File(getDataFolder(), name));
+        } catch (IOException | InvalidConfigurationException e) {
+            String message = String.valueOf(e.getMessage()).lines().limit(3).reduce((a, b) -> a + " " + b.trim()).orElse("");
+            throw new IllegalArgumentException(name + " ist kaputt: " + message);
+        }
+        return yaml;
     }
 
     /** @return null wenn alles geklappt hat, sonst die Fehlermeldung */
