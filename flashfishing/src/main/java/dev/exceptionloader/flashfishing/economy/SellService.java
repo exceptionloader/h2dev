@@ -71,6 +71,10 @@ public final class SellService {
         List<FishData> valid = new ArrayList<>();
         int invalid = 0;
         for (FishData data : fish) {
+            // Original und Kopie im selben Verkauf: nur einmal anfragen, die Kopie fliegt beim Entfernen mit raus
+            if (prices.containsKey(data.catchId())) {
+                continue;
+            }
             FishType type = plugin.fish().get(data.fishId());
             if (type == null || !type.fits(data.size())) {
                 invalid++;
@@ -111,14 +115,16 @@ public final class SellService {
         int duped = 0;
         double total = 0;
         for (Map.Entry<UUID, SaleResult> entry : results.entrySet()) {
-            removeFromInventory(player, entry.getKey());
+            int removed = removeFromInventory(player, entry.getKey());
+            int copies = entry.getValue() == SaleResult.SOLD ? removed - 1 : Math.max(1, removed);
             if (entry.getValue() == SaleResult.SOLD) {
                 sold++;
                 total += prices.get(entry.getKey());
-            } else {
-                duped++;
-                plugin.getLogger().warning(player.getName() + " wollte einen schon verkauften Fisch verkaufen ("
-                        + entry.getKey() + "), wahrscheinlich ein Duplikat. Item wurde entfernt.");
+            }
+            if (copies > 0) {
+                duped += copies;
+                plugin.getLogger().warning(player.getName() + " hatte " + copies + " Kopie(n) des Fischs "
+                        + entry.getKey() + ", wahrscheinlich ein Duplikat. Die Kopien wurden entfernt.");
             }
         }
         total = Math.round(total * 100) / 100.0;
@@ -164,23 +170,32 @@ public final class SellService {
         double amount = Math.round(total * 100) / 100.0;
         if (amount > 0) {
             Bukkit.getGlobalRegionScheduler().execute(plugin, () -> {
-                plugin.economy().deposit(Bukkit.getOfflinePlayer(uuid), amount);
-                plugin.getLogger().info(name + " war beim Verkauf schon offline, " + amount + " trotzdem ausgezahlt.");
+                if (plugin.economy().deposit(Bukkit.getOfflinePlayer(uuid), amount)) {
+                    plugin.getLogger().info(name + " war beim Verkauf schon offline, " + amount + " trotzdem ausgezahlt.");
+                } else {
+                    plugin.getLogger().severe(name + " war beim Verkauf offline und die Auszahlung von " + amount
+                            + " ist fehlgeschlagen. Bitte manuell erstatten.");
+                }
             });
         }
     }
 
-    private void removeFromInventory(Player player, UUID catchId) {
+    /** Entfernt alle Exemplare mit dieser ID (also auch Kopien) und sagt, wie viele es waren. */
+    private int removeFromInventory(Player player, UUID catchId) {
         PlayerInventory inventory = player.getInventory();
         ItemStack[] storage = inventory.getStorageContents();
+        int removed = 0;
         for (int i = 0; i < storage.length; i++) {
             if (plugin.items().isFish(storage[i], catchId)) {
+                removed += storage[i].getAmount();
                 inventory.setItem(i, null);
-                return;
             }
         }
-        if (plugin.items().isFish(inventory.getItemInOffHand(), catchId)) {
+        ItemStack offHand = inventory.getItemInOffHand();
+        if (plugin.items().isFish(offHand, catchId)) {
+            removed += offHand.getAmount();
             inventory.setItemInOffHand(null);
         }
+        return removed;
     }
 }
