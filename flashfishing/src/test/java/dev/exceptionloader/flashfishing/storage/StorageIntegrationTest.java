@@ -19,7 +19,6 @@ import java.util.logging.Logger;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
-import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
@@ -106,13 +105,31 @@ class StorageIntegrationTest {
         contests.saveEntry(contest, contest.record(player, "Tester", 12.5, start + 10));
 
         ContestStore.State running = contests.loadState().join();
-        assertNotNull(running.open());
-        assertEquals(12.5, running.open().entry(player).score(), 1e-9);
+        Contest loaded = running.open().stream().filter(c -> c.id() == contest.id()).findFirst().orElseThrow();
+        assertEquals(12.5, loaded.entry(player).score(), 1e-9);
 
         contests.finish(contest, contest.ranking(), start + 1_000_000).join();
         ContestStore.State after = contests.loadState().join();
-        assertNull(after.open());
-        assertEquals(start + 1_000_000, after.lastEnd());
+        assertTrue(after.open().stream().noneMatch(c -> c.id() == contest.id()));
+        assertTrue(after.lastEnd() >= start + 1_000_000);
         assertTrue(after.lastStart() >= start);
+    }
+
+    @Test
+    void olderOpenContestIsNotClosedSilently() {
+        // ein älterer Wettbewerb, dessen Abschluss nie gespeichert wurde, darf beim Laden nicht verschwinden
+        long start = 1_900_000_000_000L;
+        Contest older = new Contest(start, start + 600_000, ContestMode.POINTS, null);
+        Contest newer = new Contest(start + 3_600_000, start + 4_200_000, ContestMode.SPECIES, "hecht");
+        contests.create(older);
+        contests.create(newer);
+
+        List<Integer> open = contests.loadState().join().open().stream().map(Contest::id).toList();
+        assertTrue(open.contains(older.id()));
+        assertTrue(open.contains(newer.id()));
+        assertTrue(open.indexOf(older.id()) < open.indexOf(newer.id()));
+
+        contests.finish(older, List.of(), start + 600_000).join();
+        contests.finish(newer, List.of(), start + 4_200_000).join();
     }
 }

@@ -18,18 +18,22 @@ import net.kyori.adventure.text.minimessage.tag.resolver.TagResolver;
 import org.bukkit.Bukkit;
 import org.bukkit.command.CommandSender;
 import org.bukkit.entity.Player;
+import org.bukkit.plugin.IllegalPluginAccessException;
 import org.jspecify.annotations.Nullable;
 
 import java.time.Instant;
 import java.time.ZonedDateTime;
 import java.time.format.DateTimeFormatter;
+import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Queue;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.ThreadLocalRandom;
 
 /**
@@ -45,6 +49,16 @@ public final class ContestManager {
     private final ContestStore store;
     private final Map<UUID, BossBar> bars = new ConcurrentHashMap<>();
     private final Set<String> announced = ConcurrentHashMap.newKeySet();
+
+    /** Ein beendeter Wettbewerb mit allem, was zum Speichern und Auszahlen nötig ist. */
+    private record Result(Contest contest, List<Contest.Entry> ranking, long endedAt, Map<Integer, Settings.Reward> rewards) {
+    }
+
+    // Speichern ist gescheitert, tick() versucht es nochmal (danach höchstens einmal pro Minute)
+    private final Queue<Result> unsaved = new ConcurrentLinkedQueue<>();
+    // gespeichert, aber noch nicht ausgezahlt (wird beim Herunterfahren notfalls direkt erledigt)
+    private final Queue<Result> unpaid = new ConcurrentLinkedQueue<>();
+    private long nextRetry;
 
     private volatile @Nullable Contest current;
     private volatile boolean ready;
@@ -72,14 +86,17 @@ public final class ContestManager {
             }
             lastStart = state.lastStart();
             lastEnd = state.lastEnd();
-            Contest open = state.open();
-            if (open != null) {
-                if (System.currentTimeMillis() < open.endsAt()) {
-                    current = open;
-                    plugin.getLogger().info("Laufender Wettbewerb wird fortgesetzt (" + open.participants() + " Teilnehmer)");
+            long now = System.currentTimeMillis();
+            List<Contest> open = state.open();
+            for (int i = 0; i < open.size(); i++) {
+                Contest contest = open.get(i);
+                boolean newest = i == open.size() - 1;
+                if (newest && now < contest.endsAt()) {
+                    current = contest;
+                    plugin.getLogger().info("Laufender Wettbewerb wird fortgesetzt (" + contest.participants() + " Teilnehmer)");
                 } else {
-                    // Server war beim Ende offline, Preise trotzdem verteilen
-                    finish(open, open.endsAt());
+                    // während der Downtime abgelaufen, oder ein älterer, der nie gespeichert werden konnte
+                    finish(contest, now);
                 }
             }
             ready = true;
@@ -108,6 +125,15 @@ public final class ContestManager {
             return;
         }
         long now = System.currentTimeMillis();
+        if (!unsaved.isEmpty() && now >= nextRetry) {
+            nextRetry = now + 60_000;
+            List<Result> retry = new ArrayList<>();
+            for (Result result; (result = unsaved.poll()) != null; ) {
+                retry.add(result);
+            }
+            retry.forEach(this::save);
+        }
+
         Contest contest = current;
         if (contest != null) {
             if (now >= contest.endsAt()) {
@@ -199,24 +225,7 @@ public final class ContestManager {
         Settings.ContestSettings settings = plugin.settings().contest();
         boolean prizes = ranking.size() >= settings.minParticipants();
 
-        // Erst "abgeschlossen" speichern, dann auszahlen. Klappt das Speichern nicht, bleibt der Wettbewerb
-        // offen und wird beim nächsten Start ausgewertet. Lieber später als doppelt.
-        store.finish(contest, ranking, endedAt).whenComplete((ignored, error) ->
-                Bukkit.getGlobalRegionScheduler().execute(plugin, () -> {
-                    if (error != null) {
-                        plugin.getLogger().severe("Wettbewerb konnte nicht abgeschlossen werden ("
-                                + Database.rootMessage(error) + "). Preise werden beim nächsten Serverstart ausgezahlt.");
-                        return;
-                    }
-                    if (prizes) {
-                        for (int i = 0; i < ranking.size(); i++) {
-                            Settings.Reward reward = settings.rewards().get(i + 1);
-                            if (reward != null) {
-                                pay(ranking.get(i), i + 1, reward);
-                            }
-                        }
-                    }
-                }));
+        save(new Result(contest, ranking, endedAt, prizes ? settings.rewards() : Map.of()));
 
         if (ranking.isEmpty()) {
             messages.broadcast("contest.end-empty", lang -> TagResolver.empty());
@@ -237,6 +246,52 @@ public final class ContestManager {
         }
         if (!prizes) {
             messages.broadcast("contest.end-too-few", lang -> TagResolver.empty());
+        }
+    }
+
+    /**
+     * Erst "abgeschlossen" speichern, dann auszahlen. Klappt das Speichern nicht, versucht tick() es
+     * gleich nochmal und danach jede Minute, und nach einem Neustart wertet start() alle offenen Wettbewerbe aus.
+     * Lieber später als doppelt.
+     */
+    private void save(Result result) {
+        store.finish(result.contest(), result.ranking(), result.endedAt()).whenComplete((ignored, error) -> {
+            if (error != null) {
+                plugin.getLogger().severe("Wettbewerb konnte nicht abgeschlossen werden (" + Database.rootMessage(error)
+                        + "). Wird wiederholt, die Preise gibt es erst danach.");
+                unsaved.add(result);
+                return;
+            }
+            unpaid.add(result);
+            try {
+                Bukkit.getGlobalRegionScheduler().execute(plugin, this::payOut);
+            } catch (IllegalPluginAccessException e) {
+                // Plugin fährt gerade runter, flushPayouts() aus onDisable übernimmt
+            }
+        });
+    }
+
+    private void payOut() {
+        for (Result result; (result = unpaid.poll()) != null; ) {
+            for (int i = 0; i < result.ranking().size(); i++) {
+                Settings.Reward reward = result.rewards().get(i + 1);
+                if (reward != null) {
+                    pay(result.ranking().get(i), i + 1, reward);
+                }
+            }
+        }
+    }
+
+    /** Aus onDisable, nachdem die Datenbank-Warteschlange abgearbeitet ist. */
+    public void flushPayouts() {
+        try {
+            payOut();
+        } catch (RuntimeException e) {
+            plugin.getLogger().severe("Preise konnten beim Herunterfahren nicht ausgezahlt werden: " + e.getMessage());
+        }
+        for (Result result : unsaved) {
+            plugin.getLogger().warning("Wettbewerb vom " + Instant.ofEpochMilli(result.contest().startsAt())
+                    + " ist noch nicht gespeichert und wird beim nächsten Start ausgewertet.");
         }
     }
 

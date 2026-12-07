@@ -2,11 +2,11 @@ package dev.exceptionloader.flashfishing.storage;
 
 import dev.exceptionloader.flashfishing.contest.Contest;
 import dev.exceptionloader.flashfishing.contest.ContestMode;
-import org.jspecify.annotations.Nullable;
 
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.Statement;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
@@ -14,8 +14,8 @@ import java.util.logging.Logger;
 
 public final class ContestStore {
 
-    /** Stand beim Serverstart: ein evtl. noch offener Wettbewerb und der letzte Starttermin. */
-    public record State(@Nullable Contest open, long lastStart, long lastEnd) {
+    /** Stand beim Serverstart: alle noch offenen Wettbewerbe (älteste zuerst) und die letzten Termine. */
+    public record State(List<Contest> open, long lastStart, long lastEnd) {
     }
 
     private final Database db;
@@ -43,42 +43,38 @@ public final class ContestStore {
                 }
             }
 
-            Contest open = null;
+            // alle offenen, nicht nur den neuesten: ein älterer, dessen Abschluss nicht gespeichert werden
+            // konnte, muss noch ausgewertet und bezahlt werden
+            List<Contest> open = new ArrayList<>();
             try (PreparedStatement ps = connection.prepareStatement(
                     "SELECT id, starts_at, ends_at, mode, target_fish FROM " + contests
-                            + " WHERE finished = 0 ORDER BY starts_at DESC LIMIT 1");
+                            + " WHERE finished = 0 ORDER BY starts_at");
                  ResultSet rs = ps.executeQuery()) {
-                if (rs.next()) {
+                while (rs.next()) {
                     ContestMode mode;
                     try {
                         mode = ContestMode.valueOf(rs.getString("mode"));
                     } catch (IllegalArgumentException e) {
                         mode = ContestMode.POINTS;
                     }
-                    open = new Contest(rs.getLong("starts_at"), rs.getLong("ends_at"), mode, rs.getString("target_fish"));
-                    open.id(rs.getInt("id"));
+                    Contest contest = new Contest(rs.getLong("starts_at"), rs.getLong("ends_at"), mode, rs.getString("target_fish"));
+                    contest.id(rs.getInt("id"));
+                    open.add(contest);
                 }
-            }
-            if (open == null) {
-                return new State(null, lastStart, lastEnd);
             }
 
             try (PreparedStatement ps = connection.prepareStatement(
                     "SELECT player_uuid, name, score, catches, reached_at FROM " + entries + " WHERE contest_id = ?")) {
-                ps.setInt(1, open.id());
-                try (ResultSet rs = ps.executeQuery()) {
-                    while (rs.next()) {
-                        open.restore(new Contest.Entry(UUID.fromString(rs.getString("player_uuid")),
-                                rs.getString("name"), rs.getDouble("score"), rs.getInt("catches"),
-                                rs.getLong("reached_at")));
+                for (Contest contest : open) {
+                    ps.setInt(1, contest.id());
+                    try (ResultSet rs = ps.executeQuery()) {
+                        while (rs.next()) {
+                            contest.restore(new Contest.Entry(UUID.fromString(rs.getString("player_uuid")),
+                                    rs.getString("name"), rs.getDouble("score"), rs.getInt("catches"),
+                                    rs.getLong("reached_at")));
+                        }
                     }
                 }
-            }
-            // ältere, nie abgeschlossene Wettbewerbe (Absturz o.ä.) nicht ewig mitschleppen
-            try (PreparedStatement ps = connection.prepareStatement(
-                    "UPDATE " + contests + " SET finished = 1 WHERE finished = 0 AND id <> ?")) {
-                ps.setInt(1, open.id());
-                ps.executeUpdate();
             }
             return new State(open, lastStart, lastEnd);
         });

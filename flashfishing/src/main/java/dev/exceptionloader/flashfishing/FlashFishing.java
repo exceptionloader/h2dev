@@ -133,6 +133,10 @@ public final class FlashFishing extends JavaPlugin {
         if (database != null) {
             database.close();
         }
+        // erst jetzt sind alle Abschlüsse gespeichert, also kann sicher ausgezahlt werden
+        if (contests != null) {
+            contests.flushPayouts();
+        }
     }
 
     /**
