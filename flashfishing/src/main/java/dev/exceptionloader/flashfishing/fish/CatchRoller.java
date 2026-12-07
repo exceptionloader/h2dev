@@ -100,8 +100,8 @@ public final class CatchRoller {
 
         // Verbraucht wird ein Köder nur, wenn er etwas gebracht hat. Brot als Proviant in der Zweithand
         // soll nicht bei jedem Barsch verschwinden.
-        boolean baitWorked = bait != null && (bait == type.bait()
-                || (s.baits().get(bait) > 1 && quality == CatchQuality.FULL));
+        boolean rareInPlay = weights.keySet().stream().anyMatch(r -> r.atLeast(Rarity.RARE));
+        boolean baitWorked = bait != null && (bait == type.bait() || (s.baits().get(bait) > 1 && rareInPlay));
         return new FishCatch(type, size, baitWorked ? baitSlot : null);
     }
 
