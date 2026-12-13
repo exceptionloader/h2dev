@@ -1,0 +1,14 @@
+{
+  "languageMode": "nonstrict",
+  "lint": {
+    "*": true,
+    "LocalUnused": false,
+    "FunctionUnused": false,
+    "ImportUnused": false,
+    "LocalShadow": false,
+    "SameLineStatement": false,
+    "DeprecatedApi": false
+  },
+  "lintErrors": false,
+  "typeErrors": true
+}
